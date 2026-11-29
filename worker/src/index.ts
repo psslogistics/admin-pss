@@ -475,18 +475,27 @@ async function audit(env: Env, ctx: ExecutionContext, auth: Auth, requestIdValue
 }
 
 async function recalculateWalletBalances(env: Env, clientId: string) {
-  await env.DB.prepare(`UPDATE wallet_transactions AS current
-    SET balance_after = (
-      SELECT COALESCE(SUM(CASE
-        WHEN lower(COALESCE(prior.type, '')) IN ('debit', 'charge', 'withdrawal') THEN -ABS(prior.amount)
-        ELSE ABS(prior.amount)
-      END), 0)
-      FROM wallet_transactions AS prior
-      WHERE prior.client_id = current.client_id
-        AND prior.status IN ('posted', 'approved')
-        AND (prior.created_at < current.created_at OR (prior.created_at = current.created_at AND prior.id <= current.id))
-    )
-    WHERE current.client_id = ?`).bind(clientId).run();
+  // Compute the running balance once for the client. The previous correlated
+  // subquery recalculated the entire prefix of the transaction history for
+  // every row, turning a normal wallet update into an O(n²) D1 read and
+  // exhausting the daily row-read allowance under scheduled reconciliation.
+  await env.DB.prepare(`WITH balances AS (
+    SELECT id,
+      SUM(CASE
+        WHEN status IN ('posted', 'approved') THEN
+          CASE WHEN lower(COALESCE(type, '')) IN ('debit', 'charge', 'withdrawal') THEN -ABS(amount) ELSE ABS(amount) END
+        ELSE 0
+      END) OVER (
+        PARTITION BY client_id
+        ORDER BY created_at, id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ) AS balance
+    FROM wallet_transactions
+    WHERE client_id = ?
+  )
+  UPDATE wallet_transactions
+  SET balance_after = (SELECT balance FROM balances WHERE balances.id = wallet_transactions.id)
+  WHERE client_id = ?`).bind(clientId, clientId).run();
 }
 function walletShipmentIdExpression(walletAlias: string) {
   return `COALESCE((SELECT link.shipment_id FROM wallet_transaction_shipment_links link WHERE link.wallet_transaction_id = ${walletAlias}.id AND link.client_id = ${walletAlias}.client_id LIMIT 1), CASE WHEN ${walletAlias}.reference LIKE 'SHIPMENT-%' OR ${walletAlias}.reference LIKE 'REVERSAL-%' THEN substr(${walletAlias}.reference, 10) WHEN ${walletAlias}.reference LIKE 'WEIGHT-DEBIT-%' THEN substr(${walletAlias}.reference, 14) WHEN ${walletAlias}.reference LIKE 'WEIGHT-CREDIT-%' THEN substr(${walletAlias}.reference, 15) WHEN ${walletAlias}.reference LIKE 'PRICING-OVERRIDE-%' THEN (SELECT shipment_id FROM pricing_overrides WHERE id = substr(${walletAlias}.reference, 18) AND client_id = ${walletAlias}.client_id LIMIT 1) ELSE NULL END)`;
