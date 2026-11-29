@@ -9,6 +9,9 @@ if (process.env.NODE_ENV === "production") {
 
 const nextConfig: NextConfig = {
   distDir: process.env.NEXT_DIST_DIR || ".next",
+  experimental: {
+    agentUpgrade: "security",
+  },
   async headers() {
     const scriptSource = process.env.NODE_ENV === "development" ? "'self' 'unsafe-inline' 'unsafe-eval'" : "'self' 'unsafe-inline'";
     return [{ source: "/(.*)", headers: [
