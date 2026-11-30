@@ -51,7 +51,7 @@ export default function EmployeeWallet() {
     <section className="rounded-xl border border-border/70 bg-card shadow-xs">
       <div className="flex items-center justify-between gap-3 border-b border-border/60 px-5 py-4">
         <div>
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-primary"><WalletCards className="size-3.5" /> Wallet activity</div>
+          <h1 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-primary"><WalletCards className="size-3.5" /> Wallet activity</h1>
           <p className="mt-1 text-xs text-muted-foreground">Read-only transaction history for assigned clients. Wallet adjustments require a separate authorized control flow.</p>
         </div>
         <button type="button" onClick={() => void load()} disabled={loading} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border px-2.5 text-xs font-semibold disabled:opacity-50"><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> Refresh</button>
