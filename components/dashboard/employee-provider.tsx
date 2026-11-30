@@ -18,6 +18,15 @@ function initials(name: string) { return name.split(" ").filter(Boolean).slice(0
 function permissionSet(rows: Array<{ permission_key?: string }>, allowed: Set<string>) {
   return [...new Set(rows.map((row) => row.permission_key).filter((key): key is PermissionKey => Boolean(key && allowed.has(key) && isAdminPermission(key))))];
 }
+function summaryCollectionsForPath(pathname: string) {
+  if (pathname === "/dashboard") return "shipments,tickets,notifications,tasks,activity,preferences";
+  if (pathname.startsWith("/dashboard/shipments") || pathname.startsWith("/dashboard/tracking") || pathname.startsWith("/dashboard/myClients")) return "shipments,notifications";
+  if (pathname.startsWith("/dashboard/support")) return "tickets,notifications";
+  if (pathname.startsWith("/dashboard/myTasks")) return "tasks,notifications";
+  if (pathname.startsWith("/dashboard/myActivity")) return "activity,notifications";
+  if (pathname.startsWith("/dashboard/notifications")) return "notifications";
+  return "notifications";
+}
 
 export function EmployeeProvider({ children, initialIdentity, initialPermissions = [] }: { children: React.ReactNode; initialIdentity?: InitialIdentity; initialPermissions?: string[] }) {
   const initialState = useMemo<EmployeeState>(() => {
@@ -48,7 +57,7 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
       // one authenticated D1 batch. Ticket messages are only needed after a
       // ticket is opened, so start them in parallel but do not hold the first
       // dashboard paint on the full message table.
-      let summaryLoadError = ""; const summaryPromise = pssApi<{ data: { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }>(window.location.pathname === "/dashboard" ? "/v1/dashboard/summary?collections=shipments,tickets,notifications,tasks,activity,preferences" : "/v1/dashboard/summary").catch((error) => { summaryLoadError = getPssErrorDetails(error, "The Admin dashboard summary is temporarily unavailable.").message; return { data: {} as { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }; });
+      let summaryLoadError = ""; const summaryCollections = summaryCollectionsForPath(window.location.pathname); const summaryPromise = pssApi<{ data: { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }>(`/v1/dashboard/summary?collections=${encodeURIComponent(summaryCollections)}`).catch((error) => { summaryLoadError = getPssErrorDetails(error, "The Admin dashboard summary is temporarily unavailable.").message; return { data: {} as { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }; });
       // Ticket messages are secondary detail data. Defer them so the first
       // dashboard paint is not competing with a potentially large message
       // table; the ticket list itself is already in the summary response.
