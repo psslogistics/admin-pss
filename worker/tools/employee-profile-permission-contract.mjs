@@ -9,6 +9,7 @@ const [page, workspace, provider] = await Promise.all([
 assert.match(page, /requireEmployeePermission\("admin\.profile\.view"\)/);
 assert.match(workspace, /can\("admin\.profile\.view"\)/);
 assert.match(workspace, /Edit profile/);
+assert.match(workspace, /can\("admin\.profile\.edit"\)/);
 assert.match(workspace, /updateProfile/);
 assert.match(provider, /supabase\.from\("profiles"\)\.update/);
-console.log("Employee profile-permission contract passed (5 checks).");
+console.log("Employee profile-permission contract passed (6 checks).");
