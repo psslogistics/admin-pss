@@ -1085,9 +1085,10 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
     const accountName = String(providerAccount?.account_name ?? ""); accountValue = delhiveryPricingAccountFromName(accountName);
   }
   if (!accountValue) accountValue = "other";
-  // Only the supplied 04 and 08 cards have dedicated matrices. Every other
-  // Delhivery B2B account code intentionally uses the Namo B2B matrix.
-  if (accountValue !== "04" && accountValue !== "08" && accountValue !== "other") accountValue = "other";
+  // Preserve exact provider-account scopes. The active pricing version may
+  // contain a dedicated matrix for any Delhivery B2B account; only an absent
+  // account code uses the Standard B2B fallback.
+  if (!accountValue) accountValue = "other";
   const rto = payload.rto === true;
   const rtoSourceId = typeof payload.rto_of_shipment_id === "string" ? payload.rto_of_shipment_id.trim() : typeof payload.original_shipment_id === "string" ? payload.original_shipment_id.trim() : "";
   const rtoSource = rto ? await env.DB.prepare("SELECT account_scope, origin_zone, destination_zone, chargeable_weight_kg, client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id = ? AND client_id = ? LIMIT 1").bind(rtoSourceId, clientId).first<{ account_scope: PricingAccount; origin_zone: string; destination_zone: string; chargeable_weight_kg: number; client_breakdown_json: string }>() : null;
