@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-const [worker, page, component, navigation] = await Promise.all([
-  readFile(new URL("../src/index.ts", import.meta.url), "utf8"),
+const [page, component, navigation] = await Promise.all([
   readFile(new URL("../../app/dashboard/wallet/page.tsx", import.meta.url), "utf8"),
   readFile(new URL("../../components/dashboard/employee-wallet.tsx", import.meta.url), "utf8"),
   readFile(new URL("../../components/navigation/navigation-config.ts", import.meta.url), "utf8"),
