@@ -43,6 +43,8 @@ export default function EmployeeWallet() {
     }
   }, [can]);
 
+  // The fetch intentionally synchronizes local loading/data state with the employee permission scope.
+  // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { void load(); }, [load]);
 
   if (!can("admin.wallet.view")) return null;

@@ -38,6 +38,8 @@ export default function EmployeeAddresses({ clientId }: { clientId?: string }) {
     }
   }, [can, clientId]);
 
+  // The fetch intentionally synchronizes local loading/data state with the assigned-client scope.
+  // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { void load(); }, [load]);
 
   if (!can("admin.addresses.view")) return null;
