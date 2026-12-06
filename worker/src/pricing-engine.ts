@@ -45,6 +45,46 @@ export type PricingInput = {
   riskCharges?: Array<{ code: string; label: string; percent: number; minimum: number }>;
 };
 
+export const ODA_CLIENT_OVERRIDE_RULE = "oda_client_minimum_override";
+export const DEFAULT_ODA_MINIMUM = 750;
+export const BOOKSCFT10_ODA_MINIMUM = 500;
+
+export function validOdaMinimum(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    && Number.isSafeInteger(Math.round(value * 100))
+    && Math.abs(value - Math.round(value * 100) / 100) < 1e-9;
+}
+
+/** An explicit version rule wins; legacy non-default minima retain agreed tariffs. */
+export function clientOdaMinimumOverride(rules: ReadonlyArray<{ code: string; value: number; minimum?: number }>): number | null {
+  const stored = rules.find((rule) => rule.code === ODA_CLIENT_OVERRIDE_RULE);
+  if (stored && validOdaMinimum(stored.value)) return stored.value;
+  const historic = rules.find((rule) => rule.code === "oda")?.minimum;
+  return validOdaMinimum(historic) && historic !== DEFAULT_ODA_MINIMUM ? historic : null;
+}
+
+export function accountOdaRules(rules: ChargeRule[], account: PricingAccount, clientOverride: number | null = null): ChargeRule[] {
+  const visible = rules.filter((rule) => rule.code !== ODA_CLIENT_OVERRIDE_RULE);
+  const existing = visible.find((rule) => rule.code === "oda");
+  if (existing?.enabled === false) return visible;
+  // Explicitly agreed flat ODA charges are not rewritten by an account default.
+  if (existing?.kind === "fixed" && clientOverride === null) {
+    return visible.map((rule) => rule === existing ? { ...rule, condition: "oda_or_opa" } : rule);
+  }
+  const normalized = account.trim().toUpperCase().replace(/\s+/g, " ");
+  const books = /^(?:PSS\s*)?BOOKS?CFT10 B2BC$/.test(normalized);
+  const minimum = clientOverride ?? clientOdaMinimumOverride(visible) ?? (books ? BOOKSCFT10_ODA_MINIMUM : DEFAULT_ODA_MINIMUM);
+  const original: ChargeRule = existing ?? {
+    code: "oda", label: "ODA surcharge", kind: "per_kg", value: 3, basis: "chargeable_weight",
+    condition: "oda_or_opa", marker: "*", displayOrder: 40,
+  };
+  const next: ChargeRule = {
+    ...original, minimum, condition: "oda_or_opa",
+    maximum: original.maximum === undefined ? undefined : Math.max(original.maximum, minimum),
+  };
+  return existing ? visible.map((rule) => rule === existing ? next : rule) : [...visible, next];
+}
+
 export type PricingLine = { code: string; label: string; amount: number; marker?: "*" };
 export type PricingResult = {
   versionId?: string;

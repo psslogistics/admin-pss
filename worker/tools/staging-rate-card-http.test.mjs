@@ -25,7 +25,17 @@ class LocalD1Statement {
 class LocalD1 {
   constructor() { this.db = new DatabaseSync(":memory:"); }
   prepare(sql) { return new LocalD1Statement(this.db, sql); }
-  async batch(statements) { return statements.map((statement) => statement.run()); }
+  async batch(statements) {
+    this.db.exec("BEGIN");
+    try {
+      const results = statements.map((statement) => statement.run());
+      this.db.exec("COMMIT");
+      return results;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
 }
 
 function jsonResponse(value, status = 200) { return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } }); }
@@ -71,7 +81,7 @@ async function workerForTest() {
   const bundlePath = path.join(os.tmpdir(), "pss-staging-worker-test.mjs");
   await build({ entryPoints: [path.join(root, "src", "index.ts")], bundle: true, format: "esm", platform: "node", outfile: bundlePath, logLevel: "silent" });
   const { default: worker } = await import(`${pathToFileURL(bundlePath).href}?${Date.now()}`);
-  const env = { DB: db, ENVIRONMENT: "staging", KYC_TEST_MODE: "true", KYC_TEST_CLIENT_IDS: CLIENT_ID, SUPABASE_URL: "http://isolated.test", SUPABASE_PUBLISHABLE_KEY: "test", ALLOWED_ORIGINS: "http://localhost:8787", ENABLE_PROVIDER_CALLS: "false", DELHIVERY_ENABLE_SHIPMENT_CREATION: "false", DELHIVERY_ENABLE_PICKUP_CREATION: "false" };
+  const env = { DB: db, API_KEY_PEPPER: "local-pilot-pepper", ENVIRONMENT: "staging", KYC_TEST_MODE: "true", KYC_TEST_CLIENT_IDS: CLIENT_ID, SUPABASE_URL: "http://isolated.test", SUPABASE_PUBLISHABLE_KEY: "test", ALLOWED_ORIGINS: "http://localhost:8787", ENABLE_PROVIDER_CALLS: "false", DELHIVERY_ENABLE_SHIPMENT_CREATION: "false", DELHIVERY_ENABLE_PICKUP_CREATION: "false" };
   const request = (url, init = {}) => worker.fetch(new Request(`http://localhost${url}`, { ...init, headers: { Authorization: `Bearer ${TOKEN}`, ...(init.headers ?? {}) } }), env, { waitUntil() {}, passThroughOnException() {} });
   return { db, apiKey, request, restore: () => { globalThis.fetch = originalFetch; } };
 }
@@ -88,6 +98,28 @@ test("isolated Worker HTTP pricing publication, quote resolution, and invalid re
     if (publish.status !== 201) console.log("publish failure", publish.status, await publish.clone().text());
     assert.equal(publish.status, 201);
     const versionId = (await publish.json()).data.id;
+    // Issued-key compatibility: preserve the pre-pepper hash, accept the
+    // newer salted hash, and keep tenant and scope boundaries unchanged.
+    for (const fixture of [
+      { id: "salted", token: "synthetic-salted-key", stored: hash("synthetic-salted-keylocal-pilot-pepper"), status: "active", expires: null },
+      { id: "expired", token: "synthetic-expired-key", stored: hash("synthetic-expired-key"), status: "active", expires: "2000-01-01T00:00:00Z" },
+      { id: "revoked", token: "synthetic-revoked-key", stored: hash("synthetic-revoked-key"), status: "revoked", expires: null },
+    ]) {
+      db.db.prepare("INSERT INTO api_keys (id, client_id, name, key_prefix, key_hash, environment, status, expires_at, created_by_user_id) VALUES (?,?,?,?,?,'test',?,?,?)")
+        .run(fixture.id, CLIENT_ID, "Synthetic test key", "test", fixture.stored, fixture.status, fixture.expires, USER_ID);
+    }
+    for (const key of [apiKey, "synthetic-salted-key"]) {
+      const me = await request("/v1/me", { headers: { Authorization: "ApiKey " + key } });
+      assert.equal(me.status, 200);
+      assert.equal((await me.json()).client_id, CLIENT_ID);
+    }
+    for (const key of ["synthetic-expired-key", "synthetic-revoked-key"]) {
+      assert.equal((await request("/v1/me", { headers: { Authorization: "ApiKey " + key } })).status, 401);
+    }
+    const restricted = await request("/v1/pricing/quotes", { method: "POST", headers: { Authorization: "ApiKey synthetic-salted-key" }, body: JSON.stringify({
+      client_id: CLIENT_ID, origin_pincode: "110001", destination_pincode: "201301", actual_weight_kg: 20, preview_only: true,
+    }) });
+    assert.equal(restricted.status, 403, "a valid key still needs the quotes.create scope");
     const quote = await request("/v1/pricing/quotes", { method: "POST", headers: { Authorization: `ApiKey ${apiKey} ` }, body: JSON.stringify({ client_id: CLIENT_ID, origin_pincode: "110001", destination_pincode: "201301", actual_weight_kg: 20, volumetric_weight_kg: 0, invoice_value: 1000, preview_only: true }) });
     assert.equal(quote.status, 200);
     const quoteBody = (await quote.json()).data;
@@ -114,5 +146,87 @@ test("isolated Worker HTTP pricing publication, quote resolution, and invalid re
     assert.equal(unchanged.versionId, versionId);
     assert.equal(unchanged.pricing_matrix_scope, "04");
     assert.deepEqual(unchanged.lines, exactBody.lines);
+    // Real HTTP handlers: provider-account defaults, explicit override, draft
+    // isolation and non-ODA behavior. The fixture never contacts a courier.
+    assert.equal(unchanged.lines.some((line) => line.code === "oda"), false);
+    db.db.prepare("UPDATE delhivery_b2b_pincode_zones SET oda = 1 WHERE pincode = ?").run("201301");
+    const quoteFor = async (account, weight = 20) => {
+      const response = await request("/v1/pricing/quotes", { method: "POST", body: JSON.stringify({
+        client_id: CLIENT_ID, account_code: account, origin_pincode: "110001", destination_pincode: "201301",
+        actual_weight_kg: weight, volumetric_weight_kg: 0, invoice_value: 1000, preview_only: true,
+      }) });
+      assert.equal(response.status, 200, await response.clone().text());
+      return (await response.json()).data;
+    };
+    const odaOn = (result) => result.lines.find((line) => line.code === "oda")?.amount;
+    const defaultQuote = await quoteFor("04");
+    assert.equal(defaultQuote.versionId, versionId);
+    assert.equal(odaOn(defaultQuote), 750);
+    assert.equal(odaOn(await quoteFor("PSSBOOKSCFT10 B2BC")), 500);
+    assert.equal(odaOn(await quoteFor("PSSBOOKCFT10 B2BC")), 500);
+    assert.equal(odaOn(await quoteFor("PSSBOOKSCFT10 B2BC", 300)), 900, "the per-kg charge still wins above the minimum");
+
+    const draftPayload = { client_id: CLIENT_ID, source_rate_card_ids: { other: SOURCE_CARD },
+      rate_matrices: { other: matrix, "04": legacyMatrix }, charge_rules: rules, status: "draft" };
+    const update = (value, key, authorization) => request("/v1/pricing/versions", {
+      method: "POST", headers: { "Idempotency-Key": key, ...(authorization ? { Authorization: authorization } : {}) },
+      body: JSON.stringify({ ...draftPayload, oda_minimum_override: value }),
+    });
+    for (const [index, value] of [-5, 0.001, "500"].entries()) {
+      assert.equal((await update(value, "oda-invalid-" + index)).status, 400);
+    }
+    assert.equal((await update(625.50, "oda-client-denied", "ApiKey " + apiKey)).status, 403);
+    const draft = await update(625.50, "oda-draft");
+    assert.equal(draft.status, 201, await draft.clone().text());
+    const draftId = (await draft.json()).data.id;
+    const detail = await request("/v1/pricing/versions/" + draftId);
+    assert.equal(detail.status, 200, await detail.clone().text());
+    const detailBody = (await detail.json()).data;
+    assert.equal(detailBody.oda_minimum_override, 625.50);
+    assert.ok(detailBody.charge_rules.every((rule) => rule.code !== "oda_client_minimum_override"));
+    assert.equal(odaOn(await quoteFor("PSSBOOKSCFT10 B2BC")), 500, "a draft must not alter customer charges");
+    const activated = await request("/v1/pricing/versions/" + draftId + "/publish", {
+      method: "POST", headers: { "Idempotency-Key": "oda-activate" }, body: "{}",
+    });
+    assert.equal(activated.status, 200, await activated.clone().text());
+    const overridden = await quoteFor("PSSBOOKSCFT10 B2BC");
+    assert.equal(overridden.versionId, draftId);
+    assert.equal(odaOn(overridden), 625.50);
+    assert.equal(odaOn(await quoteFor("04")), 625.50);
+    // Dedicated ODA-only edit cannot alter a customer's freight matrices,
+    // GST, divisor, source file, or other charges, even if they are non-default.
+    db.db.prepare("UPDATE pricing_versions SET volumetric_divisor=4000, gst_percent=12 WHERE id=?").run(draftId);
+    const getVersion = async (id) => {
+      const res = await request("/v1/pricing/versions/" + id);
+      assert.equal(res.status, 200, await res.clone().text());
+      return (await res.json()).data;
+    };
+    const beforeOdaEdit = await getVersion(draftId);
+    const odaEdit = (id, override, key, authorization) => request("/v1/pricing/versions/" + id + "/oda-minimum", {
+      method: "POST", headers: { "Idempotency-Key": key, ...(authorization ? { Authorization: authorization } : {}) },
+      body: JSON.stringify({ oda_minimum_override: override }),
+    });
+    assert.equal((await odaEdit(draftId, 400, "deny-live-key-policy-edit", "ApiKey " + apiKey)).status, 403);
+    assert.equal((await odaEdit(draftId, -1, "invalid-oda-only")).status, 400);
+    const edit = await odaEdit(draftId, 575, "oda-only-1");
+    assert.equal(edit.status, 201, await edit.clone().text());
+    const editId = (await edit.json()).data.id;
+    assert.equal((await (await odaEdit(draftId, 575, "oda-only-1")).json()).data.id, editId);
+    assert.equal((await odaEdit(draftId, 600, "oda-only-stale")).status, 409);
+    const afterOdaEdit = await getVersion(editId);
+    assert.equal(afterOdaEdit.version.volumetric_divisor, 4000);
+    assert.equal(afterOdaEdit.version.gst_percent, 12);
+    assert.equal(afterOdaEdit.version.source_rate_card_id, beforeOdaEdit.version.source_rate_card_id);
+    assert.deepEqual(afterOdaEdit.rate_matrices, beforeOdaEdit.rate_matrices);
+    assert.deepEqual(afterOdaEdit.charge_rules, beforeOdaEdit.charge_rules);
+    assert.equal(afterOdaEdit.oda_minimum_override, 575);
+    assert.equal(odaOn(await quoteFor("PSSBOOKSCFT10 B2BC")), 575);
+
+    const reset = await odaEdit(editId, null, "oda-only-reset");
+    assert.equal(reset.status, 201, await reset.clone().text());
+    assert.equal((await getVersion((await reset.json()).data.id)).oda_minimum_override, null);
+    assert.equal(odaOn(await quoteFor("PSSBOOKSCFT10 B2BC")), 500);
+    assert.equal(odaOn(await quoteFor("04")), 750);
+    assert.equal((await getVersion(draftId)).oda_minimum_override, 625.50, "previous policy remains attached to its retired version");
   } finally { restore(); }
 });

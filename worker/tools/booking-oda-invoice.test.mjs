@@ -10,7 +10,7 @@ const source = new URL("../src/index.ts", import.meta.url);
 // Replace only external account, KYC, and carrier adapters inside this in-memory bundle.
 const adapters = `
 resolveDelhiveryProviderAccountId = async () => "fixture-account";
-bookingProviderAccountDiagnostics = async () => ({ eligible: [{ id: "fixture-account", account_name: "" }], accounts: [] });
+bookingProviderAccountDiagnostics = async (env) => ({ eligible: [await env.DB.prepare("SELECT id, account_name FROM provider_accounts WHERE id = ?").bind("fixture-account").first()], accounts: [] });
 verifyDelhiveryServiceability = async (_env, _from, to) => ({ ok: true, provenance: "live_provider", origin: {}, destination: { oda: to === "000001" } });
 safeProviderRequest = async (_env, _provider, action, payload) => providerTestDouble(action, payload);
 loadBookingKyc = async () => ({ available: true, profile: { status: "approved", gst_number: "MOCK-GSTIN", pan_number: "MOCK-PAN", aadhaar_number: "MOCK-AADHAAR" } });
@@ -207,6 +207,32 @@ for (const oda of [true, false]) {
   assert.equal((await request(endpoint, correction, true, operatorKey)).body.data.invoice_adjustment_amount, 0);
   assert.equal((await request("billing")).body.data.find(r => r.id === record.id).amendments.length, 1);
 }
+sql.exec("UPDATE provider_accounts SET account_name='PSSBOOKSCFT10 B2BC' WHERE id='fixture-account'");
+const booksDestination = { ...address, pincode: "000001" };
+const booksQuote = await request("pricing/quotes", { provider_account_id: "fixture-account",
+  origin_pincode: address.pincode, destination_pincode: booksDestination.pincode,
+  actual_weight_kg: 10, volumetric_weight_kg: 36, invoice_value: 1000, risk_type: "carrier",
+  origin_city: address.city, destination_city: address.city, origin_state: address.state, destination_state: address.state });
+assert.equal(booksQuote.status, 200, JSON.stringify(booksQuote.body));
+assert.equal(booksQuote.body.data.lines.find((line) => line.code === "oda")?.amount, 500);
+const booksBooking = await request("shipments", { ...payload, provider: "delhivery", provider_account_id: "fixture-account", pieces: 3,
+  description: "Synthetic BooksCFT10 ODA", origin: "Mock origin", destination: "Mock destination",
+  destination_address: booksDestination, order_id: "fixture-books-oda", invoice_reference: "mock-books-oda",
+  pricing_quote_id: booksQuote.body.data.quote_id,
+  invoice_documents: [{ name: "fixture.pdf", content_type: "application/pdf", body_base64: "JVBERi0xLjQKJSVFT0Y=" }] });
+assert.equal(booksBooking.status, 201, JSON.stringify(booksBooking.body));
+const booksInvoice = (await request("billing")).body.data.find((row) => row.shipment_id === booksBooking.body.data.id);
+assert.equal(booksInvoice.line_items.find((line) => line.code === "oda").amount, 500);
+assert.ok(createInvoicePdf(booksInvoice).doc.output().includes("500.00"));
+const historicalBooks = await createShipmentPricingQuote({ DB }, "mock", { ...payload, provider_account_id: "fixture-account" }, "legacy-reweigh", "mock", true);
+assert.equal(JSON.parse(historicalBooks.client_breakdown_json).lines.find((line) => line.code === "oda").amount, 750, "pre-policy invoice retains its original ODA minimum");
+const reconciledBooks = sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(booksBooking.body.data.id);
+const booksReweigh = await request("weight-reconciliation/" + reconciledBooks.id + "/provider-update", { measured_weight_kg: 60 }, true, operatorKey);
+assert.equal(booksReweigh.status, 200, JSON.stringify(booksReweigh.body));
+const amendedBooks = (await request("billing")).body.data.find((row) => row.id === booksInvoice.id);
+assert.equal(amendedBooks.pricing.chargeableWeightKg, 60);
+assert.equal(amendedBooks.line_items.find((line) => line.code === "oda").amount, 500);
+sql.exec("UPDATE provider_accounts SET account_name='' WHERE id='fixture-account'");
 const boundaryInput = { origin_pincode: address.pincode, destination_pincode: "000002", origin_city: "Delhi",
   origin_state: "Delhi", destination_city: "Delhi", destination_state: "Delhi", preview_only: true, include_insurance: false };
 for (const [weight, expected] of [[20, 170], [20.01,169.93]]) {

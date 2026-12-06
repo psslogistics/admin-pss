@@ -1,4 +1,4 @@
-import { calculatePssRate, defaultRateRows, normalizeLegacySharedB2BMinimum, standardB2BRiskCharges, usesStandardB2BFreightFloor, type ChargeRule, type PricingAccount } from "./pricing-engine";
+import { accountOdaRules, calculatePssRate, clientOdaMinimumOverride, DEFAULT_ODA_MINIMUM, defaultRateRows, ODA_CLIENT_OVERRIDE_RULE, validOdaMinimum, normalizeLegacySharedB2BMinimum, standardB2BRiskCharges, usesStandardB2BFreightFloor, type ChargeRule, type PricingAccount } from "./pricing-engine";
 import { canonicalDelhiveryWarehouseName, delhiveryFacilityMatches, isVerifiedDelhiveryWarehouse } from "./warehouse-identity";
 import { evaluateDelhiveryServiceability, serviceabilityCacheKey } from "./serviceability";
 import { providerManagedShipmentFields } from "./shipment-protection";
@@ -932,7 +932,7 @@ async function ensureDefaultClientPricing(env: Env, clientId: string, actor = "s
   const defaultRules: Array<{ code: string; label: string; kind: ChargeRule["kind"]; value: number; basis: ChargeRule["basis"]; minimum?: number; marker?: "*"; condition?: "oda_or_opa"; displayOrder: number }> = [
     { code: "docket", label: "Docket / LR charge", kind: "fixed", value: 50, basis: "freight", displayOrder: 10 },
     { code: "fuel", label: "Fuel surcharge", kind: "percent", value: 10, basis: "freight", displayOrder: 20 },
-    { code: "oda", label: "ODA surcharge", kind: "per_kg", value: 3, basis: "chargeable_weight", minimum: 750, condition: "oda_or_opa", marker: "*", displayOrder: 40 },
+    { code: "oda", label: "ODA surcharge", kind: "per_kg", value: 3, basis: "chargeable_weight", minimum: DEFAULT_ODA_MINIMUM, condition: "oda_or_opa", marker: "*", displayOrder: 40 },
     { code: "minimum_freight", label: "Minimum waybill freight", kind: "minimum", value: 500, basis: "subtotal", displayOrder: 60 },
   ];
   for (const rule of defaultRules) {
@@ -1073,7 +1073,7 @@ function fujiyamaContractRules(lane: "forward" | "reverse"): ChargeRule[] {
         { code: "minimum_freight", label: "Minimum waybill freight", kind: "minimum", value: 450, basis: "subtotal", displayOrder: 60 },
       ];
 }
-async function createShipmentPricingQuote(env: Env, clientId: string, payload: Record<string, unknown>, createdByUserId: string, versionIdOverride?: string, providerOda = false): Promise<PricingQuoteRecord> {
+async function createShipmentPricingQuote(env: Env, clientId: string, payload: Record<string, unknown>, createdByUserId: string, versionIdOverride?: string, providerOda = false, policy: { usePublishedFallback?: boolean; odaMinimum?: number } = {}): Promise<PricingQuoteRecord> {
   const origin = shipmentAddress(payload.origin_address); const destination = shipmentAddress(payload.destination_address);
   if (!origin || !destination) throw new Error("PRICING_ADDRESS_REQUIRED");
   const isFujiyamaClient = clientId === FUJIYAMA_FORWARD_CLIENT_ID || clientId === FUJIYAMA_REVERSE_CLIENT_ID;
@@ -1103,7 +1103,13 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
   const activeVersion = version ?? await ensureDefaultClientPricing(env, clientId, createdByUserId);
   if (!activeVersion) throw new Error("PRICING_NOT_CONFIGURED");
   const rules = await env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order ASC, code ASC").bind(activeVersion.id).all<{ code: string; label: string; calculation_type: ChargeRule["kind"]; value: number; basis: ChargeRule["basis"]; minimum_value: number | null; maximum_value: number | null; enabled: number; marker: "*" | null; condition: "oda_or_opa" | null; display_order: number }>();
-  const matrixRows = await env.DB.prepare("SELECT origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? AND account_scope = ?").bind(activeVersion.id, account).all<{ origin_zone: string; destination_zone: string; rate_per_kg: number }>();
+  const exactRows = await env.DB.prepare("SELECT origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? AND account_scope = ?").bind(activeVersion.id, account).all<{ origin_zone: string; destination_zone: string; rate_per_kg: number }>();
+  // Use the published fallback only when validating an accepted quote (or
+  // repricing a recorded fallback). Unquoted API bookings keep their existing behavior.
+  const usedPublishedFallback = policy.usePublishedFallback === true && !rto && !fujiyamaLane && account !== "other" && exactRows.results.length === 0;
+  const matrixRows = usedPublishedFallback
+    ? await env.DB.prepare("SELECT origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? AND account_scope = 'other'").bind(activeVersion.id).all<{ origin_zone: string; destination_zone: string; rate_per_kg: number }>()
+    : exactRows;
   const [originPin, destinationPin] = await Promise.all([pricingPincode(env, origin.pincode), pricingPincode(env, destination.pincode)]);
   const originCity = originPin?.facility_city ?? origin.city; const destinationCity = destinationPin?.facility_city ?? destination.city;
   const originState = originPin?.facility_state ?? origin.state; const destinationState = destinationPin?.facility_state ?? destination.state;
@@ -1142,7 +1148,15 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
       ? Object.fromEntries(Object.entries(FUJIYAMA_REVERSE_RATES).map(([zone, rate]) => [`${zone}->North`, rate]))
       : Object.fromEntries(matrixRows.results.map((row) => [`${row.origin_zone}->${row.destination_zone}`, Number(row.rate_per_kg)]));
   const carrierRiskForQuote = payload.risk_type === "carrier";
-  const effectiveRules = fujiyamaLane || rto ? fujiyamaRules : normalizeLegacySharedB2BMinimum(fujiyamaRules, activeVersion);
+  const bookingBaseRules = fujiyamaLane || rto ? fujiyamaRules : normalizeLegacySharedB2BMinimum(fujiyamaRules, activeVersion);
+  const bookingOverride = clientOdaMinimumOverride(rules.results.map((row) => ({ code: row.code, value: row.value, minimum: row.minimum_value ?? undefined })));
+  // A reweigh on a pre-policy booking must not apply the new ODA minimum
+  // retroactively. New bookings record the applied minimum with the snapshot.
+  const applyOdaPolicy = !rto && (!versionIdOverride || validOdaMinimum(policy.odaMinimum));
+  const effectiveRules = applyOdaPolicy
+    ? accountOdaRules(bookingBaseRules, account, policy.odaMinimum ?? bookingOverride)
+    : bookingBaseRules.filter((rule) => rule.code !== ODA_CLIENT_OVERRIDE_RULE);
+  const appliedOdaMinimum = applyOdaPolicy ? effectiveRules.find((rule) => rule.code === "oda" && rule.enabled !== false)?.minimum : undefined;
   const useStandardFreightFloor = !fujiyamaLane && !rto && Number(activeVersion.minimum_weight_kg ?? 20) === 20 && usesStandardB2BFreightFloor(effectiveRules);
   const result = calculatePssRate({ useStandardFreightFloor, account, originCity, destinationCity, originState, destinationState, actualWeightKg, volumetricWeightKg, invoiceValue, rto: fujiyamaLane ? false : rto, forwardRatePerKg: fujiyamaLane ? undefined : forwardRatePerKg, forwardOriginZoneOverride: rtoSource?.origin_zone, forwardDestinationZoneOverride: rtoSource?.destination_zone, originZoneOverride: fujiyamaOriginZone ?? undefined, destinationZoneOverride: fujiyamaDestinationZone ?? undefined, minimumWeightKg: Number(activeVersion.minimum_weight_kg ?? 20), gstPercent: Number(activeVersion.gst_percent ?? 18), versionId: activeVersion.id, oda, opa: false, rateMatrix: laneMatrix, chargeRules: effectiveRules, riskCharges: fujiyamaLane === "forward" ? [{ code: "rov", label: "ROV", percent: 0.3, minimum: 80 }] : fujiyamaLane === "reverse" ? [{ code: "rov", label: "ROV", percent: 0.2, minimum: 65 }, { code: "owner_risk", label: "Owner risk", percent: 0.1, minimum: 100 }] : useStandardFreightFloor ? standardB2BRiskCharges(carrierRiskForQuote) : [] });
   if (!fujiyamaLane && !useStandardFreightFloor) {
@@ -1151,7 +1165,8 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
     result.lines.push({ code: carrierRisk ? "carrier_risk" : "owner_risk", label: carrierRisk ? "Carrier risk fee" : "Owner risk fee", amount: riskFee });
     result.total = Number(result.total) + riskFee;
   }
-  const quoteId = crypto.randomUUID(); const breakdown = JSON.stringify(result);
+  const quoteId = crypto.randomUUID();
+  const breakdown = JSON.stringify({ ...result, ...(usedPublishedFallback ? { published_pricing_matrix_fallback: true } : {}), ...(appliedOdaMinimum === undefined ? {} : { oda_policy_minimum: appliedOdaMinimum }) });
   await env.DB.prepare("INSERT INTO pricing_quotes (id, client_id, version_id, account_scope, origin_zone, destination_zone, chargeable_weight_kg, client_breakdown_json, expires_at, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+15 minutes'), ?)").bind(quoteId, clientId, activeVersion.id, account, result.originZone, result.destinationZone, result.chargeableWeightKg, breakdown, createdByUserId).run();
   return { id: quoteId, version_id: activeVersion.id, account_scope: account, origin_zone: result.originZone, destination_zone: result.destinationZone, chargeable_weight_kg: result.chargeableWeightKg, client_breakdown_json: breakdown };
 }
@@ -6185,7 +6200,7 @@ const worker = {
         const pricingStartedAt = Date.now();
         if (provider === "delhivery") {
           try {
-            const recalculatedQuote = await createShipmentPricingQuote(env, clientId, payload, auth.userId ?? `api:${clientId}`, undefined, bookingProviderOda);
+            const recalculatedQuote = await createShipmentPricingQuote(env, clientId, payload, auth.userId ?? `api:${clientId}`, undefined, bookingProviderOda, { usePublishedFallback: Boolean(submittedPricingQuote) });
             if (submittedPricingQuote) {
               const submittedTotal = Number((JSON.parse(submittedPricingQuote.client_breakdown_json) as { total?: number }).total ?? NaN);
               const recalculatedTotal = Number((JSON.parse(recalculatedQuote.client_breakdown_json) as { total?: number }).total ?? NaN);
@@ -8017,9 +8032,9 @@ const worker = {
           try {
             const originAddress = JSON.parse(shipment.origin_address_json) as Record<string, unknown>;
             const destinationAddress = JSON.parse(shipment.destination_address_json) as Record<string, unknown>;
-            const bookedPricing = JSON.parse(currentSnapshot.client_breakdown_json) as { oda?: boolean; lines?: Array<{ code?: string }> };
+            const bookedPricing = JSON.parse(currentSnapshot.client_breakdown_json) as { oda?: boolean; published_pricing_matrix_fallback?: boolean; oda_policy_minimum?: number; lines?: Array<{ code?: string }> };
             const carrierRisk = bookedPricing.lines?.some(line => line.code === "carrier_risk");
-            repricedQuote = await createShipmentPricingQuote(env, reconciliation.client_id, { risk_type: carrierRisk ? "carrier" : "owner", origin_address: originAddress, destination_address: destinationAddress, total_weight_kg: effectiveWeightKg, declared_value: Number(shipment.declared_value ?? 0), account_code: currentSnapshot.account_scope, provider_account_id: shipment.provider_account_id ?? undefined }, `weight-reconciliation:${reconciliation.id}`, currentSnapshot.version_id, bookedPricing.oda === true);
+            repricedQuote = await createShipmentPricingQuote(env, reconciliation.client_id, { risk_type: carrierRisk ? "carrier" : "owner", origin_address: originAddress, destination_address: destinationAddress, total_weight_kg: effectiveWeightKg, declared_value: Number(shipment.declared_value ?? 0), account_code: currentSnapshot.account_scope, provider_account_id: shipment.provider_account_id ?? undefined }, `weight-reconciliation:${reconciliation.id}`, currentSnapshot.version_id, bookedPricing.oda === true, { usePublishedFallback: bookedPricing.published_pricing_matrix_fallback === true, odaMinimum: bookedPricing.oda_policy_minimum });
             const recalculatedAmount = Number((JSON.parse(repricedQuote.client_breakdown_json) as { total?: number }).total ?? 0);
             const currentAmount = Number(currentBilling.amount ?? 0);
             amendedInvoiceAmount = Math.max(currentAmount, recalculatedAmount);
@@ -8254,7 +8269,9 @@ const worker = {
          const oda = Boolean(originPin?.oda || destinationPin?.oda || providerOrigin.oda === true || providerDestination.oda === true);
          const chargeRules = fujiyamaLane ? fujiyamaContractRules(fujiyamaLane) : rules.results.map((rule) => ({ code: rule.code, label: rule.label, kind: rule.calculation_type, value: Number(rule.value), basis: rule.basis, minimum: rule.minimum_value === null ? undefined : Number(rule.minimum_value), maximum: rule.maximum_value === null ? undefined : Number(rule.maximum_value), enabled: Boolean(rule.enabled), marker: rule.marker ?? undefined, condition: rule.condition ?? undefined, displayOrder: Number(rule.display_order ?? 0) }));
          const includeInsurance = payload.include_insurance === undefined || payload.include_insurance === true;
-         const effectiveRules = fujiyamaLane || rto ? chargeRules : normalizeLegacySharedB2BMinimum(chargeRules, activeVersion);
+         const previewBaseRules = fujiyamaLane || rto ? chargeRules : normalizeLegacySharedB2BMinimum(chargeRules, activeVersion);
+         const previewOverride = clientOdaMinimumOverride(rules.results.map((row) => ({ code: row.code, value: row.value, minimum: row.minimum_value ?? undefined })));
+         const effectiveRules = rto ? previewBaseRules.filter((rule) => rule.code !== ODA_CLIENT_OVERRIDE_RULE) : accountOdaRules(previewBaseRules, account, previewOverride);
          const useStandardFreightFloor = !fujiyamaLane && !rto && Number(activeVersion.minimum_weight_kg ?? 20) === 20 && usesStandardB2BFreightFloor(effectiveRules);
          const result = calculatePssRate({ useStandardFreightFloor, account, originCity, destinationCity, originState, destinationState, actualWeightKg, volumetricWeightKg, invoiceValue, rto: fujiyamaLane ? false : rto, forwardRatePerKg, forwardOriginZoneOverride: rtoSource?.origin_zone, forwardDestinationZoneOverride: rtoSource?.destination_zone, originZoneOverride: fujiyamaOriginZone ?? undefined, destinationZoneOverride: fujiyamaDestinationZone ?? undefined, minimumWeightKg: Number(fujiyamaLane ? 20 : activeVersion.minimum_weight_kg ?? 20), gstPercent: Number(activeVersion.gst_percent ?? 18), versionId: activeVersion.id, oda, opa: false, rateMatrix, riskCharges: fujiyamaLane === "forward" ? [{ code: "rov", label: "ROV", percent: 0.3, minimum: 80 }] : fujiyamaLane === "reverse" ? [{ code: "rov", label: "ROV", percent: 0.2, minimum: 65 }, { code: "owner_risk", label: "Owner risk", percent: 0.1, minimum: 100 }] : useStandardFreightFloor && includeInsurance ? standardB2BRiskCharges(payload.risk_type === "carrier") : [], chargeRules: effectiveRules });
         // Existing booking callers omit this field and retain the historical
@@ -8298,11 +8315,21 @@ const worker = {
           condition: row.condition == null ? undefined : row.condition as ChargeRule["condition"],
         })), activeVersion);
         const isStandard = !fujiyamaLane && Number(activeVersion.minimum_weight_kg ?? 20) === 20 && usesStandardB2BFreightFloor(normalizedAssigned);
-        const contractRules = fujiyamaLane ? fujiyamaContractRules(fujiyamaLane).map((rule) => ({ code: rule.code, label: rule.label, calculation_type: rule.kind, value: rule.value, basis: rule.basis, minimum_value: rule.minimum ?? null, maximum_value: rule.maximum ?? null, enabled: rule.enabled === false ? 0 : 1, marker: rule.marker ?? null })) :
-          assignedRules.map((row) => isStandard && row.code === "minimum_freight" ? { ...row, label: "Minimum freight + docket floor (before surcharges)", value: 350, basis: "freight_plus_docket" } : row);
+        const assignedOverride = clientOdaMinimumOverride(normalizedAssigned);
+        const publicRules = fujiyamaLane ? fujiyamaContractRules(fujiyamaLane) : normalizedAssigned;
+        const accountRules = (scope: string) => accountOdaRules(publicRules, scope, assignedOverride);
+        const odaMinimums = Object.fromEntries(Object.keys(matrices).map((scope) => {
+          const odaRule = accountRules(scope).find((rule) => rule.code === "oda" && rule.enabled !== false);
+          return [scope, odaRule?.minimum ?? null];
+        }));
+        const contractRules = accountRules("other").map((rule) => {
+          const raw = assignedRules.find((row) => row.code === rule.code);
+          const result = { code: rule.code, label: rule.label, calculation_type: rule.kind, value: rule.value, basis: rule.basis, minimum_value: rule.minimum ?? null, maximum_value: rule.maximum ?? null, enabled: rule.enabled === false ? 0 : 1, marker: rule.marker ?? raw?.marker ?? null, condition: rule.condition ?? null };
+          return isStandard && rule.code === "minimum_freight" ? { ...result, label: "Minimum freight + docket floor (before surcharges)", value: 350, basis: "freight_plus_docket" } : result;
+        });
         const publicVersion = { id: activeVersion.id, status: activeVersion.status, effective_at: activeVersion.effective_at, minimum_weight_kg: activeVersion.minimum_weight_kg, volumetric_divisor: activeVersion.volumetric_divisor, gst_percent: activeVersion.gst_percent };
         const versionData = fujiyamaLane ? { ...publicVersion, minimum_weight_kg: 20, volumetric_divisor: 2700, gst_percent: 18, contract_lane: fujiyamaLane } : publicVersion;
-        return json({ ok: true, data: { version: versionData, rate_matrices: fujiyamaLane ? { other: contractMatrix } : matrices, charge_rules: contractRules, zone_definitions: fujiyamaLane ? fujiyamaContractZoneDefinitions(fujiyamaLane) : [], tat: fujiyamaLane ? (fujiyamaLane === "forward" ? { North: "4 days", West: "5 days", South: "6 days", East: "6 days", "North East": "9 days" } : { "North to North": "2-3 days", "West to North": "3-4 days", "South to North": "4-5 days", "East to North": "5-6 days", "North East to North": "6-7 days" }) : {} } }, 200, headers);
+        return json({ ok: true, data: { version: versionData, rate_matrices: fujiyamaLane ? { other: contractMatrix } : matrices, charge_rules: contractRules, oda_minimums_by_account: odaMinimums, zone_definitions: fujiyamaLane ? fujiyamaContractZoneDefinitions(fujiyamaLane) : [], tat: fujiyamaLane ? (fujiyamaLane === "forward" ? { North: "4 days", West: "5 days", South: "6 days", East: "6 days", "North East": "9 days" } : { "North to North": "2-3 days", "West to North": "3-4 days", "South to North": "4-5 days", "East to North": "5-6 days", "North East to North": "6-7 days" }) : {} } }, 200, headers);
       }
       if (route === "/pricing/versions" && request.method === "GET") {
         if (!hasScope(auth, "pricing.read")) return error("FORBIDDEN", "Pricing view permission required", 403, id, headers);
@@ -8384,8 +8411,58 @@ const worker = {
         ]);
         const rate_matrices: Record<string, unknown[]> = { "04": [], "08": [], other: [] };
         for (const row of matrixRows.results as Array<Record<string, unknown>>) (rate_matrices[String(row.account_scope)] ??= []).push({ origin_zone: row.origin_zone, destination_zone: row.destination_zone, rate_per_kg: Number(row.rate_per_kg) });
-        return json({ ok: true, data: { version, rate_matrices, charge_rules: chargeRules.results } }, 200, headers);
+        return json({ ok: true, data: { version, rate_matrices, charge_rules: chargeRules.results.filter((row) => row.code !== ODA_CLIENT_OVERRIDE_RULE), oda_minimum_override: clientOdaMinimumOverride(chargeRules.results.map((row) => ({ code: String(row.code), value: Number(row.value), minimum: row.minimum_value == null ? undefined : Number(row.minimum_value) }))) } }, 200, headers);
       }
+      const odaOnlyVersion = route.match(/^\/pricing\/versions\/([^/]+)\/oda-minimum$/);
+      if (odaOnlyVersion && request.method === "POST") {
+        if (!hasRole(auth, ["super_admin"]) || !hasScope(auth, "pricing.manage") || !hasScope(auth, "pricing.publish")) return error("FORBIDDEN", "Super Admin pricing publication permission required", 403, id, headers);
+        const body = await bodyJson(request, 2048);
+        const minimum = body.oda_minimum_override;
+        if (minimum !== null && !validOdaMinimum(minimum)) return error("VALIDATION_ERROR", "Use a non-negative ODA minimum with up to two decimal places, or null for account defaults", 400, id, headers);
+        const currentId = odaOnlyVersion[1];
+        const current = await env.DB.prepare("SELECT id, client_id, status FROM pricing_versions WHERE id = ? AND provider = 'delhivery' AND service_level = 'b2b' LIMIT 1").bind(currentId).first<{ id: string; client_id: string; status: string }>();
+        if (!current || !canAccessClient(auth, current.client_id)) return error("NOT_FOUND", "Pricing version not found", 404, id, headers);
+        const idempotencyKey = request.headers.get("Idempotency-Key");
+        if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
+        const actor = auth.userId ?? "system";
+        const endpoint = `POST /v1/pricing/versions/${currentId}/oda-minimum`;
+        const requestHash = await payloadFingerprint(body);
+        const retry = await idempotentResponse(env, idempotencyKey, actor, endpoint, requestHash);
+        if (retry) return new Response(retry.response_body, { status: retry.response_status, headers: { ...headers, "content-type": "application/json" } });
+        if (current.status !== "active") return error("CONFLICT", "This pricing version is no longer active. Refresh before changing ODA.", 409, id, headers);
+        const nextId = crypto.randomUUID();
+        const statements = [
+          env.DB.prepare(`INSERT INTO pricing_versions (id, client_id, provider, service_level, status, effective_at,
+            source_rate_card_id, source_rate_card_ids_json, source_rate_card_object_path, source_rate_card_filename, source_rate_card_uploaded_at,
+            minimum_weight_kg, volumetric_divisor, gst_percent, created_by_user_id, published_by_user_id)
+            SELECT ?, client_id, provider, service_level, 'draft', CURRENT_TIMESTAMP, source_rate_card_id, source_rate_card_ids_json,
+            source_rate_card_object_path, source_rate_card_filename, source_rate_card_uploaded_at, minimum_weight_kg,
+            volumetric_divisor, gst_percent, ?, ? FROM pricing_versions WHERE id = ? AND status = 'active'`).bind(nextId, actor, actor, currentId),
+          env.DB.prepare(`INSERT INTO pricing_rate_matrix (id, version_id, account_scope, origin_zone, destination_zone, rate_per_kg)
+            SELECT lower(hex(randomblob(16))), ?, account_scope, origin_zone, destination_zone, rate_per_kg
+            FROM pricing_rate_matrix WHERE version_id = ? AND EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)`).bind(nextId, currentId, nextId),
+          env.DB.prepare(`INSERT INTO pricing_charge_rules (id, version_id, code, label, calculation_type, value, basis, minimum_value,
+            maximum_value, enabled, marker, condition, display_order)
+            SELECT lower(hex(randomblob(16))), ?, code, label, calculation_type, value, basis,
+            CASE WHEN ? = 1 AND code = 'oda' AND calculation_type = 'per_kg' THEN ? ELSE minimum_value END,
+            maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules
+            WHERE version_id = ? AND code <> ? AND EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)`).bind(nextId, minimum === null ? 1 : 0, DEFAULT_ODA_MINIMUM, currentId, ODA_CLIENT_OVERRIDE_RULE, nextId),
+        ];
+        if (minimum !== null) statements.push(env.DB.prepare(`INSERT INTO pricing_charge_rules (id, version_id, code, label, calculation_type, value, basis, enabled, display_order)
+          SELECT ?, ?, ?, 'Client ODA minimum configuration', 'fixed', ?, 'freight', 0, 0
+          WHERE EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)`).bind(crypto.randomUUID(), nextId, ODA_CLIENT_OVERRIDE_RULE, minimum, nextId));
+        statements.push(
+          env.DB.prepare("UPDATE pricing_versions SET status = 'retired', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)").bind(currentId, nextId),
+          env.DB.prepare("UPDATE pricing_versions SET status = 'active' WHERE id = ?").bind(nextId),
+        );
+        const result = await env.DB.batch(statements);
+        if (!result[0]?.meta?.changes) return error("CONFLICT", "Pricing changed during the update. Refresh and try again.", 409, id, headers);
+        const serialized = JSON.stringify({ ok: true, data: { id: nextId, client_id: current.client_id, status: "active", oda_minimum_override: minimum }, request_id: id });
+        await saveIdempotent(env, idempotencyKey, actor, endpoint, 201, serialized, requestHash);
+        await audit(env, ctx, auth, id, "pricing.oda_minimum_changed", "pricing_version", nextId, { previous_version_id: currentId, client_id: current.client_id, oda_minimum_override: minimum });
+        return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
+      }
+
       const pricingVersionPublish = route.match(new RegExp("^/pricing/versions/([^/]+)/publish$"));
       if (pricingVersionPublish && request.method === "POST") {
         if (!hasRole(auth, ["super_admin"]) || !hasScope(auth, "pricing.publish")) return error("FORBIDDEN", "Pricing publication permission required", 403, id, headers);
@@ -8430,7 +8507,10 @@ const worker = {
         const sourceCards = Object.fromEntries(sourceCardEntries) as Record<string, { id: string; account_code: string; object_path: string; original_filename: string; updated_at: string }>;
         const sourceRateCard = sourceCards.other ?? Object.values(sourceCards)[0];
         const rateMatrices = payload.rate_matrices && typeof payload.rate_matrices === "object" ? payload.rate_matrices as Record<string, unknown> : {};
-        const chargeRules = Array.isArray(payload.charge_rules) ? payload.charge_rules : [];
+        const chargeRules = Array.isArray(payload.charge_rules) ? [...payload.charge_rules] : [];
+        const odaMinimumOverride = payload.oda_minimum_override;
+        if (odaMinimumOverride !== undefined && odaMinimumOverride !== null && !validOdaMinimum(odaMinimumOverride)) return error("VALIDATION_ERROR", "The ODA minimum override must be a non-negative amount with up to two decimal places, or null for account defaults", 400, id, headers);
+        if (chargeRules.some((rule) => rule && typeof rule === "object" && String(rule.code ?? "").trim() === ODA_CLIENT_OVERRIDE_RULE)) return error("VALIDATION_ERROR", "Use the dedicated per-client ODA minimum field", 400, id, headers);
         if (!chargeRules.length) return error("VALIDATION_ERROR", "At least one client pricing charge rule is required", 400, id, headers);
         const allowedBases = new Set(["freight", "freight_plus_docket", "invoice_value", "chargeable_weight", "subtotal"]);
         const ruleCodes = new Set<string>();
@@ -8439,6 +8519,11 @@ const worker = {
           if (!code || ruleCodes.has(code) || !["fixed", "percent", "per_kg", "minimum", "maximum"].includes(kind) || !allowedBases.has(basis) || !Number.isFinite(value) || (minimum !== null && (!Number.isFinite(minimum) || minimum < 0)) || (maximum !== null && (!Number.isFinite(maximum) || maximum < 0))) return error("VALIDATION_ERROR", "Charge rules must have unique codes, supported types/bases, and finite values", 400, id, headers);
           ruleCodes.add(code);
         }
+        if (odaMinimumOverride === null) {
+          const odaRule = chargeRules.find((rule) => rule.code === "oda" && (rule.calculation_type ?? rule.kind) === "per_kg");
+          if (odaRule) odaRule.minimum = DEFAULT_ODA_MINIMUM;
+        }
+        if (validOdaMinimum(odaMinimumOverride)) chargeRules.push({ code: ODA_CLIENT_OVERRIDE_RULE, label: "Client ODA minimum configuration", calculation_type: "fixed", basis: "freight", value: odaMinimumOverride, enabled: false });
         const minimumWeight = Number(payload.minimum_weight_kg ?? 20); const volumetricDivisor = Number(payload.volumetric_divisor ?? 5000); const gstPercent = Number(payload.gst_percent ?? 18);
         if (!Number.isFinite(minimumWeight) || minimumWeight <= 0 || !Number.isFinite(volumetricDivisor) || volumetricDivisor <= 0 || !Number.isFinite(gstPercent) || gstPercent < 0 || gstPercent > 100) return error("VALIDATION_ERROR", "Minimum weight, volumetric divisor, and GST must be valid positive values", 400, id, headers);
         const requestedStatus = payload.status === "draft" ? "draft" : payload.status === undefined || payload.status === "active" ? "active" : "invalid";
