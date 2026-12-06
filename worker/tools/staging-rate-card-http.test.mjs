@@ -107,5 +107,12 @@ test("isolated Worker HTTP pricing publication, quote resolution, and invalid re
     const retained = db.db.prepare("SELECT id, status FROM pricing_versions WHERE client_id = ? AND status = 'active'").get(CLIENT_ID);
     assert.equal(retained.id, versionId);
     assert.equal(retained.status, "active");
+
+    const requote = await request("/v1/pricing/quotes", { method: "POST", body: JSON.stringify({ client_id: CLIENT_ID, account_code: "04", origin_pincode: "110001", destination_pincode: "201301", actual_weight_kg: 20, volumetric_weight_kg: 0, invoice_value: 1000, preview_only: true }) });
+    assert.equal(requote.status, 200);
+    const unchanged = (await requote.json()).data;
+    assert.equal(unchanged.versionId, versionId);
+    assert.equal(unchanged.pricing_matrix_scope, "04");
+    assert.deepEqual(unchanged.lines, exactBody.lines);
   } finally { restore(); }
 });
