@@ -9,7 +9,7 @@ node pilot/run.mjs
 node pilot/run.mjs --with-panels
 ```
 
-The second command expects sibling client-pss and master-pss checkouts, each with its locked dependencies installed. Neither command deploys anything, reads production credentials, copies customer data, or sends requests to a carrier. The recovery check loads the real Worker bundle into two separate loopback runtimes with disposable D1 and R2, blocks outbound fetches, and verifies the private-document download against the same content hash before and after recovery. The application's regular authentication and document-scope checks remain active.
+The second command expects sibling client-pss and master-pss checkouts, each with its locked dependencies installed. The disposable runtime requires a writable temporary directory. Neither command deploys anything, reads production credentials, copies customer data, or sends requests to a carrier. The recovery check loads the real Worker bundle into two separate loopback runtimes with disposable D1 and R2, blocks outbound fetches, and verifies the private-document download against the same content hash before and after recovery. The application's regular authentication and document-scope checks remain active.
 
 ## Prepare a hosted pilot only once resources exist
 

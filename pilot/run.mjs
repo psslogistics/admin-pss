@@ -15,6 +15,7 @@ const tasks=[
   [root,"pilot/check-pilot-config.mjs","--self-test"],
   [root,"pilot/pilot-runtime-recovery.mjs"],
   [root,"--test","worker/tools/kyc-test-identity.test.mjs","worker/tools/provider-test-double.test.mjs","worker/tools/staging-flow-contract.test.mjs"],
+  [root,"--test","worker/tools/staging-rate-card-http.test.mjs"],
   [root,"worker/tools/employee-rate-card-publish-contract.mjs"],
   [root,"worker/tools/employee-permission-parity-contract.mjs"],
   [root,"worker/tools/test-data-visibility-acceptance.mjs"],
