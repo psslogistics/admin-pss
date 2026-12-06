@@ -11,6 +11,9 @@ node pilot/run.mjs --with-panels
 
 The second command expects sibling client-pss and master-pss checkouts, each with its locked dependencies installed. The disposable runtime requires a writable temporary directory. Neither command deploys anything, reads production credentials, copies customer data, or sends requests to a carrier. The recovery check loads the real Worker bundle into two separate loopback runtimes with disposable D1 and R2, blocks outbound fetches, and verifies the private-document download against the same content hash before and after recovery. The application's regular authentication and document-scope checks remain active.
 
+## Browser staging console on 007
+
+With the sibling master-pss checkout available, run `node pilot/staging-console.mjs` from admin-pss, then open http://127.0.0.1:8791/ on the same computer and select **Run rate-card pilot**. Stop the server with Ctrl+C. The console is not the full Client/Master panel: it drives the real Master upload parser and real Worker handler with synthetic auth and in-memory storage. Each run starts empty, previews without saving, saves two source cards, activates the version, checks both rate scopes, rejects invalid imports, and compares the final quote. No production credentials, cloud resources, carrier calls, or customer data are needed.
 ## Prepare a hosted pilot only once resources exist
 
 Use a separately authorized staging Supabase project and staging-only identities, D1 database, private R2 bucket, Worker name and panel origins. Use the staging template as a starting point. No production data, service-role credentials, courier accounts, live webhooks, custom production routes or cron triggers. Keep real-provider calls and pickup/shipment creation disabled. If using KV, it must be separate. Keep environment secrets only in the new staging project and verify that panel preview env vars target staging services before signing in.
