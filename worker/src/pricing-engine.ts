@@ -150,6 +150,20 @@ function rateFor(account: PricingAccount, origin: string, destination: string) {
   return matrix[typedOrigin][ZONES.indexOf(typedDestination)];
 }
 
+/** Upgrade the legacy shared rule without changing any imported contract. */
+export function normalizeLegacySharedB2BMinimum(rules: ChargeRule[], version: { legacy_shared_default?: unknown; minimum_weight_kg?: unknown }): ChargeRule[] {
+  if (version.legacy_shared_default !== 1 || Number(version.minimum_weight_kg) !== 20) return rules;
+  const docket = rules.filter(rule => rule.code === "docket" && rule.enabled !== false);
+  const minimum = rules.filter(rule => rule.code === "minimum_freight");
+  const fuel = rules.filter(rule => rule.code === "fuel" && rule.enabled !== false);
+  if (docket.length !== 1 || docket[0].kind !== "fixed" || docket[0].value !== 50 || docket[0].basis !== "freight_plus_docket" ||
+      fuel.length !== 1 || fuel[0].kind !== "percent" || fuel[0].value !== 10 || fuel[0].basis !== "freight_plus_docket" ||
+      minimum.length !== 1 || minimum[0].enabled === false || minimum[0].kind !== "minimum" || minimum[0].value !== 0 ||
+      minimum[0].basis !== "subtotal" || minimum[0].condition !== undefined) return rules;
+  const upgraded: ChargeRule[] = rules.map(rule => rule === minimum[0] ? { ...rule, value: 350, basis: "freight_plus_docket" } : rule);
+  return usesStandardB2BFreightFloor(upgraded) ? upgraded : rules;
+}
+
 // Only the standard policy may replace a legacy standard waybill minimum.
 export function usesStandardB2BFreightFloor(rules: ChargeRule[]): boolean {
   const docket = rules.filter((rule) => rule.code === "docket" && rule.enabled !== false);

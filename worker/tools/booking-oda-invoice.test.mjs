@@ -55,8 +55,8 @@ const { BillingBreakdown } = await loadViewExports(adminRoot,"components/dashboa
 const { renderToStaticMarkup } = createRequire(join(adminRoot,"package.json"))("react-dom/server");
 const sql = new DatabaseSync(":memory:");
 sql.exec(`
-CREATE TABLE pricing_versions(id, client_id, provider, service_level, status, effective_at, minimum_weight_kg, gst_percent);
-INSERT INTO pricing_versions VALUES ('mock','mock','delhivery','b2b','active','2000-01-01',20,18);
+CREATE TABLE pricing_versions(id, client_id, provider, service_level, status, effective_at, minimum_weight_kg, gst_percent, source_rate_card_id, source_rate_card_ids_json);
+INSERT INTO pricing_versions VALUES ('mock','mock','delhivery','b2b','active','2000-01-01',20,18,NULL,NULL);
 CREATE TABLE pricing_charge_rules(version_id,code,label,calculation_type,value,basis,minimum_value,maximum_value,enabled,marker,condition,display_order);
 INSERT INTO pricing_charge_rules VALUES
 ('mock','docket','Docket','fixed',50,'freight',NULL,NULL,1,NULL,NULL,10),
@@ -214,6 +214,18 @@ for (const [weight, expected] of [[20, 170], [20.01,169.93]]) {
   assert.equal(result.status,200);
   assert.equal(result.body.data.lines.find(l => l.code === "minimum_freight")?.amount ?? 0, expected);
 }
+sql.exec("UPDATE pricing_charge_rules SET value=0 WHERE code='minimum_freight'; UPDATE pricing_charge_rules SET basis='freight_plus_docket' WHERE code IN ('fuel','docket')");
+const legacy = await request("pricing/quotes", { ...boundaryInput, actual_weight_kg: 20 });
+assert.equal(legacy.status, 200);
+assert.equal(legacy.body.data.lines.find(l => l.code === "minimum_freight")?.amount, 170);
+assert.equal(legacy.body.data.lines.find(l => l.code === "fuel")?.amount, 18);
+const legacyBooking = await createShipmentPricingQuote({ DB }, "mock", { ...payload, dimensions: [], total_weight_kg: 20 }, "mock");
+assert.equal(JSON.parse(legacyBooking.client_breakdown_json).lines.find(l => l.code === "minimum_freight")?.amount, 170);
+sql.exec("UPDATE pricing_versions SET source_rate_card_id='imported'");
+const imported = await request("pricing/quotes", { ...boundaryInput, actual_weight_kg: 20 });
+assert.equal(imported.status, 200);
+assert.equal(imported.body.data.lines.find(l => l.code === "minimum_freight"), undefined);
+sql.exec("UPDATE pricing_versions SET source_rate_card_id=NULL");
 sql.exec("UPDATE pricing_charge_rules SET value=450 WHERE code='minimum_freight'");
 const special = await request("pricing/quotes", { ...boundaryInput, actual_weight_kg: 20 });
 assert.equal(special.body.data.subtotal,450);
