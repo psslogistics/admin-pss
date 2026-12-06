@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+
+// Keep the rehearsal wholly local. Do not read Wrangler or dotenv config, or
+// pass through environment variables/secrets to the Worker. Every binding is
+// ephemeral and outbound HTTP fails closed.
+const origin = "https://pilot-panel.invalid";
+const api = "https://pss-pilot.invalid";
+const schema = (await Promise.all([
+  "schema.sql", "migrations/20260917_production_contract.sql", "migrations/20260930_delhivery_b2b_pricing.sql",
+].map((file) => readFile(new URL("../worker/" + file, import.meta.url), "utf8")))).join("\n");
+const [{ text: script }] = (await build({
+  entryPoints: [fileURLToPath(new URL("../worker/src/index.ts", import.meta.url))],
+  bundle: true, write: false, platform: "browser", format: "esm", target: "es2022",
+})).outputFiles;
+const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const doc = "pilot-recovery-document";
+const key = "test-only/pilot-recovery.txt";
+const bytes = Buffer.from("PSS SYNTHETIC PILOT RECOVERY ONLY\n", "utf8");
+const tokens = [
+  ["pilot-owner", "pilot-a", "synthetic-owner-key", true],
+  ["pilot-other", "pilot-b", "synthetic-other-key", true],
+  ["pilot-limited", "pilot-a", "synthetic-no-doc-scope-key", false],
+];
+let attemptedOutbound = 0;
+function runtime() {
+  return new Miniflare(convertV4MiniflareOptions({
+    modules: true, script, host: "127.0.0.1", port: 0,
+    compatibilityDate: "2026-09-17", compatibilityFlags: ["nodejs_compat"],
+    bindings: {
+      ENVIRONMENT: "staging",
+      KYC_TEST_MODE: "true",
+      ALLOWED_ORIGINS: origin,
+      ENABLE_PROVIDER_CALLS: "false",
+      DELHIVERY_ENABLE_SHIPMENT_CREATION: "false",
+      DELHIVERY_ENABLE_PICKUP_CREATION: "false",
+    },
+    d1Databases: { DB: "pilot-db" }, d1Persist: false,
+    r2Buckets: { FILES: "pilot-private" }, r2Persist: false,
+    outboundService() {
+      attemptedOutbound++;
+      return new Response("External HTTP is forbidden in the PSS pilot rehearsal", { status: 502 });
+    },
+  }));
+}
+
+async function initialize(mf) {
+  const db = await mf.getD1Database("DB");
+  const statements = schema.replace(/^\s*--[^\r\n]*/gm, "").split(";")
+    .map((s) => s.trim()).filter(Boolean);
+  await db.batch(statements.map((s) => db.prepare(s)));
+  for (const [id, client, token, scope] of tokens) {
+    await db.prepare("INSERT INTO api_keys (id, client_id, name, key_prefix, key_hash, environment, created_by_user_id) VALUES (?,?,?,?,?,'test',?)")
+      .bind(id, client, "TEST ONLY", "test", digest(token), "pilot-fixture").run();
+    if (scope) await db.prepare("INSERT INTO api_key_scopes (api_key_id, scope) VALUES (?,'documents.read')").bind(id).run();
+  }
+  return { db, bucket: await mf.getR2Bucket("FILES") };
+}
+
+async function putMetadata(db, row) {
+  await db.prepare("INSERT INTO shipment_documents (id, client_id, object_key, original_filename, content_type, file_size_bytes, uploaded_by_user_id) VALUES (?,?,?,?,?,?,?)")
+    .bind(row.id, row.client_id, row.object_key, row.original_filename, row.content_type, row.file_size_bytes, row.uploaded_by_user_id).run();
+}
+
+function get(mf, pathname, token, callerOrigin = origin) {
+  return mf.dispatchFetch(api + pathname, {
+    headers: { Origin: callerOrigin, ...(token ? { Authorization: "ApiKey " + token } : {}) },
+  });
+}
+
+async function verifyDocument(mf) {
+  const pathname = "/v1/documents/" + doc;
+  const response = await get(mf, pathname, tokens[0][2]);
+  const payload = Buffer.from(await response.arrayBuffer());
+  assert.equal(response.status, 200, payload.toString("utf8"));
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.equal(response.headers.get("content-disposition"), "attachment");
+  assert.equal(response.headers.get("content-type"), "text/plain");
+  assert.equal(digest(payload), digest(bytes));
+  assert.equal((await get(mf, pathname)).status, 401);
+  assert.equal((await get(mf, pathname, tokens[1][2])).status, 404, "another tenant cannot infer document existence");
+  assert.equal((await get(mf, pathname, tokens[2][2])).status, 403, "same tenant without scope cannot read");
+}
+
+const source = runtime();
+let receiver;
+try {
+  const first = await initialize(source);
+  const health = await get(source, "/health");
+  assert.equal(health.status, 200);
+  assert.equal(health.headers.get("access-control-allow-origin"), origin);
+  assert.deepEqual(await health.json(), { ok: true, environment: "staging" });
+  assert.equal((await get(source, "/health", undefined, "https://not-allowed.invalid")).status, 403);
+
+  await putMetadata(first.db, {
+    id: doc, client_id: "pilot-a", object_key: key, original_filename: "pilot-recovery.txt",
+    content_type: "text/plain", file_size_bytes: bytes.length, uploaded_by_user_id: "pilot-fixture",
+  });
+  await first.bucket.put(key, bytes, { httpMetadata: { contentType: "text/plain" }, customMetadata: { classification: "synthetic" } });
+  await verifyDocument(source);
+  const metadata = await first.db.prepare("SELECT * FROM shipment_documents WHERE id = ?").bind(doc).first();
+  const object = await first.bucket.get(metadata.object_key);
+  assert.ok(object);
+  const savedBytes = await object.arrayBuffer();
+
+  receiver = runtime();
+  const restored = await initialize(receiver);
+  await putMetadata(restored.db, metadata);
+  assert.equal(await restored.bucket.get(key), null, "receiver has no access to source storage");
+  assert.equal((await get(receiver, "/v1/documents/" + doc, tokens[0][2])).status, 404);
+  await restored.bucket.put(metadata.object_key, savedBytes, {
+    httpMetadata: object.httpMetadata, customMetadata: object.customMetadata,
+  });
+  assert.equal((await restored.bucket.head(key)).customMetadata.classification, "synthetic");
+  await verifyDocument(receiver);
+  assert.equal(attemptedOutbound, 0);
+  console.log("Local Worker pilot recovery passed: health, CORS, private document, cross-tenant denial, scope denial, missing-object handling, and SHA-256 recovery.");
+} finally {
+  await Promise.allSettled([source.dispose(), ...(receiver ? [receiver.dispose()] : [])]);
+}
