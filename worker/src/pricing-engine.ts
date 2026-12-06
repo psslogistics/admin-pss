@@ -193,8 +193,10 @@ export function calculatePssRate(input: PricingInput): PricingResult {
     const docket = orderedRules.find((rule) => rule.code === "docket")!;
     lines.push({ code: "docket", label: docket.label, amount: docket.value, ...(docket.marker ? { marker: docket.marker } : {}) });
     const freightAndDocket = roundMoney(context.freight + docket.value);
-    // The 20 kg weight floor and the monetary floor are separate.
-    const adjustment = chargeableWeightKg > (input.minimumWeightKg ?? 20) ? roundMoney(Math.max(0, 350 - freightAndDocket)) : 0;
+    // The configured minimum billable weight and the combined monetary floor
+    // are independent: standard freight plus docket must reach ₹350 at every
+    // billable weight, including below and exactly at the weight minimum.
+    const adjustment = roundMoney(Math.max(0, 350 - freightAndDocket));
     if (adjustment > 0) lines.push({ code: "minimum_freight", label: "Minimum freight + docket adjustment", amount: adjustment });
     context.freight_plus_docket = roundMoney(freightAndDocket + adjustment);
     context.subtotal = context.freight_plus_docket;

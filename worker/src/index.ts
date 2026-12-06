@@ -8296,7 +8296,7 @@ const worker = {
           condition: row.condition == null ? undefined : row.condition as ChargeRule["condition"],
         })));
         const contractRules = fujiyamaLane ? fujiyamaContractRules(fujiyamaLane).map((rule) => ({ code: rule.code, label: rule.label, calculation_type: rule.kind, value: rule.value, basis: rule.basis, minimum_value: rule.minimum ?? null, maximum_value: rule.maximum ?? null, enabled: rule.enabled === false ? 0 : 1, marker: rule.marker ?? null })) :
-          assignedRules.map((row) => isStandard && row.code === "minimum_freight" ? { ...row, label: "Minimum freight + docket above 20 kg (before surcharges)", value: 350, basis: "freight_plus_docket" } : row);
+          assignedRules.map((row) => isStandard && row.code === "minimum_freight" ? { ...row, label: "Minimum freight + docket floor (before surcharges)", value: 350, basis: "freight_plus_docket" } : row);
         const versionData = fujiyamaLane ? { ...(activeVersion as Record<string, unknown>), minimum_weight_kg: 20, volumetric_divisor: 2700, gst_percent: 18, contract_lane: fujiyamaLane } : activeVersion;
         return json({ ok: true, data: { version: versionData, rate_matrices: fujiyamaLane ? { other: contractMatrix } : matrices, charge_rules: contractRules, zone_definitions: fujiyamaLane ? fujiyamaContractZoneDefinitions(fujiyamaLane) : [], tat: fujiyamaLane ? (fujiyamaLane === "forward" ? { North: "4 days", West: "5 days", South: "6 days", East: "6 days", "North East": "9 days" } : { "North to North": "2-3 days", "West to North": "3-4 days", "South to North": "4-5 days", "East to North": "5-6 days", "North East to North": "6-7 days" }) : {} } }, 200, headers);
       }

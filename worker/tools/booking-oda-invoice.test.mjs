@@ -143,7 +143,7 @@ for (const oda of [true,false]) {
   assert.equal((await completeShipmentBilling({ DB }, "mock", shipment)).amount, oda ? 1420.01 : 535.01);
   assert.deepEqual(sql.prepare("SELECT code,amount FROM billing_line_items WHERE shipment_id=? ORDER BY display_order").all(shipment).map(l => [l.code,l.amount]), expected);
 }
-for (const [weight, adjustment] of [[20,0],[20.01,169.93]]) {
+for (const [weight, adjustment] of [[20,170],[20.01,169.93]]) {
   const quote = await createShipmentPricingQuote({ DB }, "mock", { ...payload, dimensions: [], total_weight_kg: weight }, "mock");
   const lines = JSON.parse(quote.client_breakdown_json).lines;
   assert.equal(lines.find(l => l.code === "minimum_freight")?.amount ?? 0, adjustment);
@@ -209,7 +209,7 @@ for (const oda of [true, false]) {
 }
 const boundaryInput = { origin_pincode: address.pincode, destination_pincode: "000002", origin_city: "Delhi",
   origin_state: "Delhi", destination_city: "Delhi", destination_state: "Delhi", preview_only: true, include_insurance: false };
-for (const [weight, expected] of [[20, 0], [20.01,169.93]]) {
+for (const [weight, expected] of [[20, 170], [20.01,169.93]]) {
   const result = await request("pricing/quotes", { ...boundaryInput, actual_weight_kg: weight });
   assert.equal(result.status,200);
   assert.equal(result.body.data.lines.find(l => l.code === "minimum_freight")?.amount ?? 0, expected);
