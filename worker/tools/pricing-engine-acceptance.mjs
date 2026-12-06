@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { calculatePssRate } from "../src/pricing-engine.ts";
+import { calculatePssRate, standardB2BRiskCharges, usesStandardB2BFreightFloor } from "../src/pricing-engine.ts";
 
 const base = {
   actualWeightKg: 10,
@@ -145,4 +145,31 @@ assert.equal(gst.subtotal, 364);
 assert.equal(gst.gst, 65.52);
 assert.equal(gst.total, 429.52);
 
+const standardRules = [
+  { code: "docket", label: "Docket", kind: "fixed", value: 50, displayOrder: 10 },
+  { code: "fuel", label: "Fuel", kind: "percent", basis: "freight", value: 10, displayOrder: 20 },
+  { code: "oda", label: "ODA", kind: "per_kg", value: 3, minimum: 750, condition: "oda_or_opa", displayOrder: 40 },
+  { code: "minimum_freight", label: "Legacy minimum", kind: "minimum", value: 500, basis: "subtotal", displayOrder: 60 },
+];
+const standard = { account: "other", originZoneOverride: "N1", destinationZoneOverride: "N3", rateMatrix: { "N1->N3": 6.5 }, chargeRules: standardRules, useStandardFreightFloor: true, gstPercent: 18 };
+const atTwenty = calculatePssRate({ ...standard, actualWeightKg: 20 });
+assert.equal(atTwenty.chargeableWeightKg, 20);
+assert.equal(atTwenty.lines.find(l => l.code === "minimum_freight"), undefined);
+assert.equal(atTwenty.subtotal, 193);
+assert.equal(calculatePssRate({ ...standard, actualWeightKg: 17 }).subtotal, atTwenty.subtotal);
+const customThresholdAt = calculatePssRate({ ...standard, minimumWeightKg: 25, actualWeightKg: 25 });
+assert.equal(customThresholdAt.lines.find(l => l.code === "minimum_freight"), undefined);
+const customThresholdAbove = calculatePssRate({ ...standard, minimumWeightKg: 25, actualWeightKg: 25.01 });
+assert.equal(customThresholdAbove.lines.find(l => l.code === "minimum_freight")?.amount, 137.43);
+const quote = calculatePssRate({ ...standard, actualWeightKg: 10, volumetricWeightKg: 36, oda: true, invoiceValue: 1000, riskCharges: standardB2BRiskCharges(true) });
+assert.equal(quote.chargeableWeightKg, 36);
+assert.deepEqual(quote.lines.map(l => [l.code, l.amount]), [["freight",234],["docket",50],["minimum_freight",66],["fuel",23.4],["oda",750],["carrier_risk",80],["gst",216.61]]);
+assert.equal(quote.subtotal,1203.4);
+assert.equal(quote.total,1420.01);
+assert.equal(calculatePssRate({ ...standard, actualWeightKg: 40 }).lines.find(l => l.code === "minimum_freight")?.amount,40);
+assert.equal(calculatePssRate({ ...standard, actualWeightKg: 50 }).lines.find(l => l.code === "minimum_freight"),undefined);
+const specialRules = standardRules.map(r => r.code === "minimum_freight" ? { ...r, value: 450 } : r);
+assert.equal(usesStandardB2BFreightFloor(specialRules),false);
+assert.equal(calculatePssRate({ ...standard, chargeRules:specialRules, actualWeightKg: 20 }).subtotal,450);
+assert.equal(calculatePssRate({ ...standard, actualWeightKg: 36, rto:true }).lines.find(l => l.code === "minimum_freight"),undefined);
 console.log("Delhivery B2B pricing engine acceptance scenarios passed.");

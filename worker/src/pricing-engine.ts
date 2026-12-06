@@ -34,6 +34,7 @@ export type PricingInput = {
   forwardDestinationZoneOverride?: string;
   chargeRules: ChargeRule[];
   minimumWeightKg?: number;
+  useStandardFreightFloor?: boolean;
   gstPercent?: number;
   versionId?: string;
   rateMatrix?: Record<string, number>;
@@ -149,6 +150,30 @@ function rateFor(account: PricingAccount, origin: string, destination: string) {
   return matrix[typedOrigin][ZONES.indexOf(typedDestination)];
 }
 
+// Only the standard policy may replace a legacy standard waybill minimum.
+export function usesStandardB2BFreightFloor(rules: ChargeRule[]): boolean {
+  const docket = rules.filter((rule) => rule.code === "docket" && rule.enabled !== false);
+  const minimum = rules.filter((rule) => rule.code === "minimum_freight");
+  const minimumIsStandard = minimum.length === 1 && minimum[0].enabled !== false
+    && minimum[0].kind === "minimum" && minimum[0].condition === undefined
+    // Accept both the imported legacy representation (₹500 on subtotal) and
+    // the explicit release representation (₹350 on freight+docket). The
+    // calculator always applies the current ₹350-before-surcharges policy;
+    // this predicate only identifies the standard contract, never a named
+    // special lane.
+    && ((minimum[0].value === 500 && minimum[0].basis === "subtotal")
+      || (minimum[0].value === 350 && minimum[0].basis === "freight_plus_docket"));
+  return docket.length === 1 && docket[0].kind === "fixed" && docket[0].value === 50
+    && docket[0].minimum === undefined && docket[0].maximum === undefined && docket[0].condition === undefined
+    && minimumIsStandard;
+}
+
+export function standardB2BRiskCharges(carrierRisk: boolean): NonNullable<PricingInput["riskCharges"]> {
+  return carrierRisk
+    ? [{ code: "carrier_risk", label: "Carrier risk fee", percent: 0.3, minimum: 80 }]
+    : [{ code: "owner_risk", label: "Owner risk fee", percent: 0.1, minimum: 50 }];
+}
+
 export function calculatePssRate(input: PricingInput): PricingResult {
   const standardZoneModel = input.account !== "04" && input.account !== "08";
   const originZone = input.originZoneOverride ?? (standardZoneModel ? resolveNamoZone(input.originCity, input.originState) : resolveZone(input.originCity, input.originState));
@@ -162,7 +187,20 @@ export function calculatePssRate(input: PricingInput): PricingResult {
   const rate = input.rto && input.forwardRatePerKg !== undefined ? input.forwardRatePerKg : configuredRate !== undefined && configuredRate > 0 ? configuredRate : rateFor(input.account, laneOrigin, laneDestination);
   const lines: PricingLine[] = [{ code: "freight", label: "Freight", amount: roundMoney(chargeableWeightKg * rate) }];
   const context: Record<string, number> = { freight: lines[0].amount, freight_plus_docket: lines[0].amount, invoice_value: input.invoiceValue ?? 0, chargeable_weight: chargeableWeightKg, subtotal: lines[0].amount };
-  for (const rule of input.chargeRules.filter((item) => item.enabled !== false).sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0) || a.code.localeCompare(b.code))) {
+  const useStandardFloor = input.useStandardFreightFloor === true && !input.rto && usesStandardB2BFreightFloor(input.chargeRules);
+  const orderedRules = input.chargeRules.filter((item) => item.enabled !== false).sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0) || a.code.localeCompare(b.code));
+  if (useStandardFloor) {
+    const docket = orderedRules.find((rule) => rule.code === "docket")!;
+    lines.push({ code: "docket", label: docket.label, amount: docket.value, ...(docket.marker ? { marker: docket.marker } : {}) });
+    const freightAndDocket = roundMoney(context.freight + docket.value);
+    // The 20 kg weight floor and the monetary floor are separate.
+    const adjustment = chargeableWeightKg > (input.minimumWeightKg ?? 20) ? roundMoney(Math.max(0, 350 - freightAndDocket)) : 0;
+    if (adjustment > 0) lines.push({ code: "minimum_freight", label: "Minimum freight + docket adjustment", amount: adjustment });
+    context.freight_plus_docket = roundMoney(freightAndDocket + adjustment);
+    context.subtotal = context.freight_plus_docket;
+  }
+  for (const rule of orderedRules) {
+    if (useStandardFloor && (rule.code === "docket" || rule.code === "minimum_freight")) continue;
     if (rule.code === "gst") continue;
     if (rule.condition === "oda_or_opa" && !input.oda && !input.opa) continue;
     if (rule.condition === "rto" && !input.rto) continue;

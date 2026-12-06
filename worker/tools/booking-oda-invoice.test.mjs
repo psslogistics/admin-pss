@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+
+// Exercise the booking-pricing and confirmed-billing implementations with ephemeral local SQL.
+globalThis.fetch = async () => { throw new Error("Unexpected external HTTP request in isolated test"); };
+const source = new URL("../src/index.ts", import.meta.url);
+// Replace only external account, KYC, and carrier adapters inside this in-memory bundle.
+const adapters = `
+resolveDelhiveryProviderAccountId = async () => "fixture-account";
+bookingProviderAccountDiagnostics = async () => ({ eligible: [{ id: "fixture-account", account_name: "" }], accounts: [] });
+verifyDelhiveryServiceability = async (_env, _from, to) => ({ ok: true, provenance: "live_provider", origin: {}, destination: { oda: to === "000001" } });
+safeProviderRequest = async (_env, _provider, action, payload) => providerTestDouble(action, payload);
+loadBookingKyc = async () => ({ available: true, profile: { status: "approved", gst_number: "MOCK-GSTIN", pan_number: "MOCK-PAN", aadhaar_number: "MOCK-AADHAAR" } });
+`;
+const bundled = await build({
+  stdin: { contents: await readFile(source, "utf8") + adapters + "\nexport { createShipmentPricingQuote, completeShipmentBilling };",
+    resolveDir: fileURLToPath(new URL(".", source)), loader: "ts" },
+  write: false, bundle: true, platform: "node", format: "esm",
+});
+const { default: worker, createShipmentPricingQuote, completeShipmentBilling } = await import(
+  "data:text/javascript;base64," + Buffer.from(bundled.outputFiles[0].contents).toString("base64")
+);
+// Render the Client billing PDF from exactly the record returned by the HTTP route.
+const clientRoot = fileURLToPath(new URL("../../../client-pss/", import.meta.url));
+const { createRequire } = await import("node:module");
+const { join } = await import("node:path");
+const pdfBundle = await build({ absWorkingDir: clientRoot, entryPoints: ["lib/invoice-pdf.ts"],
+  write: false, bundle: true, platform: "node", format: "cjs", packages: "external", alias: { "@": clientRoot } });
+const pdfModule = { exports: {} };
+new Function("require", "module", "exports", pdfBundle.outputFiles[0].text)(
+  createRequire(join(clientRoot, "package.json")), pdfModule, pdfModule.exports);
+const { createInvoicePdf } = pdfModule.exports;
+async function loadViewExports(root, relativePath, exports) {
+  const filename = join(root, relativePath);
+  const bundle = await build({ absWorkingDir: root, stdin: {
+    contents: (await readFile(filename, "utf8")).replace("export default function", "function") + "\nexport { " + exports + " };",
+    resolveDir: root, loader: "tsx" }, write: false, bundle: true, platform: "node", jsx: "automatic", format: "cjs",
+    packages: "external", alias: { "@": root }, treeShaking: true, ignoreAnnotations: false });
+  const result = { exports: {} };
+  new Function("require","module","exports",bundle.outputFiles[0].text)(createRequire(join(root,"package.json")),result,result.exports);
+  return result.exports;
+}
+const { makeBulkRows, bulkPackageFields } = await loadViewExports(clientRoot,"components/block/shipmentBooking.tsx","makeBulkRows, bulkPackageFields");
+const columns = ["pieces","box_length_cm","box_width_cm","box_height_cm"];
+const fixtureRow = makeBulkRows([columns,["3","50","40","30"]])[0];
+const packages = bulkPackageFields(fixtureRow);
+assert.equal(packages.volumetric_weight_kg, 36);
+assert.deepEqual(bulkPackageFields(makeBulkRows([["pieces"],["3"]])[0]).dimensions, []);
+assert.ok(makeBulkRows([columns,["3","50","","30"]])[0].errors.some(message => message.includes("dimensions")));
+const adminRoot = fileURLToPath(new URL("../../", import.meta.url));
+const { BillingBreakdown } = await loadViewExports(adminRoot,"components/dashboard/employee-billing.tsx","");
+const { renderToStaticMarkup } = createRequire(join(adminRoot,"package.json"))("react-dom/server");
+const sql = new DatabaseSync(":memory:");
+sql.exec(`
+CREATE TABLE pricing_versions(id, client_id, provider, service_level, status, effective_at, minimum_weight_kg, gst_percent);
+INSERT INTO pricing_versions VALUES ('mock','mock','delhivery','b2b','active','2000-01-01',20,18);
+CREATE TABLE pricing_charge_rules(version_id,code,label,calculation_type,value,basis,minimum_value,maximum_value,enabled,marker,condition,display_order);
+INSERT INTO pricing_charge_rules VALUES
+('mock','docket','Docket','fixed',50,'freight',NULL,NULL,1,NULL,NULL,10),
+('mock','fuel','Fuel','percent',10,'freight',NULL,NULL,1,NULL,NULL,20),
+('mock','oda','ODA','per_kg',3,'chargeable_weight',750,NULL,1,NULL,'oda_or_opa',40),
+('mock','minimum_freight','Minimum','minimum',500,'subtotal',NULL,NULL,1,NULL,NULL,60);
+CREATE TABLE pricing_rate_matrix(version_id, account_scope, origin_zone, destination_zone, rate_per_kg);
+INSERT INTO pricing_rate_matrix VALUES ('mock','other','N1','N1',6.5);
+CREATE TABLE delhivery_b2b_pincode_zones(pincode,facility_city,facility_state,oda);
+CREATE TABLE pricing_quotes(id,client_id,version_id,account_scope,origin_zone,destination_zone,chargeable_weight_kg,client_breakdown_json,expires_at,created_by_user_id);
+CREATE TABLE shipments(id PRIMARY KEY, client_id, lr_number,master_awb,tracking_number,provider_reference,provider_sync_status,provider_last_error,updated_at);
+CREATE TABLE pricing_shipment_snapshots(shipment_id,client_id,client_breakdown_json);
+CREATE TABLE billing_records(id PRIMARY KEY,client_id,shipment_id,invoice_number,amount,status,paid_at);
+CREATE TABLE wallet_transactions(id PRIMARY KEY,client_id,type,amount,reference,status,balance_after,created_at DEFAULT CURRENT_TIMESTAMP);
+INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('seed','mock','credit',10000,'posted');
+CREATE TABLE wallet_transaction_shipment_links(wallet_transaction_id,shipment_id,client_id);
+CREATE TABLE billing_line_items(id,billing_id,shipment_id,client_id,code,label,amount,marker,display_order);
+`);
+const DB = {
+  prepare(query) {
+    const statement = sql.prepare(query);
+    return { first: () => statement.get(), run: () => statement.run(), bind(...args) {
+      return { first: () => statement.get(...args), all: () => ({ results: statement.all(...args) }), run: () => statement.run(...args) };
+    } };
+  },
+  async batch(queries) { sql.exec("BEGIN"); try { queries.forEach(q => q.run()); sql.exec("COMMIT"); } catch (e) { sql.exec("ROLLBACK"); throw e; } },
+};
+sql.exec(`
+CREATE TABLE tracking_events(id,shipment_id,status,description,created_by_user_id,event_time,created_at);
+CREATE TABLE provider_accounts(id,provider,account_name);
+INSERT INTO provider_accounts VALUES ('fixture-account','delhivery','');
+CREATE TABLE shipment_documents(id,shipment_id,client_id,object_key,original_filename,content_type,file_size_bytes,uploaded_by_user_id);
+CREATE TABLE idempotency_keys(idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at,PRIMARY KEY(idempotency_key,client_id,endpoint));
+CREATE TABLE activity_events(id,actor_user_id,client_id,shipment_id,action,entity_type,entity_id,details_json,created_at);
+CREATE TABLE pricing_provider_costs(id,shipment_id,client_id,provider,provider_account_id,provider_amount,provider_status);
+CREATE TABLE api_keys(id,client_id,key_hash,status,expires_at,last_used_at);
+CREATE TABLE api_key_scopes(api_key_id,scope);
+CREATE TABLE api_key_usage(id,api_key_id,client_id,endpoint,method,status_code,bytes_in,bytes_out,request_id);
+CREATE TABLE request_rate_limits(rate_key PRIMARY KEY,window_start,request_count);
+CREATE TABLE pricing_overrides(billing_id,id,client_id,shipment_id,component_code,previous_amount,new_amount,reason,actor_user_id,created_at);
+CREATE TABLE billing_amendments(billing_id,client_id,id,shipment_id,amendment_type,previous_amount,new_amount,reason,weight_received_at,ticket_deadline_at,actor_user_id,created_at);
+CREATE TABLE weight_reconciliations(courier_billed_weight_kg,provider_dispute_status,updated_at,id,client_id,declared_weight_kg,declared_volumetric_weight_kg,initial_billable_weight_kg,measured_weight_kg,billable_weight_kg,status,shipment_id,provider_weight_received_at,client_dispute_deadline_at);
+ALTER TABLE billing_line_items ADD COLUMN created_at;
+ALTER TABLE billing_records ADD COLUMN created_at;
+ALTER TABLE billing_records ADD COLUMN updated_at;
+`);
+for (const field of ["weight_source","weight_override_kg","weight_updated_at","order_id","provider_booking_id","provider_retry_at","provider_booking_payload_json","provider_retry_count","status","provider","created_by_user_id","client_pan_number","kyc_version","provider_account_id","pss_reference","origin","destination","origin_address_json","destination_address_json","consignee","description","total_weight_kg","declared_value","pieces","edd","dimensions_json","client_gst_number","created_at","is_test"]) {
+  sql.exec("ALTER TABLE shipments ADD COLUMN " + field);
+}
+for (const field of ["id","quote_id","version_id","original_client_breakdown_json","account_scope","origin_zone","destination_zone","chargeable_weight_kg"]) {
+  sql.exec("ALTER TABLE pricing_shipment_snapshots ADD COLUMN " + field);
+}
+const { createHash } = await import("node:crypto");
+const key = crypto.randomUUID();
+sql.prepare("INSERT INTO api_keys VALUES ('fixture','mock',?,'active',NULL,NULL)").run(createHash("sha256").update(key).digest("hex"));
+sql.exec("INSERT INTO api_key_scopes VALUES ('fixture','billing.read'),('fixture','quotes.create'),('fixture','shipments.create')");
+const operatorKey = crypto.randomUUID();
+sql.prepare("INSERT INTO api_keys VALUES ('operator','mock',?,'active',NULL,NULL)").run(createHash("sha256").update(operatorKey).digest("hex"));
+sql.exec("INSERT INTO api_key_scopes VALUES ('operator','weight.manage')");
+async function request(path, body, authorized = true, credential = key) {
+  const pending = [];
+  const response = await worker.fetch(new Request("https://local.invalid/v1/" + path, {
+    method: body ? "POST" : "GET",
+    headers: { ...(authorized ? { Authorization: "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": body?.order_id ?? "mock" },
+    body: body ? JSON.stringify(body) : undefined,
+  }), { DB, FILES: { put: async (k,v) => objects.set(k,v), delete: async k => objects.delete(k) } }, { waitUntil: promise => pending.push(promise) });
+  await Promise.all(pending);
+  return { status: response.status, body: await response.json() };
+}
+const objects = new Map();
+const address = { name: "Mock", line: "Mock", city: "Delhi", state: "Delhi", phone: "0000000000", pincode: "000000" };
+const payload = { origin_address: address, destination_address: address, total_weight_kg: 10, risk_type: "carrier",
+  declared_value: 1000, dimensions: packages.dimensions };
+for (const oda of [true,false]) {
+  const shipment = oda ? "mock-oda" : "mock-control";
+  const quote = await createShipmentPricingQuote({ DB }, "mock", payload, "mock", undefined, oda);
+  assert.equal(quote.chargeable_weight_kg, 36);
+  const expected = [["freight",234],["docket",50],["minimum_freight",66],["fuel",23.4],...(oda ? [["oda",750]] : []),["carrier_risk",80],["gst",oda ? 216.61 : 81.61]];
+  const breakdown = JSON.parse(quote.client_breakdown_json);
+  assert.deepEqual(breakdown.lines.map(l => [l.code,l.amount]), expected);
+  // Fixture boundary: simulate carrier confirmation and the booking snapshot handoff.
+  sql.prepare("INSERT INTO shipments(id,client_id,lr_number,provider_sync_status) VALUES (?,'mock',?,'confirmed')").run(shipment,shipment);
+  sql.prepare("INSERT INTO pricing_shipment_snapshots(shipment_id,client_id,client_breakdown_json) SELECT ?,client_id,client_breakdown_json FROM pricing_quotes WHERE id=?").run(shipment,quote.id);
+  assert.equal((await completeShipmentBilling({ DB }, "mock", shipment)).amount, oda ? 1420.01 : 535.01);
+  assert.deepEqual(sql.prepare("SELECT code,amount FROM billing_line_items WHERE shipment_id=? ORDER BY display_order").all(shipment).map(l => [l.code,l.amount]), expected);
+}
+for (const [weight, adjustment] of [[20,0],[20.01,169.93]]) {
+  const quote = await createShipmentPricingQuote({ DB }, "mock", { ...payload, dimensions: [], total_weight_kg: weight }, "mock");
+  const lines = JSON.parse(quote.client_breakdown_json).lines;
+  assert.equal(lines.find(l => l.code === "minimum_freight")?.amount ?? 0, adjustment);
+}
+assert.equal((await request("billing", undefined, false)).status, 401);
+const billing = await request("billing");
+assert.equal(billing.status, 200, JSON.stringify(billing.body));
+assert.equal(billing.body.data.length, 2);
+for (const record of billing.body.data) {
+  assert.equal(record.amount, record.pricing.total);
+  assert.deepEqual(record.line_items.map(l => l.amount), record.pricing.lines.map(l => l.amount));
+  assert.equal((await completeShipmentBilling({ DB }, "mock", record.shipment_id)).alreadyCompleted, true);
+}
+for (const oda of [true, false]) {
+  const destination = { ...address, pincode: oda ? "000001" : "000002" };
+  const quote = await request("pricing/quotes", { origin_pincode: address.pincode, destination_pincode: destination.pincode,
+    actual_weight_kg: 10, volumetric_weight_kg: 36, invoice_value: 1000, risk_type: "carrier",
+    origin_city: address.city, destination_city: address.city, origin_state: address.state, destination_state: address.state });
+  assert.equal(quote.status, 200, JSON.stringify(quote.body));
+  const input = { ...payload, provider: "delhivery", pieces: 3, description: "Synthetic goods",
+    origin: "Mock origin", destination: "Mock destination", destination_address: destination, order_id: "fixture-" + destination.pincode,
+    invoice_reference: "mock-invoice", pricing_quote_id: quote.body.data.quote_id,
+    invoice_documents: [{ name: "fixture.pdf", content_type: "application/pdf", body_base64: "JVBERi0xLjQKJSVFT0Y=" }] };
+  const stale = await request("shipments", { ...input, total_weight_kg: 75 });
+  assert.equal(stale.body.error.code, "PRICING_QUOTE_STALE");
+  const booked = await request("shipments", input);
+  assert.equal(booked.status, 201, JSON.stringify(booked.body));
+  const replay = await request("shipments", input);
+  assert.equal(replay.body.data.id, booked.body.data.id);
+  const conflict = await request("shipments", { ...input, description: "Different payload" });
+  assert.equal(conflict.body.error.code, "IDEMPOTENCY_KEY_REUSED");
+  const records = await request("billing");
+  const record = records.body.data.find(r => r.shipment_id === booked.body.data.id);
+  assert.equal(record.pieces, 3);
+  assert.deepEqual(record.dimensions, input.dimensions);
+  assert.equal(record.chargeable_weight_kg, 36);
+  assert.equal(record.client_gstin, "MOCK-GSTIN");
+  assert.equal(record.amount, quote.body.data.total);
+  assert.deepEqual(record.line_items.map(l => [l.code,l.amount]), quote.body.data.lines.map(l => [l.code,l.amount]));
+  const markup = renderToStaticMarkup(BillingBreakdown({ record }));
+  for (const text of ["36 kg charged","3 boxes","MOCK-GSTIN", oda ? "750.00" : "81.61"]) assert.ok(markup.includes(text), text);
+  const pdf = createInvoicePdf(record).doc.output();
+  for (const text of ["MOCK-GSTIN", oda ? "1,420.01" : "535.01", oda ? "216.61" : "81.61", "50 x 40 x 30", "Chargeable weight: 36 kg", "One Paise"]) assert.ok(pdf.includes(text), text);
+  assert.ok(!pdf.includes("(Round off)"));
+  const explicitSplit = createInvoicePdf({ ...record, seller_gstin: "MOCK-SUPPLIER", amount: 118,
+    line_items: [{ code: "freight", label: "Freight", amount: 100 }, { code: "cgst", label: "CGST", amount: 9 }, { code: "sgst", label: "SGST", amount: 9 }] }).doc.output();
+  for (const text of ["MOCK-SUPPLIER","(CGST)","(SGST)","Rs. 100.00","Rs. 118.00"]) assert.ok(explicitSplit.includes(text), text);
+  assert.ok(!pdf.includes("(CGST)"));
+  const reconciliation = sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(record.shipment_id);
+  const endpoint = "weight-reconciliation/" + reconciliation.id + "/provider-update";
+  const correction = { measured_weight_kg: 60, reason: "Synthetic reweigh" };
+  assert.equal((await request(endpoint, correction)).status, 403);
+  const adjusted = await request(endpoint, correction, true, operatorKey);
+  assert.equal(adjusted.status, 200, JSON.stringify(adjusted.body));
+  const updated = (await request("billing")).body.data.find(r => r.id === record.id);
+  assert.equal(updated.chargeable_weight_kg, 60);
+  assert.equal(updated.pricing.oda, oda);
+  assert.equal(updated.line_items.find(l => l.code === "carrier_risk").amount, 80);
+  assert.equal(updated.amount, oda ? 1544.62 : 659.62);
+  assert.equal(updated.amendments.length, 1);
+  assert.equal((await request(endpoint, correction, true, operatorKey)).body.data.invoice_adjustment_amount, 0);
+  assert.equal((await request("billing")).body.data.find(r => r.id === record.id).amendments.length, 1);
+}
+const boundaryInput = { origin_pincode: address.pincode, destination_pincode: "000002", origin_city: "Delhi",
+  origin_state: "Delhi", destination_city: "Delhi", destination_state: "Delhi", preview_only: true, include_insurance: false };
+for (const [weight, expected] of [[20, 0], [20.01,169.93]]) {
+  const result = await request("pricing/quotes", { ...boundaryInput, actual_weight_kg: weight });
+  assert.equal(result.status,200);
+  assert.equal(result.body.data.lines.find(l => l.code === "minimum_freight")?.amount ?? 0, expected);
+}
+sql.exec("UPDATE pricing_charge_rules SET value=450 WHERE code='minimum_freight'");
+const special = await request("pricing/quotes", { ...boundaryInput, actual_weight_kg: 20 });
+assert.equal(special.body.data.subtotal,450);
+const invalid = await request("pricing/quotes", { origin_pincode: "bad" });
+assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
+console.log("Synthetic HTTP quote, booking, billing, Client PDF, weight correction and retry checks passed.");

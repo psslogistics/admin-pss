@@ -1,4 +1,4 @@
-import { calculatePssRate, defaultRateRows, type ChargeRule, type PricingAccount } from "./pricing-engine";
+import { calculatePssRate, defaultRateRows, standardB2BRiskCharges, usesStandardB2BFreightFloor, type ChargeRule, type PricingAccount } from "./pricing-engine";
 import { canonicalDelhiveryWarehouseName, delhiveryFacilityMatches, isVerifiedDelhiveryWarehouse } from "./warehouse-identity";
 import { evaluateDelhiveryServiceability, serviceabilityCacheKey } from "./serviceability";
 import { providerManagedShipmentFields } from "./shipment-protection";
@@ -1073,7 +1073,7 @@ function fujiyamaContractRules(lane: "forward" | "reverse"): ChargeRule[] {
         { code: "minimum_freight", label: "Minimum waybill freight", kind: "minimum", value: 450, basis: "subtotal", displayOrder: 60 },
       ];
 }
-async function createShipmentPricingQuote(env: Env, clientId: string, payload: Record<string, unknown>, createdByUserId: string, versionIdOverride?: string): Promise<PricingQuoteRecord> {
+async function createShipmentPricingQuote(env: Env, clientId: string, payload: Record<string, unknown>, createdByUserId: string, versionIdOverride?: string, providerOda = false): Promise<PricingQuoteRecord> {
   const origin = shipmentAddress(payload.origin_address); const destination = shipmentAddress(payload.destination_address);
   if (!origin || !destination) throw new Error("PRICING_ADDRESS_REQUIRED");
   const isFujiyamaClient = clientId === FUJIYAMA_FORWARD_CLIENT_ID || clientId === FUJIYAMA_REVERSE_CLIENT_ID;
@@ -1119,7 +1119,7 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
     } catch { throw new Error("RTO_SOURCE_INVALID"); }
     if (forwardRatePerKg === undefined) throw new Error("RTO_SOURCE_INVALID");
   }
-  const oda = Boolean(originPin?.oda || destinationPin?.oda);
+  const oda = Boolean(originPin?.oda || destinationPin?.oda || providerOda);
   const fujiyamaRules: ChargeRule[] = fujiyamaLane === "forward"
     ? [
         { code: "docket", label: "Docket / LR charge", kind: "fixed", value: 50, basis: "freight", displayOrder: 10 },
@@ -1141,8 +1141,10 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
     : fujiyamaLane === "reverse"
       ? Object.fromEntries(Object.entries(FUJIYAMA_REVERSE_RATES).map(([zone, rate]) => [`${zone}->North`, rate]))
       : Object.fromEntries(matrixRows.results.map((row) => [`${row.origin_zone}->${row.destination_zone}`, Number(row.rate_per_kg)]));
-  const result = calculatePssRate({ account, originCity, destinationCity, originState, destinationState, actualWeightKg, volumetricWeightKg, invoiceValue, rto: fujiyamaLane ? false : rto, forwardRatePerKg: fujiyamaLane ? undefined : forwardRatePerKg, forwardOriginZoneOverride: rtoSource?.origin_zone, forwardDestinationZoneOverride: rtoSource?.destination_zone, originZoneOverride: fujiyamaOriginZone ?? undefined, destinationZoneOverride: fujiyamaDestinationZone ?? undefined, minimumWeightKg: Number(activeVersion.minimum_weight_kg ?? 20), gstPercent: Number(activeVersion.gst_percent ?? 18), versionId: activeVersion.id, oda, opa: false, rateMatrix: laneMatrix, chargeRules: fujiyamaRules, riskCharges: fujiyamaLane === "forward" ? [{ code: "rov", label: "ROV", percent: 0.3, minimum: 80 }] : fujiyamaLane === "reverse" ? [{ code: "rov", label: "ROV", percent: 0.2, minimum: 65 }, { code: "owner_risk", label: "Owner risk", percent: 0.1, minimum: 100 }] : [] });
-  if (!fujiyamaLane) {
+  const carrierRiskForQuote = payload.risk_type === "carrier";
+  const useStandardFreightFloor = !fujiyamaLane && !rto && Number(activeVersion.minimum_weight_kg ?? 20) === 20 && usesStandardB2BFreightFloor(fujiyamaRules);
+  const result = calculatePssRate({ useStandardFreightFloor, account, originCity, destinationCity, originState, destinationState, actualWeightKg, volumetricWeightKg, invoiceValue, rto: fujiyamaLane ? false : rto, forwardRatePerKg: fujiyamaLane ? undefined : forwardRatePerKg, forwardOriginZoneOverride: rtoSource?.origin_zone, forwardDestinationZoneOverride: rtoSource?.destination_zone, originZoneOverride: fujiyamaOriginZone ?? undefined, destinationZoneOverride: fujiyamaDestinationZone ?? undefined, minimumWeightKg: Number(activeVersion.minimum_weight_kg ?? 20), gstPercent: Number(activeVersion.gst_percent ?? 18), versionId: activeVersion.id, oda, opa: false, rateMatrix: laneMatrix, chargeRules: fujiyamaRules, riskCharges: fujiyamaLane === "forward" ? [{ code: "rov", label: "ROV", percent: 0.3, minimum: 80 }] : fujiyamaLane === "reverse" ? [{ code: "rov", label: "ROV", percent: 0.2, minimum: 65 }, { code: "owner_risk", label: "Owner risk", percent: 0.1, minimum: 100 }] : useStandardFreightFloor ? standardB2BRiskCharges(carrierRiskForQuote) : [] });
+  if (!fujiyamaLane && !useStandardFreightFloor) {
     const carrierRisk = payload.risk_type === "carrier";
     const riskFee = carrierRisk ? Math.max(80, Math.round(invoiceValue * 0.003 * 100) / 100) : Math.max(50, Math.round(invoiceValue * 0.001 * 100) / 100);
     result.lines.push({ code: carrierRisk ? "carrier_risk" : "owner_risk", label: carrierRisk ? "Carrier risk fee" : "Owner risk fee", amount: riskFee });
@@ -6147,6 +6149,7 @@ const worker = {
           const ewayDocumentError = validateEwayBillDocument(payload.eway_document);
           if (ewayDocumentError) return error("EWAY_DOCUMENT_REQUIRED", ewayDocumentError, 400, id, headers);
         }
+        let bookingProviderOda = false;
         let liveServiceabilityProvenance: DelhiveryServiceabilityResult["provenance"] | null = null;
         if (provider === "delhivery") {
           const requestedProviderAccountId = typeof payload.provider_account_id === "string" && payload.provider_account_id.trim() ? payload.provider_account_id.trim() : null;
@@ -6157,6 +6160,7 @@ const worker = {
           const liveServiceability = await verifyDelhiveryServiceability(env, originAddress.pincode, destinationAddress.pincode, liveProviderAccountId, id, clientId, String(payload.payment_mode ?? "prepaid").trim().toLowerCase() === "cod" ? "cod" : "prepaid", weight);
           if (!liveServiceability.ok) return error("PROVIDER_SERVICEABILITY_FAILED", liveServiceability.reason ?? "Delhivery could not verify this route", 409, id, headers, JSON.stringify({ provenance: liveServiceability.provenance, origin: liveServiceability.origin, destination: liveServiceability.destination, route: liveServiceability.route }));
           liveServiceabilityProvenance = liveServiceability.provenance;
+          bookingProviderOda = liveServiceability.origin.oda === true || liveServiceability.destination.oda === true;
         }
         const selectedWarehouseId = typeof payload.warehouse_id === "string" ? payload.warehouse_id.trim() : "";
         if (provider === "delhivery" && selectedWarehouseId) {
@@ -6180,7 +6184,7 @@ const worker = {
         const pricingStartedAt = Date.now();
         if (provider === "delhivery") {
           try {
-            const recalculatedQuote = await createShipmentPricingQuote(env, clientId, payload, auth.userId ?? `api:${clientId}`);
+            const recalculatedQuote = await createShipmentPricingQuote(env, clientId, payload, auth.userId ?? `api:${clientId}`, undefined, bookingProviderOda);
             if (submittedPricingQuote) {
               const submittedTotal = Number((JSON.parse(submittedPricingQuote.client_breakdown_json) as { total?: number }).total ?? NaN);
               const recalculatedTotal = Number((JSON.parse(recalculatedQuote.client_breakdown_json) as { total?: number }).total ?? NaN);
@@ -7629,7 +7633,7 @@ const worker = {
       }
       if (route === "/billing" && request.method === "GET") {
         if (!hasScope(auth, "billing.read")) return error("FORBIDDEN", "Permission required", 403, id, headers);
-        const shipmentColumns = "s.id AS linked_shipment_id, CASE WHEN s.id IS NULL THEN 'unlinked' ELSE 'linked' END AS shipment_link_status, s.pss_reference AS shipment_pss_reference, s.tracking_number, s.lr_number, s.master_awb, s.provider_sync_status, s.origin AS shipment_origin, s.destination AS shipment_destination, s.origin_address_json AS shipment_origin_address_json, s.destination_address_json AS shipment_destination_address_json, s.consignee AS shipment_consignee, s.description AS shipment_description, s.total_weight_kg, s.declared_value, s.pieces, s.edd, s.dimensions_json, s.created_at AS shipment_created_at";
+        const shipmentColumns = "s.id AS linked_shipment_id, CASE WHEN s.id IS NULL THEN 'unlinked' ELSE 'linked' END AS shipment_link_status, s.pss_reference AS shipment_pss_reference, s.tracking_number, s.lr_number, s.master_awb, s.provider_sync_status, s.origin AS shipment_origin, s.destination AS shipment_destination, s.origin_address_json AS shipment_origin_address_json, s.destination_address_json AS shipment_destination_address_json, s.consignee AS shipment_consignee, s.description AS shipment_description, s.total_weight_kg, s.declared_value, s.pieces, s.edd, s.dimensions_json, s.client_gst_number AS client_gstin, s.created_at AS shipment_created_at";
         const days = Number(url.searchParams.get("days"));
         const startDate = String(url.searchParams.get("start_date") ?? "");
         const endDate = String(url.searchParams.get("end_date") ?? "");
@@ -8007,16 +8011,18 @@ const worker = {
         let amendedInvoiceAmount: number | null = null;
         let repricedQuote: PricingQuoteRecord | null = null;
         const currentBilling = await env.DB.prepare("SELECT id, amount FROM billing_records WHERE shipment_id = ? AND client_id = ? ORDER BY created_at ASC LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ id: string; amount: number }>();
-        const currentSnapshot = await env.DB.prepare("SELECT id, version_id, account_scope FROM pricing_shipment_snapshots WHERE shipment_id = ? AND client_id = ? LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ id: string; version_id: string; account_scope: PricingAccount }>();
+        const currentSnapshot = await env.DB.prepare("SELECT id, version_id, account_scope, client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id = ? AND client_id = ? LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ id: string; version_id: string; account_scope: PricingAccount; client_breakdown_json: string }>();
         if (currentBilling && currentSnapshot) {
           try {
             const originAddress = JSON.parse(shipment.origin_address_json) as Record<string, unknown>;
             const destinationAddress = JSON.parse(shipment.destination_address_json) as Record<string, unknown>;
-            repricedQuote = await createShipmentPricingQuote(env, reconciliation.client_id, { origin_address: originAddress, destination_address: destinationAddress, total_weight_kg: effectiveWeightKg, declared_value: Number(shipment.declared_value ?? 0), account_code: currentSnapshot.account_scope, provider_account_id: shipment.provider_account_id ?? undefined }, `weight-reconciliation:${reconciliation.id}`, currentSnapshot.version_id);
+            const bookedPricing = JSON.parse(currentSnapshot.client_breakdown_json) as { oda?: boolean; lines?: Array<{ code?: string }> };
+            const carrierRisk = bookedPricing.lines?.some(line => line.code === "carrier_risk");
+            repricedQuote = await createShipmentPricingQuote(env, reconciliation.client_id, { risk_type: carrierRisk ? "carrier" : "owner", origin_address: originAddress, destination_address: destinationAddress, total_weight_kg: effectiveWeightKg, declared_value: Number(shipment.declared_value ?? 0), account_code: currentSnapshot.account_scope, provider_account_id: shipment.provider_account_id ?? undefined }, `weight-reconciliation:${reconciliation.id}`, currentSnapshot.version_id, bookedPricing.oda === true);
             const recalculatedAmount = Number((JSON.parse(repricedQuote.client_breakdown_json) as { total?: number }).total ?? 0);
             const currentAmount = Number(currentBilling.amount ?? 0);
             amendedInvoiceAmount = Math.max(currentAmount, recalculatedAmount);
-            invoiceAdjustment = Math.max(amendedInvoiceAmount - currentAmount, 0);
+            invoiceAdjustment = Math.max(Math.round((amendedInvoiceAmount - currentAmount) * 100) / 100, 0);
           } catch {
             repricedQuote = null;
           }
@@ -8029,7 +8035,7 @@ const worker = {
         if (invoiceAdjustment > 0 && currentBilling && currentSnapshot && repricedQuote && amendedInvoiceAmount !== null) {
           statements.push(
             env.DB.prepare("UPDATE billing_records SET amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(amendedInvoiceAmount, currentBilling.id),
-            env.DB.prepare("UPDATE pricing_shipment_snapshots SET client_breakdown_json = ? WHERE id = ?").bind(repricedQuote.client_breakdown_json, currentSnapshot.id),
+            env.DB.prepare("UPDATE pricing_shipment_snapshots SET client_breakdown_json = ?, chargeable_weight_kg = ? WHERE id = ?").bind(repricedQuote.client_breakdown_json, repricedQuote.chargeable_weight_kg, currentSnapshot.id),
             env.DB.prepare("DELETE FROM billing_line_items WHERE billing_id = ?").bind(currentBilling.id),
             ...billingLineItemStatements(env, currentBilling.id, reconciliation.shipment_id, reconciliation.client_id, repricedQuote.client_breakdown_json),
             env.DB.prepare("INSERT INTO pricing_overrides (id, shipment_id, client_id, billing_id, component_code, previous_amount, new_amount, reason, actor_user_id) VALUES (?, ?, ?, ?, 'weight_reconciliation_debit', ?, ?, ?, ?)").bind(crypto.randomUUID(), reconciliation.shipment_id, reconciliation.client_id, currentBilling.id, Number(currentBilling.amount), amendedInvoiceAmount, reason, actor),
@@ -8218,6 +8224,7 @@ const worker = {
         if (!activeVersion) return error("PRICING_NOT_CONFIGURED", "A published Delhivery B2B PSS rate card is not configured for this client", 409, id, headers);
         const rules = await env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order ASC, code ASC").bind(activeVersion.id).all<{ code: string; label: string; calculation_type: ChargeRule["kind"]; value: number; basis: ChargeRule["basis"]; minimum_value: number | null; maximum_value: number | null; enabled: number; marker: "*" | null; condition: "oda_or_opa" | null; display_order: number }>();
         const exactMatrixRows = account !== "other" ? await env.DB.prepare("SELECT origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? AND account_scope = ?").bind(activeVersion.id, account).all<{ origin_zone: string; destination_zone: string; rate_per_kg: number }>() : { results: [] };
+        const pricingMatrixFallback = account !== "other" && exactMatrixRows.results.length === 0;
         const matrixRows = exactMatrixRows.results.length ? exactMatrixRows : await env.DB.prepare("SELECT origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? AND account_scope = 'other'").bind(activeVersion.id).all<{ origin_zone: string; destination_zone: string; rate_per_kg: number }>();
         const contractMatrix = fujiyamaLane ? fujiyamaContractMatrix(fujiyamaLane) : [];
         const rateMatrix = Object.fromEntries((fujiyamaLane ? contractMatrix : matrixRows.results).map((row) => [`${row.origin_zone}->${row.destination_zone}`, Number(row.rate_per_kg)]));
@@ -8245,12 +8252,13 @@ const worker = {
         }
          const oda = Boolean(originPin?.oda || destinationPin?.oda || providerOrigin.oda === true || providerDestination.oda === true);
          const chargeRules = fujiyamaLane ? fujiyamaContractRules(fujiyamaLane) : rules.results.map((rule) => ({ code: rule.code, label: rule.label, kind: rule.calculation_type, value: Number(rule.value), basis: rule.basis, minimum: rule.minimum_value === null ? undefined : Number(rule.minimum_value), maximum: rule.maximum_value === null ? undefined : Number(rule.maximum_value), enabled: Boolean(rule.enabled), marker: rule.marker ?? undefined, condition: rule.condition ?? undefined, displayOrder: Number(rule.display_order ?? 0) }));
-         const result = calculatePssRate({ account, originCity, destinationCity, originState, destinationState, actualWeightKg, volumetricWeightKg, invoiceValue, rto: fujiyamaLane ? false : rto, forwardRatePerKg, forwardOriginZoneOverride: rtoSource?.origin_zone, forwardDestinationZoneOverride: rtoSource?.destination_zone, originZoneOverride: fujiyamaOriginZone ?? undefined, destinationZoneOverride: fujiyamaDestinationZone ?? undefined, minimumWeightKg: Number(fujiyamaLane ? 20 : activeVersion.minimum_weight_kg ?? 20), gstPercent: Number(activeVersion.gst_percent ?? 18), versionId: activeVersion.id, oda, opa: false, rateMatrix, riskCharges: fujiyamaLane === "forward" ? [{ code: "rov", label: "ROV", percent: 0.3, minimum: 80 }] : fujiyamaLane === "reverse" ? [{ code: "rov", label: "ROV", percent: 0.2, minimum: 65 }, { code: "owner_risk", label: "Owner risk", percent: 0.1, minimum: 100 }] : [], chargeRules });
+         const includeInsurance = payload.include_insurance === undefined || payload.include_insurance === true;
+         const useStandardFreightFloor = !fujiyamaLane && !rto && Number(activeVersion.minimum_weight_kg ?? 20) === 20 && usesStandardB2BFreightFloor(chargeRules);
+         const result = calculatePssRate({ useStandardFreightFloor, account, originCity, destinationCity, originState, destinationState, actualWeightKg, volumetricWeightKg, invoiceValue, rto: fujiyamaLane ? false : rto, forwardRatePerKg, forwardOriginZoneOverride: rtoSource?.origin_zone, forwardDestinationZoneOverride: rtoSource?.destination_zone, originZoneOverride: fujiyamaOriginZone ?? undefined, destinationZoneOverride: fujiyamaDestinationZone ?? undefined, minimumWeightKg: Number(fujiyamaLane ? 20 : activeVersion.minimum_weight_kg ?? 20), gstPercent: Number(activeVersion.gst_percent ?? 18), versionId: activeVersion.id, oda, opa: false, rateMatrix, riskCharges: fujiyamaLane === "forward" ? [{ code: "rov", label: "ROV", percent: 0.3, minimum: 80 }] : fujiyamaLane === "reverse" ? [{ code: "rov", label: "ROV", percent: 0.2, minimum: 65 }, { code: "owner_risk", label: "Owner risk", percent: 0.1, minimum: 100 }] : useStandardFreightFloor && includeInsurance ? standardB2BRiskCharges(payload.risk_type === "carrier") : [], chargeRules });
         // Existing booking callers omit this field and retain the historical
         // risk-charge behavior. The client rate calculator sends it
         // explicitly so insurance can be included or excluded by the user.
-        const includeInsurance = payload.include_insurance === undefined || payload.include_insurance === true;
-        if (includeInsurance) {
+        if (includeInsurance && !useStandardFreightFloor) {
           const carrierRisk = payload.risk_type === "carrier";
           const riskFee = carrierRisk
             ? Math.max(80, Math.round(invoiceValue * 0.003 * 100) / 100)
@@ -8258,7 +8266,7 @@ const worker = {
           result.lines.push({ code: carrierRisk ? "carrier_risk" : "owner_risk", label: carrierRisk ? "Carrier risk fee" : "Owner risk fee", amount: riskFee });
           result.total = Number(result.total) + riskFee;
         }
-        if (previewOnly) return json({ ok: true, data: { quote_id: null, provider: "delhivery", service_level: "b2b", client_id: clientId, provider_account_id: liveProviderAccountId, provider_account_name: selectedProviderAccountName || null, serviceability_provenance: liveServiceability?.ok ? liveServiceability.provenance : "provider_unavailable", serviceability_warning: liveServiceability?.ok ? null : liveServiceability?.reason ?? "Delhivery serviceability could not be checked; this is a PSS rate-card preview.", account_code: account, ...result } }, 200, headers);
+        if (previewOnly) return json({ ok: true, data: { quote_id: null, provider: "delhivery", service_level: "b2b", client_id: clientId, provider_account_id: liveProviderAccountId, provider_account_name: selectedProviderAccountName || null, serviceability_provenance: liveServiceability?.ok ? liveServiceability.provenance : "provider_unavailable", serviceability_warning: liveServiceability?.ok ? null : liveServiceability?.reason ?? "Delhivery serviceability could not be checked; this is a PSS rate-card preview.", account_code: account, pricing_matrix_scope: pricingMatrixFallback ? "other" : account, pricing_matrix_fallback: pricingMatrixFallback, ...result } }, 200, headers);
         const quoteId = crypto.randomUUID();
         await env.DB.prepare("INSERT INTO pricing_quotes (id, client_id, version_id, account_scope, origin_zone, destination_zone, chargeable_weight_kg, client_breakdown_json, expires_at, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+15 minutes'), ?)").bind(quoteId, clientId, activeVersion.id, account, result.originZone, result.destinationZone, result.chargeableWeightKg, JSON.stringify(result), auth.userId ?? `api:${clientId}`).run();
         return json({ ok: true, data: { quote_id: quoteId, provider: "delhivery", service_level: "b2b", client_id: clientId, provider_account_id: liveProviderAccountId, serviceability_provenance: liveServiceability?.provenance, ...result } }, 200, headers);
@@ -8273,7 +8281,7 @@ const worker = {
         if (!activeVersion) return error("PRICING_NOT_CONFIGURED", "A published PSS rate card is not configured for this client", 409, id, headers);
         const [matrixRows, chargeRules] = await Promise.all([
           env.DB.prepare("SELECT account_scope, origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? ORDER BY account_scope, origin_zone, destination_zone").bind((activeVersion as Record<string, unknown>).id).all(),
-          env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order, code").bind((activeVersion as Record<string, unknown>).id).all(),
+          env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order, code").bind((activeVersion as Record<string, unknown>).id).all(),
         ]);
         const matrices: Record<string, unknown[]> = { other: [] };
         for (const row of matrixRows.results as Array<Record<string, unknown>>) {
@@ -8281,7 +8289,14 @@ const worker = {
           (matrices[scope] ??= []).push({ origin_zone: row.origin_zone, destination_zone: row.destination_zone, rate_per_kg: Number(row.rate_per_kg) });
         }
         const contractMatrix = fujiyamaLane ? fujiyamaContractMatrix(fujiyamaLane) : matrices.other;
-        const contractRules = fujiyamaLane ? fujiyamaContractRules(fujiyamaLane).map((rule) => ({ code: rule.code, label: rule.label, calculation_type: rule.kind, value: rule.value, basis: rule.basis, minimum_value: rule.minimum ?? null, maximum_value: rule.maximum ?? null, enabled: rule.enabled === false ? 0 : 1, marker: rule.marker ?? null })) : chargeRules.results;
+        const assignedRules = chargeRules.results;
+        const isStandard = !fujiyamaLane && Number((activeVersion as Record<string, unknown>).minimum_weight_kg ?? 20) === 20 && usesStandardB2BFreightFloor(assignedRules.map((row) => ({
+          code: String(row.code), label: String(row.label), kind: row.calculation_type as ChargeRule["kind"], basis: row.basis as ChargeRule["basis"], value: Number(row.value), enabled: Boolean(row.enabled),
+          minimum: row.minimum_value == null ? undefined : Number(row.minimum_value), maximum: row.maximum_value == null ? undefined : Number(row.maximum_value),
+          condition: row.condition == null ? undefined : row.condition as ChargeRule["condition"],
+        })));
+        const contractRules = fujiyamaLane ? fujiyamaContractRules(fujiyamaLane).map((rule) => ({ code: rule.code, label: rule.label, calculation_type: rule.kind, value: rule.value, basis: rule.basis, minimum_value: rule.minimum ?? null, maximum_value: rule.maximum ?? null, enabled: rule.enabled === false ? 0 : 1, marker: rule.marker ?? null })) :
+          assignedRules.map((row) => isStandard && row.code === "minimum_freight" ? { ...row, label: "Minimum freight + docket above 20 kg (before surcharges)", value: 350, basis: "freight_plus_docket" } : row);
         const versionData = fujiyamaLane ? { ...(activeVersion as Record<string, unknown>), minimum_weight_kg: 20, volumetric_divisor: 2700, gst_percent: 18, contract_lane: fujiyamaLane } : activeVersion;
         return json({ ok: true, data: { version: versionData, rate_matrices: fujiyamaLane ? { other: contractMatrix } : matrices, charge_rules: contractRules, zone_definitions: fujiyamaLane ? fujiyamaContractZoneDefinitions(fujiyamaLane) : [], tat: fujiyamaLane ? (fujiyamaLane === "forward" ? { North: "4 days", West: "5 days", South: "6 days", East: "6 days", "North East": "9 days" } : { "North to North": "2-3 days", "West to North": "3-4 days", "South to North": "4-5 days", "East to North": "5-6 days", "North East to North": "6-7 days" }) : {} } }, 200, headers);
       }
