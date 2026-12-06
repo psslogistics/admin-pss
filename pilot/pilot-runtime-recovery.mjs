@@ -52,7 +52,10 @@ async function initialize(mf) {
   const db = await mf.getD1Database("DB");
   const statements = schema.replace(/^\s*--[^\r\n]*/gm, "").split(";")
     .map((s) => s.trim()).filter(Boolean);
-  await db.batch(statements.map((s) => db.prepare(s)));
+  // Keep bootstrap batches small so D1 does not have to prepare the whole schema at once.
+  for (let i = 0; i < statements.length; i += 16) {
+    await db.batch(statements.slice(i, i + 16).map((statement) => db.prepare(statement)));
+  }
   for (const [id, client, token, scope] of tokens) {
     await db.prepare("INSERT INTO api_keys (id, client_id, name, key_prefix, key_hash, environment, created_by_user_id) VALUES (?,?,?,?,?,'test',?)")
       .bind(id, client, "TEST ONLY", "test", digest(token), "pilot-fixture").run();
