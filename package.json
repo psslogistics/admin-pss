@@ -30,6 +30,7 @@
     "test:provider-weight": "node --experimental-strip-types --test worker/tools/provider-weight.test.mjs",
     "test:test-data": "node worker/tools/test-data-visibility-acceptance.mjs",
     "test:staging-flow": "node --experimental-strip-types --test worker/tools/staging-flow-contract.test.mjs",
+    "test:staging-rate-card": "node --test worker/tools/staging-rate-card-http.test.mjs",
     "test:permission-parity": "node --experimental-strip-types worker/tools/employee-permission-parity-contract.mjs",
     "test:task-permissions": "node --experimental-strip-types worker/tools/employee-task-permission-contract.mjs",
     "test:tracking-refresh": "node --experimental-strip-types worker/tools/employee-tracking-refresh-contract.mjs",
