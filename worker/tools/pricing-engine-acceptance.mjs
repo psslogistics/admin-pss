@@ -171,6 +171,21 @@ assert.equal(quote.subtotal,1203.4);
 assert.equal(quote.total,1420.01);
 assert.equal(calculatePssRate({ ...standard, actualWeightKg: 40 }).lines.find(l => l.code === "minimum_freight")?.amount, 40);
 assert.equal(calculatePssRate({ ...standard, actualWeightKg: 50 }).lines.find(l => l.code === "minimum_freight"), undefined);
+for (const basis of ["freight_plus_docket", "subtotal"]) {
+  const fuelBeforeFloor = standardRules.map(rule => rule.code === "fuel" ? { ...rule, basis } : rule);
+  const sample = calculatePssRate({
+    ...standard,
+    actualWeightKg: 231.6 / 6.5,
+    rateMatrix: { "N1->N1": 6.5 },
+    originZoneOverride: "N1",
+    destinationZoneOverride: "N1",
+    chargeRules: fuelBeforeFloor,
+  });
+  assert.equal(sample.lines.find(line => line.code === "freight")?.amount, 231.6);
+  assert.equal(sample.lines.find(line => line.code === "docket")?.amount, 50);
+  assert.equal(sample.lines.find(line => line.code === "fuel")?.amount, 28.16);
+  assert.equal(sample.lines.find(line => line.code === "minimum_freight")?.amount, 68.4);
+}
 const specialRules = standardRules.map(r => r.code === "minimum_freight" ? { ...r, value: 450 } : r);
 assert.equal(usesStandardB2BFreightFloor(specialRules),false);
 assert.equal(calculatePssRate({ ...standard, chargeRules:specialRules, actualWeightKg: 20 }).subtotal,450);

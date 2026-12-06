@@ -189,6 +189,7 @@ export function calculatePssRate(input: PricingInput): PricingResult {
   const context: Record<string, number> = { freight: lines[0].amount, freight_plus_docket: lines[0].amount, invoice_value: input.invoiceValue ?? 0, chargeable_weight: chargeableWeightKg, subtotal: lines[0].amount };
   const useStandardFloor = input.useStandardFreightFloor === true && !input.rto && usesStandardB2BFreightFloor(input.chargeRules);
   const orderedRules = input.chargeRules.filter((item) => item.enabled !== false).sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0) || a.code.localeCompare(b.code));
+  let standardFloorAdjustment = 0;
   if (useStandardFloor) {
     const docket = orderedRules.find((rule) => rule.code === "docket")!;
     lines.push({ code: "docket", label: docket.label, amount: docket.value, ...(docket.marker ? { marker: docket.marker } : {}) });
@@ -197,6 +198,7 @@ export function calculatePssRate(input: PricingInput): PricingResult {
     // are independent: standard freight plus docket must reach ₹350 at every
     // billable weight, including below and exactly at the weight minimum.
     const adjustment = roundMoney(Math.max(0, 350 - freightAndDocket));
+    standardFloorAdjustment = adjustment;
     if (adjustment > 0) lines.push({ code: "minimum_freight", label: "Minimum freight + docket adjustment", amount: adjustment });
     context.freight_plus_docket = roundMoney(freightAndDocket + adjustment);
     context.subtotal = context.freight_plus_docket;
@@ -211,7 +213,10 @@ export function calculatePssRate(input: PricingInput): PricingResult {
     // is above that threshold, its calculated freight must stand on its own;
     // otherwise a 31 kg quote can still receive a 20 kg minimum adjustment.
     if (rule.kind === "minimum" && chargeableWeightKg > (input.minimumWeightKg ?? 20)) continue;
-    const basis = context[rule.basis ?? "freight"] ?? 0;
+    const basisKey = rule.basis ?? "freight";
+    // Calculate fuel on the pre-adjustment basis. The floor never includes
+    // fuel; conversely the minimum top-up does not inflate fuel.
+    const basis = (context[basisKey] ?? 0) - (useStandardFloor && rule.code === "fuel" && (basisKey === "freight_plus_docket" || basisKey === "subtotal") ? standardFloorAdjustment : 0);
     let amount = rule.kind === "percent" ? basis * rule.value / 100 : rule.kind === "per_kg" ? chargeableWeightKg * rule.value : rule.kind === "minimum" ? Math.max(basis, rule.value) - basis : rule.kind === "maximum" ? Math.min(basis, rule.value) : rule.value;
     if (rule.minimum !== undefined) amount = Math.max(amount, rule.minimum);
     if (rule.maximum !== undefined) amount = Math.min(amount, rule.maximum);
