@@ -35,6 +35,7 @@ export type PricingInput = {
   chargeRules: ChargeRule[];
   minimumWeightKg?: number;
   useStandardFreightFloor?: boolean;
+  legacyStandardFreightFloor?: boolean; // Preserve the policy on historical reweighs.
   gstPercent?: number;
   versionId?: string;
   rateMatrix?: Record<string, number>;
@@ -87,6 +88,7 @@ export function accountOdaRules(rules: ChargeRule[], account: PricingAccount, cl
 
 export type PricingLine = { code: string; label: string; amount: number; marker?: "*" };
 export type PricingResult = {
+  standard_freight_floor_includes_fuel?: true;
   versionId?: string;
   account: PricingAccount;
   oda: boolean;
@@ -243,42 +245,43 @@ export function calculatePssRate(input: PricingInput): PricingResult {
   const context: Record<string, number> = { freight: lines[0].amount, freight_plus_docket: lines[0].amount, invoice_value: input.invoiceValue ?? 0, chargeable_weight: chargeableWeightKg, subtotal: lines[0].amount };
   const useStandardFloor = input.useStandardFreightFloor === true && !input.rto && usesStandardB2BFreightFloor(input.chargeRules);
   const orderedRules = input.chargeRules.filter((item) => item.enabled !== false).sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0) || a.code.localeCompare(b.code));
+  const includesFuel = useStandardFloor && !input.legacyStandardFreightFloor;
   let standardFloorAdjustment = 0;
-  if (useStandardFloor) {
-    const docket = orderedRules.find((rule) => rule.code === "docket")!;
-    lines.push({ code: "docket", label: docket.label, amount: docket.value, ...(docket.marker ? { marker: docket.marker } : {}) });
-    const freightAndDocket = roundMoney(context.freight + docket.value);
-    // The configured minimum billable weight and the combined monetary floor
-    // are independent: standard freight plus docket must reach ₹350 at every
-    // billable weight, including below and exactly at the weight minimum.
-    const adjustment = roundMoney(Math.max(0, 350 - freightAndDocket));
-    standardFloorAdjustment = adjustment;
-    if (adjustment > 0) lines.push({ code: "minimum_freight", label: "Minimum freight + docket adjustment", amount: adjustment });
-    context.freight_plus_docket = roundMoney(freightAndDocket + adjustment);
-    context.subtotal = context.freight_plus_docket;
-  }
-  for (const rule of orderedRules) {
-    if (useStandardFloor && (rule.code === "docket" || rule.code === "minimum_freight")) continue;
-    if (rule.code === "gst") continue;
-    if (rule.condition === "oda_or_opa" && !input.oda && !input.opa) continue;
-    if (rule.condition === "rto" && !input.rto) continue;
-    // A minimum-waybill adjustment is only a floor for shipments at or below
-    // the configured minimum chargeable-weight threshold. Once the shipment
-    // is above that threshold, its calculated freight must stand on its own;
-    // otherwise a 31 kg quote can still receive a 20 kg minimum adjustment.
-    if (rule.kind === "minimum" && chargeableWeightKg > (input.minimumWeightKg ?? 20)) continue;
-    const basisKey = rule.basis ?? "freight";
-    // Calculate fuel on the pre-adjustment basis. The floor never includes
-    // fuel; conversely the minimum top-up does not inflate fuel.
-    const basis = (context[basisKey] ?? 0) - (useStandardFloor && rule.code === "fuel" && (basisKey === "freight_plus_docket" || basisKey === "subtotal") ? standardFloorAdjustment : 0);
+  const applies = (rule: ChargeRule) => rule.code !== "gst"
+    && (rule.condition !== "oda_or_opa" || input.oda || input.opa)
+    && (rule.condition !== "rto" || input.rto)
+    && (rule.kind !== "minimum" || chargeableWeightKg <= (input.minimumWeightKg ?? 20));
+  const addCharge = (rule: ChargeRule, offset = 0) => {
+    const basis = (context[rule.basis ?? "freight"] ?? 0) - offset;
     let amount = rule.kind === "percent" ? basis * rule.value / 100 : rule.kind === "per_kg" ? chargeableWeightKg * rule.value : rule.kind === "minimum" ? Math.max(basis, rule.value) - basis : rule.kind === "maximum" ? Math.min(basis, rule.value) : rule.value;
     if (rule.minimum !== undefined) amount = Math.max(amount, rule.minimum);
     if (rule.maximum !== undefined) amount = Math.min(amount, rule.maximum);
     amount = roundMoney(amount);
-    if (rule.kind === "minimum") { if (amount <= 0) continue; }
+    if (rule.kind === "minimum" && amount <= 0) return;
     lines.push({ code: rule.code, label: rule.label, amount, ...(rule.marker ? { marker: rule.marker } : {}) });
-    context["subtotal"] = roundMoney(context.subtotal + amount);
+    context.subtotal = roundMoney(context.subtotal + amount);
     if (rule.code === "docket") context.freight_plus_docket = roundMoney(context.freight + amount);
+  };
+  if (useStandardFloor) {
+    addCharge(orderedRules.find((rule) => rule.code === "docket")!);
+    // Include fuel once, on its configured base before the minimum top-up.
+    // No other surcharge or GST contributes to the standard floor.
+    if (includesFuel) {
+      for (const rule of orderedRules) if (rule.code === "fuel" && applies(rule)) addCharge(rule);
+    }
+    standardFloorAdjustment = roundMoney(Math.max(0, 350 - context.subtotal));
+    if (standardFloorAdjustment > 0) {
+      const label = includesFuel ? "Minimum freight + docket + fuel adjustment" : "Minimum freight + docket adjustment";
+      lines.push({ code: "minimum_freight", label, amount: standardFloorAdjustment });
+      context.freight_plus_docket = roundMoney(context.freight_plus_docket + standardFloorAdjustment);
+      context.subtotal = roundMoney(context.subtotal + standardFloorAdjustment);
+    }
+  }
+  for (const rule of orderedRules) {
+    if (!applies(rule)) continue;
+    if (useStandardFloor && (rule.code === "docket" || rule.code === "minimum_freight" || (includesFuel && rule.code === "fuel"))) continue;
+    const legacyFuelOffset = useStandardFloor && rule.code === "fuel" && (rule.basis === "freight_plus_docket" || rule.basis === "subtotal") ? standardFloorAdjustment : 0;
+    addCharge(rule, legacyFuelOffset);
   }
   const gstPercent = input.gstPercent ?? 18;
   // Risk responsibility is selected by the calling workflow. Keeping the
@@ -293,7 +296,7 @@ export function calculatePssRate(input: PricingInput): PricingResult {
   const finalSubtotal = roundMoney(context.subtotal);
   const gst = roundMoney(finalSubtotal * gstPercent / 100);
   lines.push({ code: "gst", label: `GST ${gstPercent}%`, amount: gst });
-  return { versionId: input.versionId, account: input.account, oda: Boolean(input.oda), opa: Boolean(input.opa), originZone, destinationZone, lane: `${originZone}->${destinationZone}`, chargeableWeightKg, lines, subtotal: finalSubtotal, gst, total: roundMoney(finalSubtotal + gst) };
+  return { ...(includesFuel ? { standard_freight_floor_includes_fuel: true as const } : {}), versionId: input.versionId, account: input.account, oda: Boolean(input.oda), opa: Boolean(input.opa), originZone, destinationZone, lane: `${originZone}->${destinationZone}`, chargeableWeightKg, lines, subtotal: finalSubtotal, gst, total: roundMoney(finalSubtotal + gst) };
 }
 
 export function defaultRateRows(account: PricingAccount): Array<{ origin_zone: string; destination_zone: string; rate_per_kg: number }> {

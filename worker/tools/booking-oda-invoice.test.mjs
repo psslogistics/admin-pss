@@ -55,8 +55,8 @@ const { BillingBreakdown } = await loadViewExports(adminRoot,"components/dashboa
 const { renderToStaticMarkup } = createRequire(join(adminRoot,"package.json"))("react-dom/server");
 const sql = new DatabaseSync(":memory:");
 sql.exec(`
-CREATE TABLE pricing_versions(id, client_id, provider, service_level, status, effective_at, minimum_weight_kg, gst_percent, source_rate_card_id, source_rate_card_ids_json);
-INSERT INTO pricing_versions VALUES ('mock','mock','delhivery','b2b','active','2000-01-01',20,18,NULL,NULL);
+CREATE TABLE pricing_versions(id, client_id, provider, service_level, status, effective_at, minimum_weight_kg, gst_percent, source_rate_card_id, source_rate_card_ids_json, volumetric_divisor);
+INSERT INTO pricing_versions VALUES ('mock','mock','delhivery','b2b','active','2000-01-01',20,18,NULL,NULL,5000);
 CREATE TABLE pricing_charge_rules(version_id,code,label,calculation_type,value,basis,minimum_value,maximum_value,enabled,marker,condition,display_order);
 INSERT INTO pricing_charge_rules VALUES
 ('mock','docket','Docket','fixed',50,'freight',NULL,NULL,1,NULL,NULL,10),
@@ -134,16 +134,16 @@ for (const oda of [true,false]) {
   const shipment = oda ? "mock-oda" : "mock-control";
   const quote = await createShipmentPricingQuote({ DB }, "mock", payload, "mock", undefined, oda);
   assert.equal(quote.chargeable_weight_kg, 36);
-  const expected = [["freight",234],["docket",50],["minimum_freight",66],["fuel",23.4],...(oda ? [["oda",750]] : []),["carrier_risk",80],["gst",oda ? 216.61 : 81.61]];
+  const expected = [["freight",234],["docket",50],["fuel",23.4],["minimum_freight",42.6],...(oda ? [["oda",750]] : []),["carrier_risk",80],["gst",oda ? 212.40 : 77.40]];
   const breakdown = JSON.parse(quote.client_breakdown_json);
   assert.deepEqual(breakdown.lines.map(l => [l.code,l.amount]), expected);
   // Fixture boundary: simulate carrier confirmation and the booking snapshot handoff.
   sql.prepare("INSERT INTO shipments(id,client_id,lr_number,provider_sync_status) VALUES (?,'mock',?,'confirmed')").run(shipment,shipment);
   sql.prepare("INSERT INTO pricing_shipment_snapshots(shipment_id,client_id,client_breakdown_json) SELECT ?,client_id,client_breakdown_json FROM pricing_quotes WHERE id=?").run(shipment,quote.id);
-  assert.equal((await completeShipmentBilling({ DB }, "mock", shipment)).amount, oda ? 1420.01 : 535.01);
+  assert.equal((await completeShipmentBilling({ DB }, "mock", shipment)).amount, oda ? 1392.4 : 507.40);
   assert.deepEqual(sql.prepare("SELECT code,amount FROM billing_line_items WHERE shipment_id=? ORDER BY display_order").all(shipment).map(l => [l.code,l.amount]), expected);
 }
-for (const [weight, adjustment] of [[20,170],[20.01,169.93]]) {
+for (const [weight, adjustment] of [[20,157],[20.01,156.92]]) {
   const quote = await createShipmentPricingQuote({ DB }, "mock", { ...payload, dimensions: [], total_weight_kg: weight }, "mock");
   const lines = JSON.parse(quote.client_breakdown_json).lines;
   assert.equal(lines.find(l => l.code === "minimum_freight")?.amount ?? 0, adjustment);
@@ -182,11 +182,12 @@ for (const oda of [true, false]) {
   assert.equal(record.chargeable_weight_kg, 36);
   assert.equal(record.client_gstin, "MOCK-GSTIN");
   assert.equal(record.amount, quote.body.data.total);
+  assert.equal(record.pricing.standard_freight_floor_includes_fuel, true);
   assert.deepEqual(record.line_items.map(l => [l.code,l.amount]), quote.body.data.lines.map(l => [l.code,l.amount]));
   const markup = renderToStaticMarkup(BillingBreakdown({ record }));
-  for (const text of ["36 kg charged","3 boxes","MOCK-GSTIN", oda ? "750.00" : "81.61"]) assert.ok(markup.includes(text), text);
+  for (const text of ["36 kg charged","3 boxes","MOCK-GSTIN", oda ? "750.00" : "77.40"]) assert.ok(markup.includes(text), text);
   const pdf = createInvoicePdf(record).doc.output();
-  for (const text of ["MOCK-GSTIN", oda ? "1,420.01" : "535.01", oda ? "216.61" : "81.61", "50 x 40 x 30", "Chargeable weight: 36 kg", "One Paise"]) assert.ok(pdf.includes(text), text);
+  for (const text of ["MOCK-GSTIN", oda ? "1,392.40" : "507.40", oda ? "212.40" : "77.40", "50 x 40 x 30", "Chargeable weight: 36 kg", "Forty Paise"]) assert.ok(pdf.includes(text), text);
   assert.ok(!pdf.includes("(Round off)"));
   const explicitSplit = createInvoicePdf({ ...record, seller_gstin: "MOCK-SUPPLIER", amount: 118,
     line_items: [{ code: "freight", label: "Freight", amount: 100 }, { code: "cgst", label: "CGST", amount: 9 }, { code: "sgst", label: "SGST", amount: 9 }] }).doc.output();
@@ -226,6 +227,9 @@ assert.equal(booksInvoice.line_items.find((line) => line.code === "oda").amount,
 assert.ok(createInvoicePdf(booksInvoice).doc.output().includes("500.00"));
 const historicalBooks = await createShipmentPricingQuote({ DB }, "mock", { ...payload, provider_account_id: "fixture-account" }, "legacy-reweigh", "mock", true);
 assert.equal(JSON.parse(historicalBooks.client_breakdown_json).lines.find((line) => line.code === "oda").amount, 750, "pre-policy invoice retains its original ODA minimum");
+const historicalBreakdown = JSON.parse(historicalBooks.client_breakdown_json);
+assert.equal(historicalBreakdown.standard_freight_floor_includes_fuel, undefined);
+assert.equal(historicalBreakdown.lines.filter((line) => ["freight","docket","minimum_freight"].includes(line.code)).reduce((sum, line) => sum + line.amount, 0), 350, "Historical reweigh uses original freight floor");
 const reconciledBooks = sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(booksBooking.body.data.id);
 const booksReweigh = await request("weight-reconciliation/" + reconciledBooks.id + "/provider-update", { measured_weight_kg: 60 }, true, operatorKey);
 assert.equal(booksReweigh.status, 200, JSON.stringify(booksReweigh.body));
@@ -235,7 +239,7 @@ assert.equal(amendedBooks.line_items.find((line) => line.code === "oda").amount,
 sql.exec("UPDATE provider_accounts SET account_name='' WHERE id='fixture-account'");
 const boundaryInput = { origin_pincode: address.pincode, destination_pincode: "000002", origin_city: "Delhi",
   origin_state: "Delhi", destination_city: "Delhi", destination_state: "Delhi", preview_only: true, include_insurance: false };
-for (const [weight, expected] of [[20, 170], [20.01,169.93]]) {
+for (const [weight, expected] of [[20, 157], [20.01,156.92]]) {
   const result = await request("pricing/quotes", { ...boundaryInput, actual_weight_kg: weight });
   assert.equal(result.status,200);
   assert.equal(result.body.data.lines.find(l => l.code === "minimum_freight")?.amount ?? 0, expected);
@@ -243,10 +247,13 @@ for (const [weight, expected] of [[20, 170], [20.01,169.93]]) {
 sql.exec("UPDATE pricing_charge_rules SET value=0 WHERE code='minimum_freight'; UPDATE pricing_charge_rules SET basis='freight_plus_docket' WHERE code IN ('fuel','docket')");
 const legacy = await request("pricing/quotes", { ...boundaryInput, actual_weight_kg: 20 });
 assert.equal(legacy.status, 200);
-assert.equal(legacy.body.data.lines.find(l => l.code === "minimum_freight")?.amount, 170);
+assert.equal(legacy.body.data.lines.find(l => l.code === "minimum_freight")?.amount, 152);
 assert.equal(legacy.body.data.lines.find(l => l.code === "fuel")?.amount, 18);
+const assigned = await request("pricing/assigned");
+assert.equal(assigned.status, 200);
+assert.equal(assigned.body.data.charge_rules.find(l => l.code === "minimum_freight").includes_fuel, true);
 const legacyBooking = await createShipmentPricingQuote({ DB }, "mock", { ...payload, dimensions: [], total_weight_kg: 20 }, "mock");
-assert.equal(JSON.parse(legacyBooking.client_breakdown_json).lines.find(l => l.code === "minimum_freight")?.amount, 170);
+assert.equal(JSON.parse(legacyBooking.client_breakdown_json).lines.find(l => l.code === "minimum_freight")?.amount, 152);
 sql.exec("UPDATE pricing_versions SET source_rate_card_id='imported'");
 const imported = await request("pricing/quotes", { ...boundaryInput, actual_weight_kg: 20 });
 assert.equal(imported.status, 200);
