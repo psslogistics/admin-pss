@@ -21,7 +21,7 @@ export function validateClientChargeOverrides(input: unknown): RuleRow[] | null 
     if (typeof row.label !== "string" || !row.label.trim() || row.label.length > 100 || !kinds.has(String(row.calculation_type)) || !bases.has(String(row.basis)) || !validAmount(row.value)) return null;
     if ((row.minimum != null && !validAmount(row.minimum)) || (row.maximum != null && !validAmount(row.maximum)) || (validAmount(row.minimum) && validAmount(row.maximum) && row.minimum > row.maximum)) return null;
     if (row.enabled !== true && row.enabled !== false) return null;
-    if (row.condition != null && !["oda_or_opa", "rto", "cod_or_to_pay", "delivery_delhi", "appointment_delivery", "csd_army_mall"].includes(String(row.condition))) return null;
+    if (row.condition != null && !["oda_or_opa", "rto", "cod_or_to_pay", "cod_only", "delivery_delhi", "appointment_delivery", "csd_army_mall"].includes(String(row.condition))) return null;
     if (row.code === "minimum_freight" && (row.calculation_type !== "minimum" || row.minimum != null || row.maximum != null || row.condition != null)) return null;
     if (row.code === "oda" && row.calculation_type !== "per_kg" && row.calculation_type !== "fixed") return null;
     if (RISK_CODES.some(code => code === row.code) && !["fixed", "percent"].includes(String(row.calculation_type))) return null;

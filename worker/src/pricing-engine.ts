@@ -14,7 +14,7 @@ export type ChargeRule = {
   enabled?: boolean;
   marker?: "*";
   displayOrder?: number;
-  condition?: "oda_or_opa" | "rto" | "cod_or_to_pay" | "delivery_delhi" | "appointment_delivery" | "csd_army_mall";
+  condition?: "oda_or_opa" | "rto" | "cod_or_to_pay" | "cod_only" | "delivery_delhi" | "appointment_delivery" | "csd_army_mall";
 };
 
 export type PricingInput = {
@@ -30,6 +30,7 @@ export type PricingInput = {
   invoiceValue?: number;
   rto?: boolean;
   codOrToPay?: boolean;
+  codOnly?: boolean;
   appointmentDelivery?: boolean;
   csdArmyMall?: boolean;
   forwardRatePerKg?: number;
@@ -255,6 +256,7 @@ export function calculatePssRate(input: PricingInput): PricingResult {
     && (rule.condition !== "oda_or_opa" || input.oda || input.opa)
     && (rule.condition !== "rto" || input.rto)
     && (rule.condition !== "cod_or_to_pay" || input.codOrToPay)
+    && (rule.condition !== "cod_only" || input.codOnly)
     && (rule.condition !== "appointment_delivery" || input.appointmentDelivery)
     && (rule.condition !== "csd_army_mall" || input.csdArmyMall)
     && (rule.condition !== "delivery_delhi" || ["DELHI", "NEW DELHI", "NCT OF DELHI"].includes(String(input.destinationState ?? "").trim().toUpperCase()))

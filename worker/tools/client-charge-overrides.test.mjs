@@ -95,3 +95,14 @@ test("special delivery is opt-in and uses its own per-LR or per-kg minimum", () 
   assert.equal(special.appointment_delivery, 600);
   assert.equal(special.csd_army_mall, 700);
 });
+
+test("COD-only Delivery X rule leaves legacy COD / To-pay behavior intact", () => {
+  const amounts = (condition, payment) => charges(calculatePssRate({
+    ...rate, codOnly: payment === "cod", codOrToPay: payment !== "prepaid",
+    chargeRules: [{ code: "cod_fee", label: "COD", kind: "fixed", value: 100, condition }],
+  }));
+  assert.equal(amounts("cod_only", "cod").cod_fee, 100);
+  assert.equal(amounts("cod_only", "to_pay").cod_fee, undefined);
+  assert.equal(amounts("cod_only", "prepaid").cod_fee, undefined);
+  assert.equal(amounts("cod_or_to_pay", "to_pay").cod_fee, 100);
+});
