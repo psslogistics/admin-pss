@@ -70,6 +70,12 @@ async function setup() {
 function authFetch(input, init) {
   const url = String(input);
   if (url.includes("/rest/v1/rpc/get_auth_context")) return Promise.resolve(jsonResponse({ user_id: USER_ID, profile_status: "active", employment_status: "active", roles: [{ role_code: "super_admin", scope: "system" }], permissions: [], active_client_ids: [CLIENT_ID], audience: "system" }));
+  if (url.includes("/rest/v1/rate_cards") && url.includes("normalized_matrix_json")) {
+    const query = new URL(url).searchParams;
+    if (query.get("account_code") !== "eq.04" || query.get("client_id") !== "eq." + CLIENT_ID) return Promise.resolve(jsonResponse([]));
+    const zones = ["N1", "N2", "E", "NE", "W1", "W2", "S1", "S2", "Central"];
+    return Promise.resolve(jsonResponse([{ id: "replacement-source", account_code: "04", object_path: "synthetic/replacement", original_filename: "replacement.csv", updated_at: "2026-12-08T08:00:00Z", normalization_status: "normalized", normalized_matrix_json: zones.flatMap(origin => zones.map(destination => ({ origin_zone: origin, destination_zone: destination, rate_per_kg: 12 }))) }]));
+  }
   if (url.includes("/rest/v1/rate_cards")) return Promise.resolve(jsonResponse([{ id: SOURCE_CARD, account_code: "other", object_path: "synthetic/rate-card", original_filename: "synthetic.csv", updated_at: new Date().toISOString() }]));
   throw new Error(`unexpected network call in isolated test: ${url}`);
 }
@@ -285,6 +291,16 @@ test("isolated Worker HTTP pricing publication, quote resolution, and invalid re
     assert.equal(secondQuote.chargeableWeightKg, 25);
     assert.equal(secondQuote.lines.find(line => line.code === "docket").amount, 100);
     assert.equal((await quoteFor("04")).lines.find(line => line.code === "docket").amount, 70);
+    const beforeReplacement = (await quoteFor("04")).versionId;
+    const invalidSource = await change(beforeReplacement, { source_rate_card: { id: "replacement-source", updated_at: "2026-12-08T07:00:00Z" } }, "stale-source");
+    assert.equal(invalidSource.status, 409);
+    assert.equal((await quoteFor("04")).versionId, beforeReplacement);
+    const replaced = await change(beforeReplacement, { source_rate_card: { id: "replacement-source", updated_at: "2026-12-08T08:00:00Z" } }, "replace-one-courier");
+    assert.equal(replaced.status, 201, await replaced.clone().text());
+    const activeWithReplacement = await quoteFor("04");
+    assert.equal(activeWithReplacement.lines.find(line => line.code === "freight").amount, 240);
+    assert.equal(activeWithReplacement.lines.find(line => line.code === "docket").amount, 70);
+    assert.equal((await quoteFor("08")).lines.find(line => line.code === "freight").amount, 275);
     const restored = await change((await quoteFor("04")).versionId, { overrides: [] }, "restore-existing-rules");
     assert.equal(restored.status, 201, await restored.clone().text());
     assert.equal((await quoteFor("04")).lines.find(line => line.code === "handling"), undefined);

@@ -79,3 +79,19 @@ test("COD and Delhi-specific charges are not charged on ordinary prepaid routes"
   assert.equal(applicable.cod_fee, 100);
   assert.equal(applicable.green_tax, 50);
 });
+
+test("special delivery is opt-in and uses its own per-LR or per-kg minimum", () => {
+  const rules = [
+    { code: "appointment_delivery", label: "Appointment", kind: "per_kg", value: 3, minimum: 500, condition: "appointment_delivery" },
+    { code: "csd_army_mall", label: "Special delivery", kind: "fixed", value: 5, minimum: 700, condition: "csd_army_mall" },
+  ];
+  const normal = charges(calculatePssRate({ ...rate, chargeRules: rules }));
+  assert.equal(normal.appointment_delivery, undefined);
+  assert.equal(normal.csd_army_mall, undefined);
+  const appointment = charges(calculatePssRate({ ...rate, chargeRules: rules, appointmentDelivery: true }));
+  assert.equal(appointment.appointment_delivery, 500);
+  assert.equal(appointment.csd_army_mall, undefined);
+  const special = charges(calculatePssRate({ ...rate, actualWeightKg: 200, chargeRules: rules, appointmentDelivery: true, csdArmyMall: true }));
+  assert.equal(special.appointment_delivery, 600);
+  assert.equal(special.csd_army_mall, 700);
+});
