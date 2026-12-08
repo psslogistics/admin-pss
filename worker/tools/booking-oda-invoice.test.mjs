@@ -262,6 +262,27 @@ sql.exec("UPDATE pricing_versions SET source_rate_card_id=NULL");
 sql.exec("UPDATE pricing_charge_rules SET value=450 WHERE code='minimum_freight'");
 const special = await request("pricing/quotes", { ...boundaryInput, actual_weight_kg: 20 });
 assert.equal(special.body.data.subtotal,450);
+sql.exec(`INSERT INTO pricing_charge_rules VALUES
+('mock','manual_client_charge:04:docket','Client docket','fixed',60,'freight',NULL,NULL,1,NULL,NULL,10),
+('mock','manual_client_charge:04:fuel','Client fuel','percent',20,'freight_plus_docket',NULL,NULL,1,NULL,NULL,20),
+('mock','manual_client_charge:04:minimum_freight','Client floor','minimum',400,'freight_plus_docket',NULL,NULL,1,NULL,NULL,60),
+('mock','manual_client_charge:04:carrier_risk','Client risk','fixed',21,'invoice_value',NULL,NULL,1,NULL,NULL,80),
+('mock','manual_client_charge:04:packing','Packing','fixed',10,'freight',NULL,NULL,1,NULL,NULL,100);\nINSERT INTO pricing_rate_matrix VALUES ('mock','04','N1','N1',6.5)`);
+sql.exec("UPDATE provider_accounts SET account_name='PSS 04' WHERE id='fixture-account'");
+const editedQuote = await request("pricing/quotes", { ...boundaryInput, provider_account_id: "fixture-account", preview_only: false, include_insurance: true, risk_type: "carrier", actual_weight_kg: 20 });
+assert.equal(editedQuote.status, 200, JSON.stringify(editedQuote.body));
+const manualDestination = { ...address, pincode: "000002" };
+const editedShipment = await request("shipments", {
+  ...payload, provider_account_id: "fixture-account", risk_type: "carrier", total_weight_kg: 20, dimensions: [], provider: "delhivery", pieces: 1,
+  description: "Synthetic manual charges", origin: "Mock origin", destination: "Mock destination",
+  destination_address: manualDestination, order_id: "fixture-client-charges", invoice_reference: "fixture-client-charges",
+  pricing_quote_id: editedQuote.body.data.quote_id,
+  invoice_documents: [{ name: "fixture.pdf", content_type: "application/pdf", body_base64: "JVBERi0xLjQKJSVFT0Y=" }],
+});
+assert.equal(editedShipment.status, 201, JSON.stringify(editedShipment.body));
+const editedInvoice = (await request("billing")).body.data.find(row => row.shipment_id === editedShipment.body.data.id);
+assert.deepEqual(editedInvoice.line_items.map(line => [line.code, line.amount]), [["freight",130],["docket",60],["fuel",38],["minimum_freight",172],["carrier_risk",21],["packing",10],["gst",77.58]]);
+assert.equal(editedInvoice.amount, 508.58);
 const invalid = await request("pricing/quotes", { origin_pincode: "bad" });
 assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
 console.log("Synthetic HTTP quote, booking, billing, Client PDF, weight correction and retry checks passed.");

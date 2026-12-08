@@ -14,7 +14,7 @@ export type ChargeRule = {
   enabled?: boolean;
   marker?: "*";
   displayOrder?: number;
-  condition?: "oda_or_opa" | "rto";
+  condition?: "oda_or_opa" | "rto" | "cod_or_to_pay" | "delivery_delhi";
 };
 
 export type PricingInput = {
@@ -29,12 +29,14 @@ export type PricingInput = {
   volumetricWeightKg?: number;
   invoiceValue?: number;
   rto?: boolean;
+  codOrToPay?: boolean;
   forwardRatePerKg?: number;
   forwardOriginZoneOverride?: string;
   forwardDestinationZoneOverride?: string;
   chargeRules: ChargeRule[];
   minimumWeightKg?: number;
   useStandardFreightFloor?: boolean;
+  clientFreightFuelFloor?: number;
   legacyStandardFreightFloor?: boolean; // Preserve the policy on historical reweighs.
   gstPercent?: number;
   versionId?: string;
@@ -243,13 +245,15 @@ export function calculatePssRate(input: PricingInput): PricingResult {
   const rate = input.rto && input.forwardRatePerKg !== undefined ? input.forwardRatePerKg : configuredRate !== undefined && configuredRate > 0 ? configuredRate : rateFor(input.account, laneOrigin, laneDestination);
   const lines: PricingLine[] = [{ code: "freight", label: "Freight", amount: roundMoney(chargeableWeightKg * rate) }];
   const context: Record<string, number> = { freight: lines[0].amount, freight_plus_docket: lines[0].amount, invoice_value: input.invoiceValue ?? 0, chargeable_weight: chargeableWeightKg, subtotal: lines[0].amount };
-  const useStandardFloor = input.useStandardFreightFloor === true && !input.rto && usesStandardB2BFreightFloor(input.chargeRules);
+  const useStandardFloor = !input.rto && (input.clientFreightFuelFloor !== undefined || (input.useStandardFreightFloor === true && usesStandardB2BFreightFloor(input.chargeRules)));
   const orderedRules = input.chargeRules.filter((item) => item.enabled !== false).sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0) || a.code.localeCompare(b.code));
   const includesFuel = useStandardFloor && !input.legacyStandardFreightFloor;
   let standardFloorAdjustment = 0;
   const applies = (rule: ChargeRule) => rule.code !== "gst"
     && (rule.condition !== "oda_or_opa" || input.oda || input.opa)
     && (rule.condition !== "rto" || input.rto)
+    && (rule.condition !== "cod_or_to_pay" || input.codOrToPay)
+    && (rule.condition !== "delivery_delhi" || ["DELHI", "NEW DELHI", "NCT OF DELHI"].includes(String(input.destinationState ?? "").trim().toUpperCase()))
     && (rule.kind !== "minimum" || chargeableWeightKg <= (input.minimumWeightKg ?? 20));
   const addCharge = (rule: ChargeRule, offset = 0) => {
     const basis = (context[rule.basis ?? "freight"] ?? 0) - offset;
@@ -263,13 +267,14 @@ export function calculatePssRate(input: PricingInput): PricingResult {
     if (rule.code === "docket") context.freight_plus_docket = roundMoney(context.freight + amount);
   };
   if (useStandardFloor) {
-    addCharge(orderedRules.find((rule) => rule.code === "docket")!);
+    const docket = orderedRules.find((rule) => rule.code === "docket");
+    if (docket && applies(docket)) addCharge(docket);
     // Include fuel once, on its configured base before the minimum top-up.
     // No other surcharge or GST contributes to the standard floor.
     if (includesFuel) {
       for (const rule of orderedRules) if (rule.code === "fuel" && applies(rule)) addCharge(rule);
     }
-    standardFloorAdjustment = roundMoney(Math.max(0, 350 - context.subtotal));
+    standardFloorAdjustment = roundMoney(Math.max(0, (input.clientFreightFuelFloor ?? 350) - context.subtotal));
     if (standardFloorAdjustment > 0) {
       const label = includesFuel ? "Minimum freight + docket + fuel adjustment" : "Minimum freight + docket adjustment";
       lines.push({ code: "minimum_freight", label, amount: standardFloorAdjustment });

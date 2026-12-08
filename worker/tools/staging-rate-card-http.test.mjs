@@ -94,7 +94,7 @@ test("isolated Worker HTTP pricing publication, quote resolution, and invalid re
     const legacyZones = ["N1", "N2", "E", "NE", "W1", "W2", "S1", "S2", "Central"];
     const legacyMatrix = legacyZones.flatMap((origin) => legacyZones.map((destination) => ({ origin_zone: origin, destination_zone: destination, rate_per_kg: 11 })));
     const rules = [{ code: "docket", label: "Docket", calculation_type: "fixed", value: 50, basis: "freight", display_order: 10 }, { code: "fuel", label: "Fuel", calculation_type: "percent", value: 10, basis: "freight", display_order: 20 }, { code: "minimum_freight", label: "Minimum", calculation_type: "minimum", value: 350, basis: "freight_plus_docket", display_order: 60 }];
-    const publish = await request("/v1/pricing/versions", { method: "POST", headers: { "Idempotency-Key": "staging-publish-1" }, body: JSON.stringify({ client_id: CLIENT_ID, source_rate_card_ids: { other: SOURCE_CARD }, rate_matrices: { other: matrix, "04": legacyMatrix }, charge_rules: rules, status: "active" }) });
+    const publish = await request("/v1/pricing/versions", { method: "POST", headers: { "Idempotency-Key": "staging-publish-1" }, body: JSON.stringify({ client_id: CLIENT_ID, source_rate_card_ids: { other: SOURCE_CARD }, rate_matrices: { other: matrix, "04": legacyMatrix, "08": legacyMatrix }, charge_rules: rules, status: "active" }) });
     if (publish.status !== 201) console.log("publish failure", publish.status, await publish.clone().text());
     assert.equal(publish.status, 201);
     const versionId = (await publish.json()).data.id;
@@ -167,7 +167,7 @@ test("isolated Worker HTTP pricing publication, quote resolution, and invalid re
     assert.equal(odaOn(await quoteFor("PSSBOOKSCFT10 B2BC", 300)), 900, "the per-kg charge still wins above the minimum");
 
     const draftPayload = { client_id: CLIENT_ID, source_rate_card_ids: { other: SOURCE_CARD },
-      rate_matrices: { other: matrix, "04": legacyMatrix }, charge_rules: rules, status: "draft" };
+      rate_matrices: { other: matrix, "04": legacyMatrix, "08": legacyMatrix }, charge_rules: rules, status: "draft" };
     const update = (value, key, authorization) => request("/v1/pricing/versions", {
       method: "POST", headers: { "Idempotency-Key": key, ...(authorization ? { Authorization: authorization } : {}) },
       body: JSON.stringify({ ...draftPayload, oda_minimum_override: value }),
@@ -228,5 +228,66 @@ test("isolated Worker HTTP pricing publication, quote resolution, and invalid re
     assert.equal(odaOn(await quoteFor("PSSBOOKSCFT10 B2BC")), 500);
     assert.equal(odaOn(await quoteFor("04")), 750);
     assert.equal((await getVersion(draftId)).oda_minimum_override, 625.50, "previous policy remains attached to its retired version");
+    const beforeId = (await quoteFor("04")).versionId;
+    const manual = (code, label, calculation_type, basis, value) => ({ code, label, calculation_type, basis, value, enabled: true });
+    const overrides = [
+      manual("docket", "Client docket", "fixed", "freight", 70),
+      manual("fuel", "Client fuel", "percent", "freight_plus_docket", 20),
+      manual("minimum_freight", "Client floor", "minimum", "freight_plus_docket", 400),
+      manual("oda", "Client ODA", "fixed", "chargeable_weight", 600),
+      manual("handling", "Parcel handling", "fixed", "freight", 12),
+    ];
+    const change = (id, data, key, authorization = "Bearer " + TOKEN) => request("/v1/pricing/versions/" + id + "/client-charges", {
+      method: "POST", headers: { Authorization: authorization, "Idempotency-Key": key },
+      body: JSON.stringify({ client_id: CLIENT_ID, account_scope: "04", overrides, ...data }),
+    });
+    assert.equal((await change(beforeId, {}, "customer-cannot-edit", "ApiKey " + apiKey)).status, 403);
+    assert.equal((await change(beforeId, { client_id: "another-customer" }, "wrong-client")).status, 400);
+    assert.equal((await change(beforeId, { rate_matrices: {} }, "lane-mutation")).status, 400);
+    const response = await change(beforeId, { gst_percent: 15 }, "manual-charges");
+    assert.equal(response.status, 201, await response.clone().text());
+    const chargeId = (await response.json()).data.id;
+    assert.equal((await (await change(beforeId, { gst_percent: 15 }, "manual-charges")).json()).data.id, chargeId);
+    assert.equal((await change(beforeId, {}, "charges-stale")).status, 409);
+    const versionAfter = await getVersion(chargeId);
+    const versionBefore = await getVersion(beforeId);
+    assert.deepEqual(versionAfter.rate_matrices, versionBefore.rate_matrices);
+    assert.equal(versionAfter.version.volumetric_divisor, versionBefore.version.volumetric_divisor);
+    assert.equal(versionAfter.version.source_rate_card_id, versionBefore.version.source_rate_card_id);
+    assert.equal(versionBefore.courier_charge_overrides["04"].charge_rules.length, 0);
+    assert.equal(versionAfter.courier_charge_overrides["04"].charge_rules.length, 5);
+    assert.equal(versionAfter.version.gst_percent, 12);
+    assert.equal(versionAfter.courier_charge_overrides["04"].gst_percent, 15);
+    assert.equal((await change(chargeId, { account_scope: "other" }, "deny-fallback-edit")).status, 400);
+    assert.equal((await change(chargeId, { account_scope: "UNASSIGNED ACCOUNT" }, "deny-unassigned-edit")).status, 400);
+    const unaffected = await quoteFor("PSSBOOKSCFT10 B2BC");
+    assert.equal(odaOn(unaffected), 500);
+    assert.equal(unaffected.lines.some(line => line.code === "handling"), false);
+
+    const edited = await quoteFor("04");
+    const amount = (code) => edited.lines.find(line => line.code === code)?.amount;
+    assert.deepEqual(["freight","docket","fuel","minimum_freight","handling","oda"].map(amount), [220,70,58,52,12,600]);
+
+    for (const status of ["draft", "active"]) {
+      const uploaded = await request("/v1/pricing/versions", { method: "POST", headers: { "Idempotency-Key": "existing-pricing-" + status }, body: JSON.stringify({ client_id: CLIENT_ID, source_rate_card_ids: { other: SOURCE_CARD }, rate_matrices: { other: matrix, "04": legacyMatrix, "08": legacyMatrix }, charge_rules: rules, status, gst_percent: 12 }) });
+      assert.equal(uploaded.status, 201, await uploaded.clone().text());
+      const nextId = (await uploaded.json()).data.id;
+      if (status === "draft") {
+        assert.equal((await change(chargeId, {}, "locked-by-draft")).status, 409);
+        const activate = await request("/v1/pricing/versions/" + nextId + "/publish", { method: "POST", headers: { "Idempotency-Key": "new-lane-card-release" }, body: "{}" });
+        assert.equal(activate.status, 200, await activate.clone().text());
+      }
+      assert.equal((await quoteFor("04")).lines.find(line => line.code === "handling").amount, 12);
+    }
+    const second = await change((await quoteFor("04")).versionId, { account_scope: "08", gst_percent: 18, minimum_weight_kg: 25, overrides: [manual("docket", "Second courier docket", "fixed", "freight", 100)] }, "second-courier");
+    assert.equal(second.status, 201, await second.clone().text());
+    const secondQuote = await quoteFor("08");
+    assert.equal(secondQuote.chargeableWeightKg, 25);
+    assert.equal(secondQuote.lines.find(line => line.code === "docket").amount, 100);
+    assert.equal((await quoteFor("04")).lines.find(line => line.code === "docket").amount, 70);
+    const restored = await change((await quoteFor("04")).versionId, { overrides: [] }, "restore-existing-rules");
+    assert.equal(restored.status, 201, await restored.clone().text());
+    assert.equal((await quoteFor("04")).lines.find(line => line.code === "handling"), undefined);
+    assert.equal((await quoteFor("08")).lines.find(line => line.code === "docket").amount, 100);
   } finally { restore(); }
 });
