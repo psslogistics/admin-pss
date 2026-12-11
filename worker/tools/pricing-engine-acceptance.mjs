@@ -205,4 +205,25 @@ const specialRules = standardRules.map(r => r.code === "minimum_freight" ? { ...
 assert.equal(usesStandardB2BFreightFloor(specialRules),false);
 assert.equal(calculatePssRate({ ...standard, chargeRules:specialRules, actualWeightKg: 20 }).subtotal,450);
 assert.equal(calculatePssRate({ ...standard, actualWeightKg: 36, rto:true }).lines.find(l => l.code === "minimum_freight"),undefined);
+const conditionalRules = [
+  ...standardRules.filter(rule => rule.code !== "oda"),
+  {code:"oda",label:"Destination ODA",kind:"per_kg",basis:"chargeable_weight",value:3,minimum:750,condition:"oda_destination_only"},
+  {code:"to_pay_fee",label:"To Pay",kind:"fixed",value:100,condition:"to_pay_only"},
+  {code:"cod_fee",label:"COD",kind:"fixed",value:80,condition:"cod_only"},
+  {code:"csd_army_mall",label:"Legacy combined",kind:"fixed",value:700,condition:"csd_army_mall"},
+  {code:"csd_army_delivery",label:"CSD",kind:"fixed",value:750,condition:"csd_army_only"},
+  {code:"mall_delivery",label:"Mall not billed",kind:"fixed",value:0,condition:"mall_only",enabled:false},
+];
+const conditionQuote = input => Object.fromEntries(calculatePssRate({ ...standard, actualWeightKg:20, chargeRules:conditionalRules, ...input }).lines.map(l=>[l.code,l.amount]));
+assert.equal(conditionQuote({oda:true,pickupOda:true}).oda,undefined);
+assert.equal(conditionQuote({oda:true,destinationOda:true}).oda,750);
+assert.equal(conditionQuote({toPayOnly:true,codOrToPay:true}).to_pay_fee,100);
+assert.equal(conditionQuote({toPayOnly:true,codOrToPay:true}).cod_fee,undefined);
+assert.equal(conditionQuote({codOnly:true,codOrToPay:true}).cod_fee,80);
+assert.equal(conditionQuote({codOnly:true,codOrToPay:true}).to_pay_fee,undefined);
+assert.equal(conditionQuote({deliveryService:"csd_army",csdArmyMall:true}).csd_army_delivery,750);
+assert.equal(conditionQuote({deliveryService:"csd_army",csdArmyMall:true}).csd_army_mall,undefined);
+assert.equal(conditionQuote({deliveryService:"mall",csdArmyMall:true}).csd_army_mall,undefined);
+assert.equal(conditionQuote({deliveryService:"mall",csdArmyMall:true}).mall_delivery,undefined);
+assert.equal(conditionQuote({csdArmyMall:true}).csd_army_mall,700);
 console.log("Delhivery B2B pricing engine acceptance scenarios passed.");

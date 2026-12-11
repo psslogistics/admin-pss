@@ -283,6 +283,77 @@ assert.equal(editedShipment.status, 201, JSON.stringify(editedShipment.body));
 const editedInvoice = (await request("billing")).body.data.find(row => row.shipment_id === editedShipment.body.data.id);
 assert.deepEqual(editedInvoice.line_items.map(line => [line.code, line.amount]), [["freight",130],["docket",60],["fuel",38],["minimum_freight",172],["carrier_risk",21],["packing",10],["gst",77.58]]);
 assert.equal(editedInvoice.amount, 508.58);
+// A correctly mapped pickup adds FM across quote, booking, invoice and reweigh.
+sql.exec(`
+CREATE TABLE warehouses(id, client_id, provider, pincode);
+INSERT INTO warehouses VALUES ('verified-coloader','mock','delhivery','000000'),('normal-pickup','mock','delhivery','000000'),('foreign-pickup','other-client','delhivery','000000');
+INSERT INTO pricing_charge_rules VALUES
+('mock','manual_client_charge:04:fm','First mile','per_kg',1,'chargeable_weight',50,NULL,1,NULL,'coloader_pickup',30),
+('mock','manual_client_charge:04:coloader_warehouse:verified-coloader','Coloader pickup warehouse','fixed',0,'freight',NULL,NULL,0,NULL,NULL,101);
+`);
+const coloaderInput = {...boundaryInput, provider_account_id:"fixture-account", preview_only:false,
+  include_insurance:true, risk_type:"carrier", actual_weight_kg:20, warehouse_id:"verified-coloader"};
+const coloaderQuote = await request("pricing/quotes", coloaderInput);
+assert.equal(coloaderQuote.status,200,JSON.stringify(coloaderQuote.body));
+assert.equal(coloaderQuote.body.data.lines.find(l=>l.code==="fm").amount,50);
+for (const warehouse_id of [undefined,"normal-pickup","foreign-pickup"]) {
+  const normal = await request("pricing/quotes",{...coloaderInput,warehouse_id,coloader_pickup:true});
+  assert.equal(normal.status,200,JSON.stringify(normal.body));
+  assert.equal(normal.body.data.lines.some(l=>l.code==="fm"),false);
+}
+const coloaderBooking = {...payload, provider_account_id:"fixture-account", risk_type:"carrier", total_weight_kg:20, dimensions:[],
+  provider:"delhivery", pieces:1, description:"Synthetic coloader pickup",origin:"Mock origin",destination:"Mock destination",
+  destination_address:manualDestination, order_id:"fixture-coloader", invoice_reference:"fixture-coloader", warehouse_id:"verified-coloader",
+  pricing_quote_id:coloaderQuote.body.data.quote_id,
+  invoice_documents:[{name:"fixture.pdf",content_type:"application/pdf",body_base64:"JVBERi0xLjQKJSVFT0Y="}]};
+const wrongPickup = await request("shipments",{...coloaderBooking,warehouse_id:"normal-pickup"});
+assert.equal(wrongPickup.body.error.code,"PRICING_QUOTE_STALE");
+const coloaderBooked = await request("shipments",coloaderBooking);
+assert.equal(coloaderBooked.status,201,JSON.stringify(coloaderBooked.body));
+const coloaderInvoice = (await request("billing")).body.data.find(row=>row.shipment_id===coloaderBooked.body.data.id);
+assert.equal(coloaderInvoice.amount,coloaderQuote.body.data.total);
+assert.equal(coloaderInvoice.line_items.find(l=>l.code==="fm").amount,50);
+assert.ok(createInvoicePdf(coloaderInvoice).doc.output().includes("First mile"));
+sql.exec("DELETE FROM warehouses WHERE id='verified-coloader'");
+const coloaderRecon = sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(coloaderBooked.body.data.id);
+const coloaderReweigh = await request("weight-reconciliation/"+coloaderRecon.id+"/provider-update",
+  {measured_weight_kg:60,reason:"Synthetic coloader reweigh"},true,operatorKey);
+assert.equal(coloaderReweigh.status,200,JSON.stringify(coloaderReweigh.body));
+const adjustedColoaderInvoice = (await request("billing")).body.data.find(row=>row.id===coloaderInvoice.id);
+assert.equal(adjustedColoaderInvoice.line_items.find(l=>l.code==="fm").amount,60);
+// A destination-only tariff must not charge pickup ODA and must preserve
+// the original side classification when a confirmed booking is reweighed.
+sql.exec(`
+INSERT INTO delhivery_b2b_pincode_zones VALUES ('000000','Delhi','Delhi',1);
+INSERT INTO pricing_charge_rules VALUES
+('mock','manual_client_charge:04:oda','Destination ODA','per_kg',3,'chargeable_weight',750,NULL,1,'*','oda_destination_only',40),
+('mock','manual_client_charge:04:to_pay_fee','To Pay','fixed',100,'freight',NULL,NULL,1,NULL,'to_pay_only',100),
+('mock','manual_client_charge:04:cod_fee','COD','fixed',80,'freight',NULL,NULL,1,NULL,'cod_only',101),
+('mock','manual_client_charge:04:csd_army_delivery','CSD / Army','fixed',750,'freight',NULL,NULL,1,NULL,'csd_army_only',102),
+('mock','manual_client_charge:04:mall_delivery','Mall not billed','fixed',0,'freight',NULL,NULL,0,NULL,'mall_only',103);
+`);
+const scopedBase={...boundaryInput,provider_account_id:"fixture-account",preview_only:false,include_insurance:true,risk_type:"carrier",actual_weight_kg:20};
+const pickupOnly = await request("pricing/quotes",{...scopedBase,payment_mode:"to_pay",delivery_service:"mall"});
+assert.equal(pickupOnly.status,200,JSON.stringify(pickupOnly.body));
+assert.equal(pickupOnly.body.data.lines.find(l=>l.code==="to_pay_fee").amount,100);
+assert.equal(pickupOnly.body.data.lines.some(l=>["oda","cod_fee","csd_army_delivery","mall_delivery"].includes(l.code)),false);
+const scopedDestination={...address,pincode:"000001"};
+const destinationOnly = await request("pricing/quotes",{...scopedBase,destination_pincode:scopedDestination.pincode,delivery_service:"csd_army"});
+assert.equal(destinationOnly.status,200,JSON.stringify(destinationOnly.body));
+assert.equal(destinationOnly.body.data.lines.find(l=>l.code==="oda").amount,750);
+assert.equal(destinationOnly.body.data.lines.find(l=>l.code==="csd_army_delivery").amount,750);
+const scopedBooked = await request("shipments",{...coloaderBooking,warehouse_id:undefined,destination_address:scopedDestination,
+  order_id:"fixture-destination-oda",invoice_reference:"fixture-destination-oda",delivery_service:"csd_army",pricing_quote_id:destinationOnly.body.data.quote_id});
+assert.equal(scopedBooked.status,201,JSON.stringify(scopedBooked.body));
+const scopedInvoice=(await request("billing")).body.data.find(row=>row.shipment_id===scopedBooked.body.data.id);
+assert.equal(scopedInvoice.amount,destinationOnly.body.data.total);
+assert.equal(scopedInvoice.line_items.find(l=>l.code==="oda").amount,750);
+const scopedReconciliation = sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(scopedBooked.body.data.id);
+const scopedReweigh=await request("weight-reconciliation/"+scopedReconciliation.id+"/provider-update",{measured_weight_kg:60,reason:"Synthetic destination ODA reweigh"},true,operatorKey);
+assert.equal(scopedReweigh.status,200,JSON.stringify(scopedReweigh.body));
+const scopedAdjusted=(await request("billing")).body.data.find(row=>row.id===scopedInvoice.id);
+assert.equal(scopedAdjusted.line_items.find(l=>l.code==="oda").amount,750);
+assert.equal(scopedAdjusted.line_items.find(l=>l.code==="csd_army_delivery").amount,750);
 const invalid = await request("pricing/quotes", { origin_pincode: "bad" });
 assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
 console.log("Synthetic HTTP quote, booking, billing, Client PDF, weight correction and retry checks passed.");

@@ -14,7 +14,7 @@ export type ChargeRule = {
   enabled?: boolean;
   marker?: "*";
   displayOrder?: number;
-  condition?: "oda_or_opa" | "rto" | "cod_or_to_pay" | "cod_only" | "delivery_delhi" | "appointment_delivery" | "csd_army_mall";
+  condition?: "oda_or_opa" | "oda_pickup_only" | "oda_destination_only" | "rto" | "cod_or_to_pay" | "cod_only" | "to_pay_only" | "delivery_delhi" | "appointment_delivery" | "csd_army_mall" | "csd_army_only" | "mall_only" | "coloader_pickup";
 };
 
 export type PricingInput = {
@@ -31,8 +31,13 @@ export type PricingInput = {
   rto?: boolean;
   codOrToPay?: boolean;
   codOnly?: boolean;
+  toPayOnly?: boolean;
+  pickupOda?: boolean;
+  destinationOda?: boolean;
   appointmentDelivery?: boolean;
   csdArmyMall?: boolean;
+  deliveryService?: "csd_army" | "mall";
+  coloaderPickup?: boolean;
   forwardRatePerKg?: number;
   forwardOriginZoneOverride?: string;
   forwardDestinationZoneOverride?: string;
@@ -74,8 +79,9 @@ export function accountOdaRules(rules: ChargeRule[], account: PricingAccount, cl
   const existing = visible.find((rule) => rule.code === "oda");
   if (existing?.enabled === false) return visible;
   // Explicitly agreed flat ODA charges are not rewritten by an account default.
+  const eligibility = existing?.condition === "oda_pickup_only" || existing?.condition === "oda_destination_only" ? existing.condition : "oda_or_opa";
   if (existing?.kind === "fixed" && clientOverride === null) {
-    return visible.map((rule) => rule === existing ? { ...rule, condition: "oda_or_opa" } : rule);
+    return visible.map((rule) => rule === existing ? { ...rule, condition: eligibility } : rule);
   }
   const normalized = account.trim().toUpperCase().replace(/\s+/g, " ");
   const books = /^(?:PSS\s*)?BOOKS?CFT10 B2BC$/.test(normalized);
@@ -85,7 +91,7 @@ export function accountOdaRules(rules: ChargeRule[], account: PricingAccount, cl
     condition: "oda_or_opa", marker: "*", displayOrder: 40,
   };
   const next: ChargeRule = {
-    ...original, minimum, condition: "oda_or_opa",
+    ...original, minimum, condition: eligibility,
     maximum: original.maximum === undefined ? undefined : Math.max(original.maximum, minimum),
   };
   return existing ? visible.map((rule) => rule === existing ? next : rule) : [...visible, next];
@@ -252,13 +258,21 @@ export function calculatePssRate(input: PricingInput): PricingResult {
   const orderedRules = input.chargeRules.filter((item) => item.enabled !== false).sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0) || a.code.localeCompare(b.code));
   const includesFuel = useStandardFloor && !input.legacyStandardFreightFloor;
   let standardFloorAdjustment = 0;
+  const splitService = input.deliveryService === "csd_army" ? "csd_army_only" : input.deliveryService === "mall" ? "mall_only" : null;
+  const hasSplitService = splitService !== null && input.chargeRules.some(rule => rule.condition === splitService);
   const applies = (rule: ChargeRule) => rule.code !== "gst"
     && (rule.condition !== "oda_or_opa" || input.oda || input.opa)
+    && (rule.condition !== "oda_pickup_only" || input.pickupOda)
+    && (rule.condition !== "oda_destination_only" || input.destinationOda)
     && (rule.condition !== "rto" || input.rto)
     && (rule.condition !== "cod_or_to_pay" || input.codOrToPay)
     && (rule.condition !== "cod_only" || input.codOnly)
+    && (rule.condition !== "to_pay_only" || input.toPayOnly)
     && (rule.condition !== "appointment_delivery" || input.appointmentDelivery)
-    && (rule.condition !== "csd_army_mall" || input.csdArmyMall)
+    && (rule.condition !== "csd_army_mall" || (!hasSplitService && (input.csdArmyMall || splitService !== null)))
+    && (rule.condition !== "csd_army_only" || splitService === "csd_army_only")
+    && (rule.condition !== "mall_only" || splitService === "mall_only")
+    && (rule.condition !== "coloader_pickup" || (input.coloaderPickup === true && !input.rto))
     && (rule.condition !== "delivery_delhi" || ["DELHI", "NEW DELHI", "NCT OF DELHI"].includes(String(input.destinationState ?? "").trim().toUpperCase()))
     && (rule.kind !== "minimum" || chargeableWeightKg <= (input.minimumWeightKg ?? 20));
   const addCharge = (rule: ChargeRule, offset = 0) => {

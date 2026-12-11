@@ -295,7 +295,16 @@ test("isolated Worker HTTP pricing publication, quote resolution, and invalid re
     const invalidSource = await change(beforeReplacement, { source_rate_card: { id: "replacement-source", updated_at: "2026-12-08T07:00:00Z" } }, "stale-source");
     assert.equal(invalidSource.status, 409);
     assert.equal((await quoteFor("04")).versionId, beforeReplacement);
-    const replaced = await change(beforeReplacement, { source_rate_card: { id: "replacement-source", updated_at: "2026-12-08T08:00:00Z" } }, "replace-one-courier");
+    const source_rate_card = { id: "replacement-source", updated_at: "2026-12-08T08:00:00Z" };
+    assert.equal((await change(beforeReplacement, { source_rate_card }, "incomplete-review")).status, 400);
+    const complete = ["fm","fov","rov","owner_risk","carrier_risk","rto","green_tax","cod_fee","appointment_delivery","csd_army_mall"];
+    const reviewed = { source_rate_card, gst_percent: 15, minimum_weight_kg: 20, volumetric_divisor: 4500,
+      overrides: [...overrides, ...complete.map(code => ({ ...manual(code, code, "fixed", "freight", 0), enabled: false }))] };
+    const preview = await change(beforeReplacement, { ...reviewed, preview_only: true }, "preview-one-courier");
+    assert.equal(preview.status, 200, await preview.clone().text());
+    assert.equal((await quoteFor("04")).versionId, beforeReplacement, "preview does not activate");
+    const review_token = (await preview.json()).data.token;
+    const replaced = await change(beforeReplacement, { ...reviewed, review_token }, "replace-one-courier");
     assert.equal(replaced.status, 201, await replaced.clone().text());
     const activeWithReplacement = await quoteFor("04");
     assert.equal(activeWithReplacement.lines.find(line => line.code === "freight").amount, 240);

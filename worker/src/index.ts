@@ -1,4 +1,4 @@
-import { CLIENT_CHARGE_PREFIX, COURIER_GST_CODE, COURIER_MIN_WEIGHT_CODE, courierChargePrefix, resolveClientChargeOverrides, validateClientChargeOverrides } from "./client-charge-overrides";
+import { CLIENT_CHARGE_PREFIX, COURIER_GST_CODE, COURIER_MIN_WEIGHT_CODE, COURIER_DIVISOR_CODE, COLOADER_WAREHOUSE_PREFIX, SOURCE_REVIEW_RULES, courierChargePrefix, resolveClientChargeOverrides, validateClientChargeOverrides } from "./client-charge-overrides";
 import { accountOdaRules, calculatePssRate, clientOdaMinimumOverride, DEFAULT_ODA_MINIMUM, defaultRateRows, ODA_CLIENT_OVERRIDE_RULE, validOdaMinimum, normalizeLegacySharedB2BMinimum, standardB2BRiskCharges, usesStandardB2BFreightFloor, type ChargeRule, type PricingAccount } from "./pricing-engine";
 import { canonicalDelhiveryWarehouseName, delhiveryFacilityMatches, isVerifiedDelhiveryWarehouse } from "./warehouse-identity";
 import { evaluateDelhiveryServiceability, serviceabilityCacheKey } from "./serviceability";
@@ -674,18 +674,21 @@ function shipmentAddress(value: unknown) {
   return { ...address, name, line, city, state, pincode, phone };
 }
 
-function volumetricWeightFromPayload(payload: Record<string, unknown>) {
+function volumetricWeightFromPayload(payload: Record<string, unknown>, reviewedDivisor?: number) {
+  const divisor = reviewedDivisor ?? 5000;
   const explicit = Number(payload.volumetric_weight_kg);
-  if (Number.isFinite(explicit) && explicit >= 0) return explicit;
+  if (!reviewedDivisor && Number.isFinite(explicit) && explicit >= 0) return explicit;
   const groups = Array.isArray(payload.dimensions) ? payload.dimensions : [];
   const calculated = groups.reduce((sum, item) => {
     if (!item || typeof item !== "object") return sum;
-    const group = item as Record<string, unknown>; const length = Number(group.length); const width = Number(group.width); const height = Number(group.height); const quantity = Number(group.quantity ?? group.boxCount ?? group.box_count ?? 1);
-    return Number.isFinite(length) && Number.isFinite(width) && Number.isFinite(height) && length > 0 && width > 0 && height > 0 && Number.isFinite(quantity) && quantity > 0 ? sum + (length * width * height * quantity) / 5000 : sum;
+    const [group] = normalizeShipmentDimensions([item]);
+    const weight = group ? group.length * group.width * group.height * group.quantity / divisor : 0;
+    return sum + (Number.isFinite(weight) ? weight : 0);
   }, 0);
-  if (calculated > 0) return calculated;
+  if (Number.isFinite(calculated) && calculated > 0) return calculated;
   const length = Number(payload.length); const width = Number(payload.width); const height = Number(payload.height); const quantity = Number(payload.pieces ?? 1);
-  return Number.isFinite(length) && Number.isFinite(width) && Number.isFinite(height) && length > 0 && width > 0 && height > 0 ? (length * width * height * Math.max(quantity, 1)) / 5000 : 0;
+  const weight = length * width * height * quantity / divisor;
+  return length > 0 && width > 0 && height > 0 && Number.isInteger(quantity) && quantity > 0 && Number.isFinite(weight) ? weight : Number.isFinite(explicit) && explicit >= 0 ? explicit : 0;
 }
 
 function normalizeShipmentDimensions(value: unknown) {
@@ -1087,10 +1090,28 @@ function configuredPricingRules(base: ChargeRule[], stored: ChargeRule[], option
     : settings.rules.filter(rule => rule.code !== ODA_CLIENT_OVERRIDE_RULE);
   const risk = options.contract === "forward" ? [{ code: "rov", label: "ROV", percent: 0.3, minimum: 80 }] : options.contract === "reverse" ? [{ code: "rov", label: "ROV", percent: 0.2, minimum: 65 }, { code: "owner_risk", label: "Owner risk", percent: 0.1, minimum: 100 }] : options.includeInsurance && standard ? standardB2BRiskCharges(options.carrier) : [];
   const riskCharges = risk.filter(rule => !(rule.code === "rov" ? settings.configuredRov : options.contract === "reverse" ? settings.configuredOwnerRisk : settings.configuredRisk));
-  return { rules, standard, matchedFloor, riskCharges, gstPercent: settings.gstPercent, minimumWeight: settings.minimumWeight, hasOverrides: settings.hasOverrides, legacyRisk: options.includeInsurance && !options.contract && !standard && !settings.configuredRisk };
+  return { rules, standard, matchedFloor, riskCharges, gstPercent: settings.gstPercent, minimumWeight: settings.minimumWeight, volumetricDivisor: settings.volumetricDivisor, coloaderWarehouseIds: settings.coloaderWarehouseIds, hasOverrides: settings.hasOverrides, legacyRisk: options.includeInsurance && !options.contract && !standard && !settings.configuredRisk };
 }
 
-async function createShipmentPricingQuote(env: Env, clientId: string, payload: Record<string, unknown>, createdByUserId: string, versionIdOverride?: string, providerOda = false, policy: { usePublishedFallback?: boolean; odaMinimum?: number; standardFloorIncludesFuel?: boolean } = {}): Promise<PricingQuoteRecord> {
+function pricingDeliveryService(value: unknown): "csd_army" | "mall" | undefined {
+  return value === "csd_army" || value === "mall" ? value : undefined;
+}
+
+function addLegacyPricingRisk(result: ReturnType<typeof calculatePssRate>, carrier: boolean, invoiceValue: number) {
+  const amount = Math.max(carrier ? 80 : 50, Math.round(invoiceValue * (carrier ? 0.003 : 0.001) * 100) / 100);
+  result.lines.push({ code: carrier ? "carrier_risk" : "owner_risk", label: carrier ? "Carrier risk fee" : "Owner risk fee", amount });
+  result.total = Math.round((result.total + amount) * 100) / 100;
+}
+
+// A request cannot turn on FM by supplying a boolean or a warehouse name.
+async function isConfiguredColoaderPickup(env: Env, clientId: string, warehouseId: unknown, originPincode: string, allowedIds: string[]) {
+  if (typeof warehouseId !== "string" || !allowedIds.includes(warehouseId.trim())) return false;
+  const warehouse = await env.DB.prepare("SELECT id FROM warehouses WHERE id = ? AND client_id = ? AND trim(pincode) = ? AND provider = 'delhivery' LIMIT 1")
+    .bind(warehouseId.trim(), clientId, originPincode).first();
+  return Boolean(warehouse);
+}
+
+async function createShipmentPricingQuote(env: Env, clientId: string, payload: Record<string, unknown>, createdByUserId: string, versionIdOverride?: string, providerOda = false, policy: { usePublishedFallback?: boolean; odaMinimum?: number; standardFloorIncludesFuel?: boolean; coloaderPickup?: boolean; pickupOda?: boolean; destinationOda?: boolean } = {}): Promise<PricingQuoteRecord> {
   const origin = shipmentAddress(payload.origin_address); const destination = shipmentAddress(payload.destination_address);
   if (!origin || !destination) throw new Error("PRICING_ADDRESS_REQUIRED");
   const isFujiyamaClient = clientId === FUJIYAMA_FORWARD_CLIENT_ID || clientId === FUJIYAMA_REVERSE_CLIENT_ID;
@@ -1118,7 +1139,7 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
     : await env.DB.prepare("SELECT id, minimum_weight_kg, gst_percent, CASE WHEN source_rate_card_id IS NULL AND TRIM(COALESCE(source_rate_card_ids_json, '')) IN ('','[]','{}') THEN 1 ELSE 0 END AS legacy_shared_default FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active' AND datetime(effective_at) <= CURRENT_TIMESTAMP ORDER BY datetime(effective_at) DESC LIMIT 1").bind(clientId).first<{ id: string; minimum_weight_kg: number; gst_percent: number; legacy_shared_default: number }>();
   const activeVersion = version ?? await ensureDefaultClientPricing(env, clientId, createdByUserId);
   if (!activeVersion) throw new Error("PRICING_NOT_CONFIGURED");
-  const rules = await env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order ASC, code ASC").bind(activeVersion.id).all<{ code: string; label: string; calculation_type: ChargeRule["kind"]; value: number; basis: ChargeRule["basis"]; minimum_value: number | null; maximum_value: number | null; enabled: number; marker: "*" | null; condition: "oda_or_opa" | null; display_order: number }>();
+  const rules = await env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order ASC, code ASC").bind(activeVersion.id).all<{ code: string; label: string; calculation_type: ChargeRule["kind"]; value: number; basis: ChargeRule["basis"]; minimum_value: number | null; maximum_value: number | null; enabled: number; marker: "*" | null; condition: ChargeRule["condition"] | null; display_order: number }>();
   // Once this client has courier-specific pricing, rate lookup follows the
   // provider account already selected by booking, not a caller's label.
   // Historical repricing keeps the account on the original quote snapshot.
@@ -1149,7 +1170,9 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
     } catch { throw new Error("RTO_SOURCE_INVALID"); }
     if (forwardRatePerKg === undefined) throw new Error("RTO_SOURCE_INVALID");
   }
-  const oda = Boolean(originPin?.oda || destinationPin?.oda || providerOda);
+  const pickupOda = versionIdOverride ? policy.pickupOda === true : Boolean(originPin?.oda || policy.pickupOda);
+  const destinationOda = versionIdOverride ? policy.destinationOda === true : Boolean(destinationPin?.oda || policy.destinationOda);
+  const oda = versionIdOverride ? providerOda : Boolean(pickupOda || destinationOda || providerOda);
   const storedRules = versionChargeRules(rules.results);
   const fujiyamaRules = fujiyamaLane === "forward" || fujiyamaLane === "reverse" ? fujiyamaContractRules(fujiyamaLane) : storedRules;
   const laneMatrix = fujiyamaLane === "forward"
@@ -1160,7 +1183,8 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
   const carrierRiskForQuote = payload.risk_type === "carrier";
   const paymentMode = String(payload.payment_mode ?? "").trim().toLowerCase();
   const codOnly = paymentMode === "cod";
-  const codOrToPay = /^(cod|to[ _-]?pay)$/.test(paymentMode);
+  const toPayOnly = /^to[ _-]?pay$/.test(paymentMode);
+  const codOrToPay = codOnly || toPayOnly;
   const bookingBaseRules = fujiyamaLane || rto ? fujiyamaRules : normalizeLegacySharedB2BMinimum(fujiyamaRules, activeVersion);
   const bookingOverride = clientOdaMinimumOverride(rules.results.map((row) => ({ code: row.code, value: row.value, minimum: row.minimum_value ?? undefined })));
   // A reweigh on a pre-policy booking must not apply the new ODA minimum
@@ -1168,16 +1192,12 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
   const applyOdaPolicy = !rto && (!versionIdOverride || validOdaMinimum(policy.odaMinimum));
   const resolved = configuredPricingRules(bookingBaseRules, storedRules, { includeInsurance: true, carrier: carrierRiskForQuote, contract: fujiyamaLane, rto, minimumWeight: Number(activeVersion.minimum_weight_kg ?? 20), account, applyOda: applyOdaPolicy, odaMinimum: policy.odaMinimum ?? bookingOverride });
   const effectiveRules = resolved.rules;
+  const coloaderPickup = !rto && (versionIdOverride ? policy.coloaderPickup === true : await isConfiguredColoaderPickup(env, clientId, payload.warehouse_id, origin.pincode, resolved.coloaderWarehouseIds));
   const appliedOdaMinimum = applyOdaPolicy ? effectiveRules.find(rule => rule.code === "oda" && rule.enabled !== false)?.minimum : undefined;
-  const result = calculatePssRate({ codOrToPay, codOnly, appointmentDelivery: payload.appointment_delivery === true, csdArmyMall: payload.csd_army_mall === true, useStandardFreightFloor: resolved.standard, clientFreightFuelFloor: resolved.matchedFloor, legacyStandardFreightFloor: Boolean(versionIdOverride) && policy.standardFloorIncludesFuel !== true, account, originCity, destinationCity, originState, destinationState, actualWeightKg, volumetricWeightKg, invoiceValue, rto: fujiyamaLane ? false : rto, forwardRatePerKg: fujiyamaLane ? undefined : forwardRatePerKg, forwardOriginZoneOverride: rtoSource?.origin_zone, forwardDestinationZoneOverride: rtoSource?.destination_zone, originZoneOverride: fujiyamaOriginZone ?? undefined, destinationZoneOverride: fujiyamaDestinationZone ?? undefined, minimumWeightKg: resolved.minimumWeight ?? Number(activeVersion.minimum_weight_kg ?? 20), gstPercent: resolved.gstPercent ?? Number(activeVersion.gst_percent ?? 18), versionId: activeVersion.id, oda, opa: false, rateMatrix: laneMatrix, chargeRules: effectiveRules, riskCharges: resolved.riskCharges });
-  if (resolved.legacyRisk) {
-    const carrierRisk = payload.risk_type === "carrier";
-    const riskFee = carrierRisk ? Math.max(80, Math.round(invoiceValue * 0.003 * 100) / 100) : Math.max(50, Math.round(invoiceValue * 0.001 * 100) / 100);
-    result.lines.push({ code: carrierRisk ? "carrier_risk" : "owner_risk", label: carrierRisk ? "Carrier risk fee" : "Owner risk fee", amount: riskFee });
-    result.total = Number(result.total) + riskFee;
-  }
+  const result = calculatePssRate({ codOrToPay, codOnly, toPayOnly, pickupOda, destinationOda, coloaderPickup, appointmentDelivery: payload.appointment_delivery === true, csdArmyMall: payload.csd_army_mall === true, deliveryService: pricingDeliveryService(payload.delivery_service), useStandardFreightFloor: resolved.standard, clientFreightFuelFloor: resolved.matchedFloor, legacyStandardFreightFloor: Boolean(versionIdOverride) && policy.standardFloorIncludesFuel !== true, account, originCity, destinationCity, originState, destinationState, actualWeightKg, volumetricWeightKg: resolved.volumetricDivisor && !fujiyamaLane && !rto ? volumetricWeightFromPayload(payload, resolved.volumetricDivisor) : volumetricWeightKg, invoiceValue, rto: fujiyamaLane ? false : rto, forwardRatePerKg: fujiyamaLane ? undefined : forwardRatePerKg, forwardOriginZoneOverride: rtoSource?.origin_zone, forwardDestinationZoneOverride: rtoSource?.destination_zone, originZoneOverride: fujiyamaOriginZone ?? undefined, destinationZoneOverride: fujiyamaDestinationZone ?? undefined, minimumWeightKg: resolved.minimumWeight ?? Number(activeVersion.minimum_weight_kg ?? 20), gstPercent: resolved.gstPercent ?? Number(activeVersion.gst_percent ?? 18), versionId: activeVersion.id, oda, opa: false, rateMatrix: laneMatrix, chargeRules: effectiveRules, riskCharges: resolved.riskCharges });
+  if (resolved.legacyRisk) addLegacyPricingRisk(result, carrierRiskForQuote, invoiceValue);
   const quoteId = crypto.randomUUID();
-  const breakdown = JSON.stringify({ ...result, ...(resolved.hasOverrides ? { client_risk_type: carrierRiskForQuote ? "carrier" : "owner", client_cod_or_to_pay: codOrToPay, client_payment_mode: paymentMode, client_appointment_delivery: payload.appointment_delivery === true, client_csd_army_mall: payload.csd_army_mall === true } : {}), ...(usedPublishedFallback ? { published_pricing_matrix_fallback: true } : {}), ...(appliedOdaMinimum === undefined ? {} : { oda_policy_minimum: appliedOdaMinimum }) });
+  const breakdown = JSON.stringify({ ...result, ...(resolved.hasOverrides ? { client_risk_type: carrierRiskForQuote ? "carrier" : "owner", client_cod_or_to_pay: codOrToPay, client_payment_mode: paymentMode, client_appointment_delivery: payload.appointment_delivery === true, client_csd_army_mall: payload.csd_army_mall === true, client_delivery_service: pricingDeliveryService(payload.delivery_service), client_coloader_pickup: coloaderPickup, client_pickup_oda: pickupOda, client_destination_oda: destinationOda } : {}), ...(usedPublishedFallback ? { published_pricing_matrix_fallback: true } : {}), ...(appliedOdaMinimum === undefined ? {} : { oda_policy_minimum: appliedOdaMinimum }) });
   await env.DB.prepare("INSERT INTO pricing_quotes (id, client_id, version_id, account_scope, origin_zone, destination_zone, chargeable_weight_kg, client_breakdown_json, expires_at, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+15 minutes'), ?)").bind(quoteId, clientId, activeVersion.id, account, result.originZone, result.destinationZone, result.chargeableWeightKg, breakdown, createdByUserId).run();
   return { id: quoteId, version_id: activeVersion.id, account_scope: account, origin_zone: result.originZone, destination_zone: result.destinationZone, chargeable_weight_kg: result.chargeableWeightKg, client_breakdown_json: breakdown };
 }
@@ -6177,6 +6197,8 @@ const worker = {
           if (ewayDocumentError) return error("EWAY_DOCUMENT_REQUIRED", ewayDocumentError, 400, id, headers);
         }
         let bookingProviderOda = false;
+        let bookingPickupOda = false;
+        let bookingDestinationOda = false;
         let liveServiceabilityProvenance: DelhiveryServiceabilityResult["provenance"] | null = null;
         if (provider === "delhivery") {
           const requestedProviderAccountId = typeof payload.provider_account_id === "string" && payload.provider_account_id.trim() ? payload.provider_account_id.trim() : null;
@@ -6187,7 +6209,9 @@ const worker = {
           const liveServiceability = await verifyDelhiveryServiceability(env, originAddress.pincode, destinationAddress.pincode, liveProviderAccountId, id, clientId, String(payload.payment_mode ?? "prepaid").trim().toLowerCase() === "cod" ? "cod" : "prepaid", weight);
           if (!liveServiceability.ok) return error("PROVIDER_SERVICEABILITY_FAILED", liveServiceability.reason ?? "Delhivery could not verify this route", 409, id, headers, JSON.stringify({ provenance: liveServiceability.provenance, origin: liveServiceability.origin, destination: liveServiceability.destination, route: liveServiceability.route }));
           liveServiceabilityProvenance = liveServiceability.provenance;
-          bookingProviderOda = liveServiceability.origin.oda === true || liveServiceability.destination.oda === true;
+          bookingPickupOda = liveServiceability.origin.oda === true;
+          bookingDestinationOda = liveServiceability.destination.oda === true;
+          bookingProviderOda = bookingPickupOda || bookingDestinationOda;
         }
         const selectedWarehouseId = typeof payload.warehouse_id === "string" ? payload.warehouse_id.trim() : "";
         if (provider === "delhivery" && selectedWarehouseId) {
@@ -6211,7 +6235,7 @@ const worker = {
         const pricingStartedAt = Date.now();
         if (provider === "delhivery") {
           try {
-            const recalculatedQuote = await createShipmentPricingQuote(env, clientId, payload, auth.userId ?? `api:${clientId}`, undefined, bookingProviderOda, { usePublishedFallback: Boolean(submittedPricingQuote) });
+            const recalculatedQuote = await createShipmentPricingQuote(env, clientId, payload, auth.userId ?? `api:${clientId}`, undefined, bookingProviderOda, { usePublishedFallback: Boolean(submittedPricingQuote), pickupOda: bookingPickupOda, destinationOda: bookingDestinationOda });
             if (submittedPricingQuote) {
               const submittedTotal = Number((JSON.parse(submittedPricingQuote.client_breakdown_json) as { total?: number }).total ?? NaN);
               const recalculatedTotal = Number((JSON.parse(recalculatedQuote.client_breakdown_json) as { total?: number }).total ?? NaN);
@@ -8043,9 +8067,9 @@ const worker = {
           try {
             const originAddress = JSON.parse(shipment.origin_address_json) as Record<string, unknown>;
             const destinationAddress = JSON.parse(shipment.destination_address_json) as Record<string, unknown>;
-            const bookedPricing = JSON.parse(currentSnapshot.client_breakdown_json) as { oda?: boolean; published_pricing_matrix_fallback?: boolean; oda_policy_minimum?: number; standard_freight_floor_includes_fuel?: boolean; client_risk_type?: "carrier" | "owner"; client_cod_or_to_pay?: boolean; client_payment_mode?: string; client_appointment_delivery?: boolean; client_csd_army_mall?: boolean; lines?: Array<{ code?: string }> };
+            const bookedPricing = JSON.parse(currentSnapshot.client_breakdown_json) as { oda?: boolean; published_pricing_matrix_fallback?: boolean; oda_policy_minimum?: number; standard_freight_floor_includes_fuel?: boolean; client_risk_type?: "carrier" | "owner"; client_cod_or_to_pay?: boolean; client_payment_mode?: string; client_appointment_delivery?: boolean; client_csd_army_mall?: boolean; client_delivery_service?: "csd_army" | "mall"; client_coloader_pickup?: boolean; client_pickup_oda?: boolean; client_destination_oda?: boolean; lines?: Array<{ code?: string }> };
             const carrierRisk = bookedPricing.client_risk_type ? bookedPricing.client_risk_type === "carrier" : bookedPricing.lines?.some(line => line.code === "carrier_risk");
-            repricedQuote = await createShipmentPricingQuote(env, reconciliation.client_id, { risk_type: carrierRisk ? "carrier" : "owner", payment_mode: bookedPricing.client_payment_mode ?? (bookedPricing.client_cod_or_to_pay ? "cod" : undefined), appointment_delivery: bookedPricing.client_appointment_delivery === true, csd_army_mall: bookedPricing.client_csd_army_mall === true, origin_address: originAddress, destination_address: destinationAddress, total_weight_kg: effectiveWeightKg, declared_value: Number(shipment.declared_value ?? 0), account_code: currentSnapshot.account_scope, provider_account_id: shipment.provider_account_id ?? undefined }, `weight-reconciliation:${reconciliation.id}`, currentSnapshot.version_id, bookedPricing.oda === true, { usePublishedFallback: bookedPricing.published_pricing_matrix_fallback === true, odaMinimum: bookedPricing.oda_policy_minimum, standardFloorIncludesFuel: bookedPricing.standard_freight_floor_includes_fuel });
+            repricedQuote = await createShipmentPricingQuote(env, reconciliation.client_id, { risk_type: carrierRisk ? "carrier" : "owner", payment_mode: bookedPricing.client_payment_mode ?? (bookedPricing.client_cod_or_to_pay ? "cod" : undefined), appointment_delivery: bookedPricing.client_appointment_delivery === true, csd_army_mall: bookedPricing.client_csd_army_mall === true, delivery_service: bookedPricing.client_delivery_service, origin_address: originAddress, destination_address: destinationAddress, total_weight_kg: effectiveWeightKg, declared_value: Number(shipment.declared_value ?? 0), account_code: currentSnapshot.account_scope, provider_account_id: shipment.provider_account_id ?? undefined }, `weight-reconciliation:${reconciliation.id}`, currentSnapshot.version_id, bookedPricing.oda === true, { usePublishedFallback: bookedPricing.published_pricing_matrix_fallback === true, odaMinimum: bookedPricing.oda_policy_minimum, standardFloorIncludesFuel: bookedPricing.standard_freight_floor_includes_fuel, coloaderPickup: bookedPricing.client_coloader_pickup, pickupOda: bookedPricing.client_pickup_oda, destinationOda: bookedPricing.client_destination_oda });
             const recalculatedAmount = Number((JSON.parse(repricedQuote.client_breakdown_json) as { total?: number }).total ?? 0);
             const currentAmount = Number(currentBilling.amount ?? 0);
             amendedInvoiceAmount = Math.max(currentAmount, recalculatedAmount);
@@ -8249,7 +8273,7 @@ const worker = {
         const version = await env.DB.prepare("SELECT id, minimum_weight_kg, gst_percent, CASE WHEN source_rate_card_id IS NULL AND TRIM(COALESCE(source_rate_card_ids_json, '')) IN ('','[]','{}') THEN 1 ELSE 0 END AS legacy_shared_default FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active' AND datetime(effective_at) <= CURRENT_TIMESTAMP ORDER BY datetime(effective_at) DESC LIMIT 1").bind(clientId).first<{ id: string; minimum_weight_kg: number; gst_percent: number; legacy_shared_default: number }>();
         const activeVersion = version ?? await ensureDefaultClientPricing(env, clientId, auth.userId ?? `api:${clientId}`);
         if (!activeVersion) return error("PRICING_NOT_CONFIGURED", "A published Delhivery B2B PSS rate card is not configured for this client", 409, id, headers);
-        const rules = await env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order ASC, code ASC").bind(activeVersion.id).all<{ code: string; label: string; calculation_type: ChargeRule["kind"]; value: number; basis: ChargeRule["basis"]; minimum_value: number | null; maximum_value: number | null; enabled: number; marker: "*" | null; condition: "oda_or_opa" | null; display_order: number }>();
+        const rules = await env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order ASC, code ASC").bind(activeVersion.id).all<{ code: string; label: string; calculation_type: ChargeRule["kind"]; value: number; basis: ChargeRule["basis"]; minimum_value: number | null; maximum_value: number | null; enabled: number; marker: "*" | null; condition: ChargeRule["condition"] | null; display_order: number }>();
         const exactMatrixRows = account !== "other" ? await env.DB.prepare("SELECT origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? AND account_scope = ?").bind(activeVersion.id, account).all<{ origin_zone: string; destination_zone: string; rate_per_kg: number }>() : { results: [] };
         const pricingMatrixFallback = account !== "other" && exactMatrixRows.results.length === 0;
         const matrixRows = exactMatrixRows.results.length ? exactMatrixRows : await env.DB.prepare("SELECT origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? AND account_scope = 'other'").bind(activeVersion.id).all<{ origin_zone: string; destination_zone: string; rate_per_kg: number }>();
@@ -8277,22 +8301,18 @@ const worker = {
           } catch { return error("RTO_SOURCE_INVALID", "The original shipment pricing snapshot is invalid", 409, id, headers); }
           if (forwardRatePerKg === undefined) return error("RTO_SOURCE_INVALID", "The original shipment pricing snapshot is invalid", 409, id, headers);
         }
-         const oda = Boolean(originPin?.oda || destinationPin?.oda || providerOrigin.oda === true || providerDestination.oda === true);
+        const pickupOda = Boolean(originPin?.oda || providerOrigin.oda === true);
+        const destinationOda = Boolean(destinationPin?.oda || providerDestination.oda === true);
+        const oda = pickupOda || destinationOda;
         const storedRules = versionChargeRules(rules.results);
         const chargeRules = fujiyamaLane ? fujiyamaContractRules(fujiyamaLane) : storedRules;
         const includeInsurance = payload.include_insurance === undefined || payload.include_insurance === true;
         const previewBaseRules = fujiyamaLane || rto ? chargeRules : normalizeLegacySharedB2BMinimum(chargeRules, activeVersion);
         const previewOverride = clientOdaMinimumOverride(storedRules);
         const resolved = configuredPricingRules(previewBaseRules, storedRules, { includeInsurance, carrier: payload.risk_type === "carrier", contract: fujiyamaLane ?? "", rto, minimumWeight: Number(activeVersion.minimum_weight_kg ?? 20), account, applyOda: !rto, odaMinimum: previewOverride });
-         const result = calculatePssRate({ appointmentDelivery: payload.appointment_delivery === true, csdArmyMall: payload.csd_army_mall === true, codOnly: /^cod$/i.test(String(payload.payment_mode ?? "").trim()), codOrToPay: /^(cod|to[ _-]?pay)$/i.test(String(payload.payment_mode ?? "").trim()), useStandardFreightFloor: resolved.standard, clientFreightFuelFloor: resolved.matchedFloor, account, originCity, destinationCity, originState, destinationState, actualWeightKg, volumetricWeightKg, invoiceValue, rto: fujiyamaLane ? false : rto, forwardRatePerKg, forwardOriginZoneOverride: rtoSource?.origin_zone, forwardDestinationZoneOverride: rtoSource?.destination_zone, originZoneOverride: fujiyamaOriginZone ?? undefined, destinationZoneOverride: fujiyamaDestinationZone ?? undefined, minimumWeightKg: resolved.minimumWeight ?? Number(fujiyamaLane ? 20 : activeVersion.minimum_weight_kg ?? 20), gstPercent: resolved.gstPercent ?? Number(activeVersion.gst_percent ?? 18), versionId: activeVersion.id, oda, opa: false, rateMatrix, riskCharges: resolved.riskCharges, chargeRules: resolved.rules });
-        if (resolved.legacyRisk) {
-          const carrierRisk = payload.risk_type === "carrier";
-          const riskFee = carrierRisk
-            ? Math.max(80, Math.round(invoiceValue * 0.003 * 100) / 100)
-            : Math.max(50, Math.round(invoiceValue * 0.001 * 100) / 100);
-          result.lines.push({ code: carrierRisk ? "carrier_risk" : "owner_risk", label: carrierRisk ? "Carrier risk fee" : "Owner risk fee", amount: riskFee });
-          result.total = Number(result.total) + riskFee;
-        }
+        const coloaderPickup = !rto && await isConfiguredColoaderPickup(env, clientId, payload.warehouse_id, originPincode, resolved.coloaderWarehouseIds);
+        const result = calculatePssRate({ coloaderPickup, pickupOda, destinationOda, toPayOnly: /^to[ _-]?pay$/i.test(String(payload.payment_mode ?? "").trim()), appointmentDelivery: payload.appointment_delivery === true, csdArmyMall: payload.csd_army_mall === true, deliveryService: pricingDeliveryService(payload.delivery_service), codOnly: /^cod$/i.test(String(payload.payment_mode ?? "").trim()), codOrToPay: /^(cod|to[ _-]?pay)$/i.test(String(payload.payment_mode ?? "").trim()), useStandardFreightFloor: resolved.standard, clientFreightFuelFloor: resolved.matchedFloor, account, originCity, destinationCity, originState, destinationState, actualWeightKg, volumetricWeightKg: resolved.volumetricDivisor && !fujiyamaLane && !rto ? volumetricWeightFromPayload(payload, resolved.volumetricDivisor) : volumetricWeightKg, invoiceValue, rto: fujiyamaLane ? false : rto, forwardRatePerKg, forwardOriginZoneOverride: rtoSource?.origin_zone, forwardDestinationZoneOverride: rtoSource?.destination_zone, originZoneOverride: fujiyamaOriginZone ?? undefined, destinationZoneOverride: fujiyamaDestinationZone ?? undefined, minimumWeightKg: resolved.minimumWeight ?? Number(fujiyamaLane ? 20 : activeVersion.minimum_weight_kg ?? 20), gstPercent: resolved.gstPercent ?? Number(activeVersion.gst_percent ?? 18), versionId: activeVersion.id, oda, opa: false, rateMatrix, riskCharges: resolved.riskCharges, chargeRules: resolved.rules });
+        if (resolved.legacyRisk) addLegacyPricingRisk(result, payload.risk_type === "carrier", invoiceValue);
         if (previewOnly) return json({ ok: true, data: { quote_id: null, provider: "delhivery", service_level: "b2b", client_id: clientId, provider_account_id: liveProviderAccountId, provider_account_name: selectedProviderAccountName || null, serviceability_provenance: liveServiceability?.ok ? liveServiceability.provenance : "provider_unavailable", serviceability_warning: liveServiceability?.ok ? null : liveServiceability?.reason ?? "Delhivery serviceability could not be checked; this is a PSS rate-card preview.", account_code: account, pricing_matrix_scope: pricingMatrixFallback ? "other" : account, pricing_matrix_fallback: pricingMatrixFallback, ...result } }, 200, headers);
         const quoteId = crypto.randomUUID();
         await env.DB.prepare("INSERT INTO pricing_quotes (id, client_id, version_id, account_scope, origin_zone, destination_zone, chargeable_weight_kg, client_breakdown_json, expires_at, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+15 minutes'), ?)").bind(quoteId, clientId, activeVersion.id, account, result.originZone, result.destinationZone, result.chargeableWeightKg, JSON.stringify(result), auth.userId ?? `api:${clientId}`).run();
@@ -8422,6 +8442,11 @@ const worker = {
         if (!hasScope(auth, "pricing.read")) return error("FORBIDDEN", "Pricing view permission required", 403, id, headers);
         const version = await env.DB.prepare("SELECT id, client_id, provider, service_level, status, effective_at, minimum_weight_kg, volumetric_divisor, gst_percent, source_rate_card_id, source_rate_card_ids_json, source_rate_card_object_path, source_rate_card_filename, source_rate_card_uploaded_at, created_by_user_id, published_by_user_id, created_at, updated_at FROM pricing_versions WHERE id = ? AND provider = 'delhivery' AND service_level = 'b2b' LIMIT 1").bind(pricingVersionDetail[1]).first();
         if (!version || !canAccessClient(auth, String((version as Record<string, unknown>).client_id ?? ""))) return error("NOT_FOUND", "Pricing version not found", 404, id, headers);
+        if (url.searchParams.get("include") === "coloader_warehouses") {
+          if (!hasRole(auth, ["super_admin"]) || !hasScope(auth, "pricing.manage")) return error("FORBIDDEN", "Super Admin warehouse mapping permission required", 403, id, headers);
+          const { results } = await env.DB.prepare("SELECT id, name, city, pincode FROM warehouses WHERE client_id = ? AND provider = 'delhivery' AND length(trim(pincode)) = 6 ORDER BY name, id").bind(version.client_id).all();
+          return json({ ok: true, data: { warehouses: results } }, 200, headers);
+        }
         const [matrixRows, chargeRules] = await Promise.all([
           env.DB.prepare("SELECT account_scope, origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? ORDER BY account_scope, origin_zone, destination_zone").bind(pricingVersionDetail[1]).all(),
           env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order, code").bind(pricingVersionDetail[1]).all(),
@@ -8437,7 +8462,7 @@ const worker = {
         const courierOverrides = Object.fromEntries(Object.keys(rate_matrices).filter(scope => scope !== "other" && rate_matrices[scope].length).map(scope => {
           const prefix = courierChargePrefix(scope);
           const rows = (chargeRules.results as VersionChargeRow[]).filter(row => row.code.startsWith(prefix)).map(row => ({ ...row, code: row.code.slice(prefix.length) }));
-          return [scope, { charge_rules: rows.filter(row => row.code !== COURIER_GST_CODE && row.code !== COURIER_MIN_WEIGHT_CODE), gst_percent: rows.find(row => row.code === COURIER_GST_CODE)?.value ?? null, minimum_weight_kg: rows.find(row => row.code === COURIER_MIN_WEIGHT_CODE)?.value ?? null }];
+          return [scope, { charge_rules: rows.filter(row => !row.code.startsWith(COLOADER_WAREHOUSE_PREFIX) && ![COURIER_GST_CODE, COURIER_MIN_WEIGHT_CODE, COURIER_DIVISOR_CODE].includes(row.code)), coloader_warehouse_ids: rows.filter(row => row.code.startsWith(COLOADER_WAREHOUSE_PREFIX)).map(row => row.code.slice(COLOADER_WAREHOUSE_PREFIX.length)), gst_percent: rows.find(row => row.code === COURIER_GST_CODE)?.value ?? null, minimum_weight_kg: rows.find(row => row.code === COURIER_MIN_WEIGHT_CODE)?.value ?? null, volumetric_divisor: rows.find(row => row.code === COURIER_DIVISOR_CODE)?.value ?? null }];
         }));
         const defaults = baseRules.filter(rule => rule.code !== ODA_CLIENT_OVERRIDE_RULE && !rule.code.startsWith(CLIENT_CHARGE_PREFIX))
           .map(rule => ({ code: rule.code, label: rule.label, calculation_type: rule.kind, basis: rule.basis ?? "freight", value: standard && rule.code === "minimum_freight" ? 350 : rule.value, minimum_value: rule.minimum, maximum_value: rule.maximum, enabled: rule.enabled === false ? 0 : 1, condition: rule.condition }));
@@ -8454,12 +8479,14 @@ const worker = {
         const prefix = courierChargePrefix(account);
         const gst = body.gst_percent;
         const weight = body.minimum_weight_kg;
+        const divisor = body.volumetric_divisor;
+        if (divisor !== undefined && (typeof divisor !== "number" || !Number.isFinite(divisor) || divisor < 1 || divisor > 1000000)) return error("VALIDATION_ERROR", "Enter an approved volumetric divisor of 1 to 1,000,000", 400, id, headers);
         if (weight !== undefined && weight !== null && (typeof weight !== "number" || !Number.isFinite(weight) || weight <= 0 || weight > 100000)) return error("VALIDATION_ERROR", "The minimum chargeable weight must be a positive number", 400, id, headers);
         if (gst !== undefined && gst !== null && (typeof gst !== "number" || !Number.isFinite(gst) || gst < 0 || gst > 100)) return error("VALIDATION_ERROR", "GST must be between 0 and 100 percent", 400, id, headers);
         const currentId = clientChargeVersion[1];
-        const current = await env.DB.prepare("SELECT id, client_id, status, source_rate_card_ids_json FROM pricing_versions WHERE id = ? AND provider = 'delhivery' AND service_level = 'b2b' LIMIT 1").bind(currentId).first<{ id: string; client_id: string; status: string; source_rate_card_ids_json: string | null }>();
+        const current = await env.DB.prepare("SELECT id, client_id, status, minimum_weight_kg, gst_percent, source_rate_card_ids_json, CASE WHEN source_rate_card_id IS NULL AND TRIM(COALESCE(source_rate_card_ids_json, '')) IN ('','[]','{}') THEN 1 ELSE 0 END AS legacy_shared_default FROM pricing_versions WHERE id = ? AND provider = 'delhivery' AND service_level = 'b2b' LIMIT 1").bind(currentId).first<{ id: string; client_id: string; status: string; minimum_weight_kg: number; gst_percent: number; source_rate_card_ids_json: string | null; legacy_shared_default: number }>();
         if (!current || !canAccessClient(auth, current.client_id)) return error("NOT_FOUND", "Pricing version not found", 404, id, headers);
-        if (body.client_id !== current.client_id || Object.keys(body).some(key => !["client_id", "account_scope", "overrides", "gst_percent", "minimum_weight_kg", "source_rate_card"].includes(key))) return error("VALIDATION_ERROR", "Select the client that owns this version. Use an uploaded rate card for any lane changes.", 400, id, headers);
+        if (body.client_id !== current.client_id || Object.keys(body).some(key => !["client_id", "account_scope", "overrides", "gst_percent", "minimum_weight_kg", "volumetric_divisor", "source_rate_card", "preview_only", "review_token", "coloader_warehouse_ids"].includes(key))) return error("VALIDATION_ERROR", "Select the client that owns this version. Use an uploaded rate card for any lane changes.", 400, id, headers);
         const key = request.headers.get("Idempotency-Key");
         if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
         const actor = auth.userId ?? "system";
@@ -8468,8 +8495,17 @@ const worker = {
         const retry = await idempotentResponse(env, key, actor, endpoint, requestHash);
         if (retry) return new Response(retry.response_body, { status: retry.response_status, headers: { ...headers, "content-type": "application/json" } });
         if (current.status !== "active") return error("CONFLICT", "This version is no longer active. Refresh before saving charges.", 409, id, headers);
+        const existingColoaderRows = await env.DB.prepare("SELECT code FROM pricing_charge_rules WHERE version_id = ? AND substr(code, 1, ?) = ? ORDER BY code").bind(currentId, (prefix + COLOADER_WAREHOUSE_PREFIX).length, prefix + COLOADER_WAREHOUSE_PREFIX).all<{code: string}>();
+        const ids = body.coloader_warehouse_ids ?? existingColoaderRows.results.map(row => row.code.slice((prefix + COLOADER_WAREHOUSE_PREFIX).length));
+        if (!Array.isArray(ids) || ids.length > 30 || ids.some(item => typeof item !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(item)) || new Set(ids).size !== ids.length) return error("VALIDATION_ERROR", "Use up to 30 unique saved pickup warehouse IDs.", 400, id, headers);
+        const coloaderIds = (ids as string[]).slice().sort();
+        if (overrides.some(rule => rule.enabled && rule.condition === "coloader_pickup") && !coloaderIds.length) return error("VALIDATION_ERROR", "Select at least one saved coloader pickup warehouse before enabling FM.", 400, id, headers);
+        if (coloaderIds.length) {
+          const results = await Promise.all(coloaderIds.map(warehouse => env.DB.prepare("SELECT id FROM warehouses WHERE id = ? AND client_id = ? AND provider = 'delhivery' AND length(trim(pincode)) = 6 LIMIT 1").bind(warehouse, current.client_id).first()));
+          if (results.some(result => !result)) return error("VALIDATION_ERROR", "Every coloader warehouse must be a saved Delhivery pickup owned by this client.", 400, id, headers);
+        }
         const exactScope = await env.DB.prepare("SELECT 1 FROM pricing_rate_matrix WHERE version_id = ? AND account_scope = ? LIMIT 1").bind(currentId, account).first();
-        if (!exactScope) return error("VALIDATION_ERROR", "This courier does not have a published lane card for this client", 400, id, headers);
+        if (!exactScope && body.source_rate_card === undefined) return error("VALIDATION_ERROR", "Select a reviewed uploaded lane card to add this courier.", 400, id, headers);
         type SourceUpdate = { id: string; account_code: string; object_path: string; original_filename: string; updated_at: string };
         let sourceUpdate: SourceUpdate | null = null;
         let replacement: Array<{ origin_zone: string; destination_zone: string; rate_per_kg: number }> = [];
@@ -8482,6 +8518,58 @@ const worker = {
           replacement = incoming.normalized_matrix_json;
           if (replacement.length !== expected.size || replacement.some(row => !row || !Number.isFinite(row.rate_per_kg) || row.rate_per_kg <= 0 || !expected.delete(row.origin_zone + "->" + row.destination_zone))) return error("VALIDATION_ERROR", "The uploaded card must contain every priced lane exactly once", 400, id, headers);
           sourceUpdate = { id: incoming.id, account_code: incoming.account_code, object_path: incoming.object_path, original_filename: incoming.original_filename, updated_at: incoming.updated_at };
+        }
+
+        const previewOnly = body.preview_only === true;
+        if (sourceUpdate && fujiyamaLaneForClient(current.client_id)) return error("VALIDATION_ERROR", "Protected contracts need separate tariff review.", 400, id, headers);
+        if (sourceUpdate && (typeof gst !== "number" || typeof weight !== "number" || typeof divisor !== "number" || SOURCE_REVIEW_RULES.some(code => !overrides.some(rule => rule.code === code)))) return error("VALIDATION_ERROR", "Review each required charge, GST, minimum weight, and divisor. Explicitly disable any non-applicable charge.", 400, id, headers);
+        const builtinOrder: Record<string, number> = { docket: 10, fuel: 20, fm: 30, oda: 40, fov: 50, rto: 55, minimum_freight: 60, rov: 70, owner_risk: 80, carrier_risk: 80 };
+        const entries = [...overrides];
+        const reviewedSettings = [[COURIER_GST_CODE, gst], [COURIER_MIN_WEIGHT_CODE, weight], [COURIER_DIVISOR_CODE, divisor]] as const;
+        for (const [code, value] of reviewedSettings) if (typeof value === "number") entries.push({ code, value, label: code, calculation_type: "fixed", basis: "freight", enabled: false });
+        for (const warehouseId of coloaderIds) entries.push({ code: COLOADER_WAREHOUSE_PREFIX + warehouseId, label: "Coloader pickup warehouse", calculation_type: "fixed", basis: "freight", value: 0, enabled: false });
+        const nextRules: VersionChargeRow[] = entries.map((item, index) => ({
+          code: prefix + item.code, label: String(item.label), value: Number(item.value),
+          calculation_type: item.calculation_type as ChargeRule["kind"], basis: item.basis as ChargeRule["basis"],
+          minimum_value: item.minimum as number | null | undefined, maximum_value: item.maximum as number | null | undefined,
+          enabled: item.enabled ? 1 : 0, marker: item.code === "oda" ? "*" : null,
+          condition: (item.code === "oda" ? item.condition ?? "oda_or_opa" : item.code === "rto" ? "rto" : item.condition ?? null) as VersionChargeRow["condition"],
+          display_order: builtinOrder[item.code] ?? 100 + index,
+        }));
+        const requiresReview = Boolean(sourceUpdate) || overrides.some(rule => rule.enabled && rule.condition === "coloader_pickup");
+        if (requiresReview || previewOnly || body.review_token !== undefined) {
+          const token = await payloadFingerprint({ currentId, client: current.client_id, scope: account, source: sourceUpdate, rules: nextRules });
+          if (!previewOnly && body.review_token !== token) return error("CONFLICT", "Compare the active and draft quote for these exact terms before publishing.", 409, id, headers);
+          if (previewOnly) {
+            const [existing, old] = await Promise.all([
+              env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order, code").bind(currentId).all<VersionChargeRow>(),
+              env.DB.prepare("SELECT origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? AND account_scope = ?").bind(currentId, exactScope ? account : "other").all<typeof replacement[number]>(),
+            ]);
+            const before = versionChargeRules(existing.results);
+            const after = versionChargeRules([...existing.results.filter(rule => !rule.code.startsWith(prefix)), ...nextRules]);
+            const cases = [
+              { name: "10 kg - Owner Risk", kg: 10, zone: "N1", carrier: false, oda: false, extras: false },
+              { name: "200 kg - Owner Risk", kg: 200, zone: "N2", carrier: false, oda: false, extras: false },
+              { name: "200 kg - explicitly mapped coloader pickup", kg: 200, zone: "N2", carrier: false, oda: false, extras: false, coloader: true },
+              { name: "20 kg - Courier Risk, destination ODA", kg: 20, zone: "N2", carrier: true, oda: true, extras: false, odaSide: "destination" },
+              { name: "20 kg - pickup ODA only", kg: 20, zone: "N2", carrier: false, oda: true, extras: false, odaSide: "pickup" },
+              { name: "20 kg - To Pay", kg: 20, zone: "N2", carrier: false, oda: false, extras: false, toPay: true },
+              { name: "20 kg - CSD / Army", kg: 20, zone: "N2", carrier: false, oda: false, extras: false, service: "csd_army" },
+              { name: "20 kg - Mall delivery", kg: 20, zone: "N2", carrier: false, oda: false, extras: false, service: "mall" },
+              { name: "20 kg - two 60 x 50 x 50 cm boxes, COD and appointment", kg: 20, zone: "N1", carrier: false, oda: false, extras: true },
+            ];
+            const calc = (rules: ChargeRule[], lanes: typeof replacement, one: typeof cases[number]) => {
+              const r = configuredPricingRules(normalizeLegacySharedB2BMinimum(rules, current), rules, { includeInsurance: true, carrier: one.carrier, contract: "", rto: false, minimumWeight: current.minimum_weight_kg, account, applyOda: true, odaMinimum: clientOdaMinimumOverride(rules) });
+              const quote = calculatePssRate({ account, actualWeightKg: one.kg, coloaderPickup: one.coloader === true && r.coloaderWarehouseIds.length > 0, volumetricWeightKg: one.extras ? 300000 / (r.volumetricDivisor ?? 5000) : 0,
+                originZoneOverride: "N1", destinationZoneOverride: one.zone, originState: "Delhi", destinationState: one.zone === "N1" ? "Delhi" : "Uttarakhand", invoiceValue: 1500,
+                minimumWeightKg: r.minimumWeight ?? current.minimum_weight_kg, gstPercent: r.gstPercent ?? current.gst_percent,
+                useStandardFreightFloor: r.standard, clientFreightFuelFloor: r.matchedFloor, oda: one.oda, pickupOda: one.odaSide === "pickup", destinationOda: one.odaSide === "destination", toPayOnly: one.toPay === true, codOrToPay: one.extras || one.toPay === true, codOnly: one.extras, appointmentDelivery: one.extras, deliveryService: pricingDeliveryService(one.service),
+                rateMatrix: Object.fromEntries(lanes.map(row => [row.origin_zone + "->" + row.destination_zone, Number(row.rate_per_kg)])), chargeRules: r.rules, riskCharges: r.riskCharges });
+              if (r.legacyRisk) addLegacyPricingRisk(quote, one.carrier, 1500);
+              return { total: quote.total, lines: quote.lines, chargeableWeightKg: quote.chargeableWeightKg };
+            };
+            return json({ ok: true, data: { token, cases: cases.map(one => ({ name: one.name, before: calc(before, old.results, one), after: calc(after, sourceUpdate ? replacement : old.results, one) })) } }, 200, headers);
+          }
         }
         const nextId = crypto.randomUUID();
         const statements = [
@@ -8507,21 +8595,14 @@ const worker = {
           for (const lane of replacement) statements.push(env.DB.prepare(`INSERT INTO pricing_rate_matrix (id, version_id, account_scope, origin_zone, destination_zone, rate_per_kg)
             SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)`).bind(crypto.randomUUID(), nextId, account, lane.origin_zone, lane.destination_zone, lane.rate_per_kg, nextId));
         }
-        const builtinOrder: Record<string, number> = { docket: 10, fuel: 20, fm: 30, oda: 40, fov: 50, rto: 55, minimum_freight: 60, rov: 70, owner_risk: 80, carrier_risk: 80 };
-        const entries = [...overrides];
-        for (const [code, value] of [[COURIER_GST_CODE, gst], [COURIER_MIN_WEIGHT_CODE, weight]] as const) {
-          if (typeof value === "number") entries.push({ code, value, label: code, calculation_type: "fixed", basis: "freight", enabled: false });
-          else if (value === undefined) {
-            statements.push(env.DB.prepare(`INSERT INTO pricing_charge_rules (id, version_id, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order)
-              SELECT lower(hex(randomblob(16))), ?, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order
-              FROM pricing_charge_rules WHERE version_id = ? AND code = ? AND EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)`).bind(nextId, currentId, prefix + code, nextId));
-          }
+
+        for (const [code, value] of reviewedSettings) if (value === undefined) {
+          statements.push(env.DB.prepare("INSERT INTO pricing_charge_rules (id, version_id, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order) SELECT lower(hex(randomblob(16))), ?, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules WHERE version_id = ? AND code = ? AND EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)").bind(nextId, currentId, prefix + code, nextId));
         }
-        entries.forEach((item, index) => {
-          statements.push(env.DB.prepare(`INSERT INTO pricing_charge_rules (id, version_id, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order)
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)`)
-            .bind(crypto.randomUUID(), nextId, prefix + item.code, item.label, item.calculation_type, item.value, item.basis, item.minimum ?? null, item.maximum ?? null, item.enabled ? 1 : 0, item.code === "oda" ? "*" : null, item.code === "oda" ? "oda_or_opa" : item.code === "rto" ? "rto" : item.condition ?? null, builtinOrder[item.code] ?? 100 + index, nextId));
-        });
+        for (const row of nextRules) {
+          statements.push(env.DB.prepare("INSERT INTO pricing_charge_rules (id, version_id, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)")
+            .bind(crypto.randomUUID(), nextId, row.code, row.label, row.calculation_type, row.value, row.basis ?? "freight", row.minimum_value ?? null, row.maximum_value ?? null, row.enabled, row.marker ?? null, row.condition ?? null, row.display_order ?? 0, nextId));
+        }
         statements.push(
           env.DB.prepare("UPDATE pricing_versions SET status = 'retired', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)").bind(currentId, nextId),
           env.DB.prepare("UPDATE pricing_versions SET status = 'active' WHERE id = ?").bind(nextId),
@@ -8530,7 +8611,55 @@ const worker = {
         if (!result[0]?.meta?.changes) return error("CONFLICT", "Pricing changed or has a draft. Publish the draft or reload before saving charges.", 409, id, headers);
         const serialized = JSON.stringify({ ok: true, data: { id: nextId, client_id: current.client_id, account_scope: account, status: "active" }, request_id: id });
         await saveIdempotent(env, key, actor, endpoint, 201, serialized, requestHash);
-        await audit(env, ctx, auth, id, "pricing.client_charges_changed", "pricing_version", nextId, { previous_version_id: currentId, client_id: current.client_id, account_scope: account, ...(sourceUpdate ? { source_rate_card_id: sourceUpdate.id, lane_count: replacement.length } : {}), charge_codes: overrides.map(item => item.code), ...(gst !== undefined ? { gst_percent: gst } : {}) });
+        await audit(env, ctx, auth, id, "pricing.client_charges_changed", "pricing_version", nextId, { previous_version_id: currentId, client_id: current.client_id, account_scope: account, ...(sourceUpdate ? { source_rate_card_id: sourceUpdate.id, source_updated_at: sourceUpdate.updated_at, lane_count: replacement.length, reviewed_comparison: true } : {}), charge_codes: overrides.map(item => item.code), ...(gst !== undefined ? { gst_percent: gst } : {}) });
+        return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
+      }
+
+
+      const restoreCourier = route.match(/^\/pricing\/versions\/([^/]+)\/restore-courier$/);
+      if (restoreCourier && request.method === "POST") {
+        if (!hasRole(auth, ["super_admin"]) || !hasScope(auth, "pricing.manage") || !hasScope(auth, "pricing.publish")) return error("FORBIDDEN", "Super Admin publication permission required", 403, id, headers);
+        const payload = await bodyJson(request);
+        const account = typeof payload.account_scope === "string" ? payload.account_scope.trim().toUpperCase().replace(/\s+/g, " ") : "";
+        const priorId = typeof payload.restore_version_id === "string" ? payload.restore_version_id : "";
+        const clientId = typeof payload.client_id === "string" ? payload.client_id : "";
+        const currentId = restoreCourier[1];
+        if (!priorId || !clientId || !canAccessClient(auth, clientId) || account === "OTHER" || !/^(04|08|[A-Z0-9][A-Z0-9 ._-]{1,99})$/.test(account)) return error("VALIDATION_ERROR", "Select an earlier version and exact courier for this client", 400, id, headers);
+        const key = request.headers.get("Idempotency-Key"); if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
+        const actor = auth.userId ?? "system";
+        const endpoint = "POST /v1/pricing/versions/" + currentId + "/restore-courier";
+        const requestHash = await payloadFingerprint(payload);
+        const retry = await idempotentResponse(env, key, actor, endpoint, requestHash);
+        if (retry) return new Response(retry.response_body, { status: retry.response_status, headers: { ...headers, "content-type": "application/json" } });
+        type RestoreVersion = { id: string; minimum_weight_kg: number; volumetric_divisor: number; gst_percent: number; source_rate_card_ids_json: string | null };
+        const load = (version: string, status: string) => env.DB.prepare("SELECT id, minimum_weight_kg, volumetric_divisor, gst_percent, source_rate_card_ids_json FROM pricing_versions WHERE id = ? AND client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = ? AND datetime(effective_at) <= CURRENT_TIMESTAMP").bind(version, clientId, status).first<RestoreVersion>();
+        const [current, prior] = await Promise.all([load(currentId, "active"), load(priorId, "retired")]);
+        if (!current || !prior || fujiyamaLaneForClient(clientId)) return error("CONFLICT", "Select a retired version of this client's active non-contract tariff", 409, id, headers);
+        const findExact = (version: string) => env.DB.prepare("SELECT COUNT(*) AS n FROM pricing_rate_matrix WHERE version_id = ? AND account_scope = ?").bind(version, account).first<{ n: number }>();
+        const [nowLanes, priorLanes] = await Promise.all([findExact(currentId), findExact(priorId)]);
+        const expected = defaultRateRows(account).length;
+        if (nowLanes?.n !== expected || priorLanes?.n !== expected) return error("CONFLICT", "The courier needs a complete exact matrix in both versions.", 409, id, headers);
+        const baseline = async (version: string) => (await env.DB.prepare("SELECT code,label,calculation_type,value,basis,minimum_value,maximum_value,enabled,marker,condition,display_order FROM pricing_charge_rules WHERE version_id = ? AND substr(code, 1, ?) <> ? ORDER BY code").bind(version, CLIENT_CHARGE_PREFIX.length, CLIENT_CHARGE_PREFIX).all()).results;
+        const [currentBase, priorBase] = await Promise.all([baseline(currentId), baseline(priorId)]);
+        if (current.minimum_weight_kg !== prior.minimum_weight_kg || current.volumetric_divisor !== prior.volumetric_divisor || current.gst_percent !== prior.gst_percent || JSON.stringify(currentBase) !== JSON.stringify(priorBase)) return error("CONFLICT", "Shared pricing changed since that version. Use a fresh reviewed courier tariff to avoid restoring the wrong inherited charges.", 409, id, headers);
+        const prefix = courierChargePrefix(account);
+        const sources = (value: string | null): Record<string, unknown> => { try { return JSON.parse(value ?? "{}") ?? {}; } catch { return {}; } };
+        const sourceMap = sources(current.source_rate_card_ids_json);
+        const oldSource = sources(prior.source_rate_card_ids_json)[account];
+        if (oldSource) sourceMap[account] = oldSource; else delete sourceMap[account];
+        const nextId = crypto.randomUUID();
+        const writes = [
+          env.DB.prepare("INSERT INTO pricing_versions (id, client_id, provider, service_level, status, effective_at, source_rate_card_id, source_rate_card_ids_json, source_rate_card_object_path, source_rate_card_filename, source_rate_card_uploaded_at, minimum_weight_kg, volumetric_divisor, gst_percent, created_by_user_id, published_by_user_id) SELECT ?, client_id, provider, service_level, 'draft', CURRENT_TIMESTAMP, source_rate_card_id, ?, source_rate_card_object_path, source_rate_card_filename, source_rate_card_uploaded_at, minimum_weight_kg, volumetric_divisor, gst_percent, ?, ? FROM pricing_versions v WHERE id = ? AND status = 'active' AND NOT EXISTS (SELECT 1 FROM pricing_versions d WHERE d.client_id = v.client_id AND d.provider = v.provider AND d.service_level = v.service_level AND d.status = 'draft')").bind(nextId, JSON.stringify(sourceMap), actor, actor, currentId),
+          env.DB.prepare("INSERT INTO pricing_rate_matrix (id,version_id,account_scope,origin_zone,destination_zone,rate_per_kg) SELECT lower(hex(randomblob(16))), ?, account_scope,origin_zone,destination_zone,rate_per_kg FROM pricing_rate_matrix WHERE ((version_id = ? AND account_scope <> ?) OR (version_id = ? AND account_scope = ?)) AND EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)").bind(nextId, currentId, account, priorId, account, nextId),
+          env.DB.prepare("INSERT INTO pricing_charge_rules (id,version_id,code,label,calculation_type,value,basis,minimum_value,maximum_value,enabled,marker,condition,display_order) SELECT lower(hex(randomblob(16))), ?, code,label,calculation_type,value,basis,minimum_value,maximum_value,enabled,marker,condition,display_order FROM pricing_charge_rules WHERE ((version_id = ? AND substr(code,1,?) <> ?) OR (version_id = ? AND substr(code,1,?) = ?)) AND EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)").bind(nextId, currentId, prefix.length, prefix, priorId, prefix.length, prefix, nextId),
+          env.DB.prepare("UPDATE pricing_versions SET status = 'retired', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND EXISTS (SELECT 1 FROM pricing_versions WHERE id = ?)").bind(currentId, nextId),
+          env.DB.prepare("UPDATE pricing_versions SET status = 'active' WHERE id = ?").bind(nextId),
+        ];
+        const result = await env.DB.batch(writes);
+        if (!result[0]?.meta?.changes) return error("CONFLICT", "The active version changed or a draft is open. Refresh before restoring.", 409, id, headers);
+        const serialized = JSON.stringify({ ok: true, data: { id: nextId, client_id: clientId, account_scope: account, status: "active" }, request_id: id });
+        await saveIdempotent(env, key, actor, endpoint, 201, serialized, requestHash);
+        await audit(env, ctx, auth, id, "pricing.courier_version_restored", "pricing_version", nextId, { client_id: clientId, account_scope: account, previous_version_id: currentId, restored_from_version_id: priorId });
         return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
       }
 
@@ -8589,13 +8718,27 @@ const worker = {
       const pricingVersionPublish = route.match(new RegExp("^/pricing/versions/([^/]+)/publish$"));
       if (pricingVersionPublish && request.method === "POST") {
         if (!hasRole(auth, ["super_admin"]) || !hasScope(auth, "pricing.publish")) return error("FORBIDDEN", "Pricing publication permission required", 403, id, headers);
-        const version = await env.DB.prepare("SELECT id, client_id, status FROM pricing_versions WHERE id = ? AND provider = 'delhivery' AND service_level = 'b2b' LIMIT 1").bind(pricingVersionPublish[1]).first<{ id: string; client_id: string; status: string }>();
+        const version = await env.DB.prepare("SELECT id, client_id, status, source_rate_card_ids_json FROM pricing_versions WHERE id = ? AND provider = 'delhivery' AND service_level = 'b2b' LIMIT 1").bind(pricingVersionPublish[1]).first<{ id: string; client_id: string; status: string; source_rate_card_ids_json: string | null }>();
         if (!version || !canAccessClient(auth, version.client_id)) return error("NOT_FOUND", "Pricing version not found", 404, id, headers);
         if (version.status === "active") return json({ ok: true, data: { id: version.id, client_id: version.client_id, status: "active" } }, 200, headers);
         if (version.status !== "draft") return error("CONFLICT", "Only a draft pricing version can be published", 409, id, headers);
         const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
         const requestHash = await payloadFingerprint(await bodyJson(request)); const endpoint = `POST /v1/pricing/versions/${version.id}/publish`; const existing = await idempotentResponse(env, idempotencyKey, auth.userId ?? "system", endpoint, requestHash);
         if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
+        const previousActive = await env.DB.prepare("SELECT source_rate_card_ids_json FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active' AND datetime(effective_at) <= CURRENT_TIMESTAMP ORDER BY datetime(effective_at) DESC LIMIT 1").bind(version.client_id).first<{ source_rate_card_ids_json: string | null }>();
+        if (!previousActive) {
+          let draftSources: Record<string, unknown> = {};
+          try { draftSources = JSON.parse(version.source_rate_card_ids_json ?? "{}") ?? {}; } catch { /* legacy */ }
+          if (Object.keys(draftSources).some(scope => scope !== "other")) return error("CONFLICT", "Publish an approved shared baseline first, then review exact courier workbooks separately.", 409, id, headers);
+        }
+        if (previousActive) {
+          type SourceRef = { id?: string; updated_at?: string };
+          const sources = (raw: string | null) => { try { return JSON.parse(raw ?? "{}") as Record<string, SourceRef> ?? {}; } catch { return {}; } };
+          const activeSources = sources(previousActive.source_rate_card_ids_json);
+          const draftSources = sources(version.source_rate_card_ids_json);
+          const changed = Object.entries(draftSources).some(([scope, card]) => scope !== "other" && (activeSources[scope]?.id !== card?.id || Date.parse(activeSources[scope]?.updated_at ?? "") !== Date.parse(card?.updated_at ?? "")));
+          if (changed) return error("CONFLICT", "This draft changes a courier source. Use the reviewed courier workflow before publishing.", 409, id, headers);
+        }
         await env.DB.batch([
           env.DB.prepare(`DELETE FROM pricing_charge_rules WHERE version_id = ? AND substr(code, 1, ?) = ? AND EXISTS
             (SELECT 1 FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active')`)
@@ -8636,7 +8779,33 @@ const worker = {
         if (sourceCardEntries.some(([, card]) => !card)) return error("NOT_FOUND", "Each selected source rate card must belong to this client and its mapped provider account", 404, id, headers);
         const sourceCards = Object.fromEntries(sourceCardEntries) as Record<string, { id: string; account_code: string; object_path: string; original_filename: string; updated_at: string }>;
         const sourceRateCard = sourceCards.other ?? Object.values(sourceCards)[0];
+        const activeScopeVersion = await env.DB.prepare("SELECT id, source_rate_card_ids_json FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active' AND datetime(effective_at) <= CURRENT_TIMESTAMP ORDER BY datetime(effective_at) DESC LIMIT 1").bind(clientId).first<{ id: string; source_rate_card_ids_json: string | null }>();
+        if (!activeScopeVersion && Object.keys(sourceCards).some(scope => scope !== "other")) return error("CONFLICT", "Publish an approved shared baseline first, then review exact courier workbooks separately.", 409, id, headers);
+        if (activeScopeVersion) {
+          let prior: typeof sourceCards = {};
+          try { prior = JSON.parse(activeScopeVersion.source_rate_card_ids_json ?? "{}") ?? {}; } catch { /* legacy version */ }
+          const changed = Object.entries(sourceCards).some(([scope, card]) => scope !== "other" && (prior[scope]?.id !== card.id || Date.parse(prior[scope]?.updated_at ?? "") !== Date.parse(card.updated_at)));
+          if (changed) return error("CONFLICT", "Use the reviewed courier workflow to add or replace an account-specific source on an existing tariff.", 409, id, headers);
+          for (const [scope, card] of Object.entries(prior)) if (scope !== "other" && card?.id && !sourceCards[scope]) sourceCards[scope] = card;
+        }
         const rateMatrices = payload.rate_matrices && typeof payload.rate_matrices === "object" ? payload.rate_matrices as Record<string, unknown> : {};
+        if (activeScopeVersion) {
+          // The old editor can update shared charges, but may not change known
+          // exact lane rates directly or remove them as a side effect.
+          const exact = await env.DB.prepare("SELECT account_scope, origin_zone, destination_zone, rate_per_kg FROM pricing_rate_matrix WHERE version_id = ? AND account_scope <> 'other'").bind(activeScopeVersion.id).all<{ account_scope: string; origin_zone: string; destination_zone: string; rate_per_kg: number }>();
+          const byAccount = new Map<string, Map<string, number>>();
+          for (const row of exact.results) {
+            const lanes = byAccount.get(row.account_scope) ?? new Map<string, number>(); lanes.set(row.origin_zone + "->" + row.destination_zone, Number(row.rate_per_kg)); byAccount.set(row.account_scope, lanes);
+          }
+          for (const [account, stored] of byAccount) {
+            if (rateMatrices[account] === undefined) {
+              rateMatrices[account] = exact.results.filter(row => row.account_scope === account);
+              continue;
+            }
+            const rows = Array.isArray(rateMatrices[account]) ? rateMatrices[account] as Array<Record<string, unknown>> : [];
+            if (rows.length !== stored.size || new Set(rows.map(row => String(row.origin_zone) + "->" + String(row.destination_zone))).size !== stored.size || rows.some(row => stored.get(String(row.origin_zone) + "->" + String(row.destination_zone)) !== Number(row.rate_per_kg))) return error("CONFLICT", "Use the reviewed courier workflow to change published exact rates.", 409, id, headers);
+          }
+        }
         const chargeRules = Array.isArray(payload.charge_rules) ? [...payload.charge_rules] : [];
         const odaMinimumOverride = payload.oda_minimum_override;
         if (odaMinimumOverride !== undefined && odaMinimumOverride !== null && !validOdaMinimum(odaMinimumOverride)) return error("VALIDATION_ERROR", "The ODA minimum override must be a non-negative amount with up to two decimal places, or null for account defaults", 400, id, headers);
