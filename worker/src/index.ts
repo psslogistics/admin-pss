@@ -475,12 +475,12 @@ async function audit(env: Env, ctx: ExecutionContext, auth: Auth, requestIdValue
   ctx.waitUntil(env.DB.prepare("INSERT INTO activity_events (id, actor_user_id, client_id, shipment_id, action, entity_type, entity_id, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)").bind(crypto.randomUUID(), auth.userId ?? `api:${auth.clientId ?? "unknown"}`, clientId, shipmentId, eventType, entityType, entityId, JSON.stringify({ request_id: requestIdValue, ...metadata })).run());
 }
 
-async function recalculateWalletBalances(env: Env, clientId: string) {
+function walletBalanceUpdate(env: Env, clientId: string) {
   // Compute the running balance once for the client. The previous correlated
   // subquery recalculated the entire prefix of the transaction history for
   // every row, turning a normal wallet update into an O(n²) D1 read and
   // exhausting the daily row-read allowance under scheduled reconciliation.
-  await env.DB.prepare(`WITH balances AS (
+  return env.DB.prepare(`WITH balances AS (
     SELECT id,
       SUM(CASE
         WHEN status IN ('posted', 'approved') THEN
@@ -496,7 +496,10 @@ async function recalculateWalletBalances(env: Env, clientId: string) {
   )
   UPDATE wallet_transactions
   SET balance_after = (SELECT balance FROM balances WHERE balances.id = wallet_transactions.id)
-  WHERE client_id = ?`).bind(clientId, clientId).run();
+  WHERE client_id = ?`).bind(clientId, clientId);
+}
+async function recalculateWalletBalances(env: Env, clientId: string) {
+  await walletBalanceUpdate(env, clientId).run();
 }
 function walletShipmentIdExpression(walletAlias: string) {
   return `COALESCE((SELECT link.shipment_id FROM wallet_transaction_shipment_links link WHERE link.wallet_transaction_id = ${walletAlias}.id AND link.client_id = ${walletAlias}.client_id LIMIT 1), CASE WHEN ${walletAlias}.reference LIKE 'SHIPMENT-%' OR ${walletAlias}.reference LIKE 'REVERSAL-%' THEN substr(${walletAlias}.reference, 10) WHEN ${walletAlias}.reference LIKE 'WEIGHT-DEBIT-%' THEN substr(${walletAlias}.reference, 14) WHEN ${walletAlias}.reference LIKE 'WEIGHT-CREDIT-%' THEN substr(${walletAlias}.reference, 15) WHEN ${walletAlias}.reference LIKE 'PRICING-OVERRIDE-%' THEN (SELECT shipment_id FROM pricing_overrides WHERE id = substr(${walletAlias}.reference, 18) AND client_id = ${walletAlias}.client_id LIMIT 1) ELSE NULL END)`;
@@ -7593,7 +7596,7 @@ const worker = {
         "/warehouses": { table: "warehouses", scope: "addresses.manage", order: "updated_at DESC" },
         "/addresses": { table: "client_addresses", scope: "addresses.read", order: "updated_at DESC" },
         "/billing": { table: "billing_records", scope: "billing.read", order: "created_at DESC" },
-        "/wallet": { table: "wallet_transactions", scope: "wallet.read", order: "created_at DESC" },
+        "/wallet": { table: "wallet_transactions", scope: "wallet.read", order: "created_at DESC, id DESC" },
         "/cod-remittances": { table: "cod_remittances", scope: "cod.read", order: "created_at DESC" },
         "/weight-reconciliation": { table: "weight_reconciliations", scope: "weight.read", order: "updated_at DESC" },
       };
@@ -7745,7 +7748,7 @@ const worker = {
         if (!hasScope(auth, "wallet.read")) return error("FORBIDDEN", "Wallet read permission required", 403, id, headers);
         if (!auth.clientIds.size) return json({ ok: true, data: [] }, 200, headers);
         const clientIds = [...auth.clientIds];
-        const transactions = await env.DB.prepare(`SELECT id, client_id, type, amount, balance_after, reference, status, created_at FROM wallet_transactions WHERE client_id IN (${clientIds.map(() => "?").join(",")}) ORDER BY created_at DESC LIMIT 200`).bind(...clientIds).all<Record<string, unknown>>();
+        const transactions = await env.DB.prepare(`SELECT id, client_id, type, amount, balance_after, reference, status, created_at FROM wallet_transactions WHERE client_id IN (${clientIds.map(() => "?").join(",")}) ORDER BY created_at DESC, id DESC LIMIT 200`).bind(...clientIds).all<Record<string, unknown>>();
         const referenceParts = (value: unknown) => {
           const reference = String(value ?? "").trim();
           const match = reference.match(/^(SHIPMENT|REVERSAL|WEIGHT-DEBIT|WEIGHT-CREDIT)-(.+)$/);
@@ -8068,6 +8071,9 @@ const worker = {
             const originAddress = JSON.parse(shipment.origin_address_json) as Record<string, unknown>;
             const destinationAddress = JSON.parse(shipment.destination_address_json) as Record<string, unknown>;
             const bookedPricing = JSON.parse(currentSnapshot.client_breakdown_json) as { oda?: boolean; published_pricing_matrix_fallback?: boolean; oda_policy_minimum?: number; standard_freight_floor_includes_fuel?: boolean; client_risk_type?: "carrier" | "owner"; client_cod_or_to_pay?: boolean; client_payment_mode?: string; client_appointment_delivery?: boolean; client_csd_army_mall?: boolean; client_delivery_service?: "csd_army" | "mall"; client_coloader_pickup?: boolean; client_pickup_oda?: boolean; client_destination_oda?: boolean; lines?: Array<{ code?: string }> };
+            if (bookedPricing.lines?.some(line => line.code === "weight_reconciliation_credit")) {
+              return error("CONFLICT", "This invoice has a settled weight credit. Ask Finance to review any further weight changes.", 409, id, headers);
+            }
             const carrierRisk = bookedPricing.client_risk_type ? bookedPricing.client_risk_type === "carrier" : bookedPricing.lines?.some(line => line.code === "carrier_risk");
             repricedQuote = await createShipmentPricingQuote(env, reconciliation.client_id, { risk_type: carrierRisk ? "carrier" : "owner", payment_mode: bookedPricing.client_payment_mode ?? (bookedPricing.client_cod_or_to_pay ? "cod" : undefined), appointment_delivery: bookedPricing.client_appointment_delivery === true, csd_army_mall: bookedPricing.client_csd_army_mall === true, delivery_service: bookedPricing.client_delivery_service, origin_address: originAddress, destination_address: destinationAddress, total_weight_kg: effectiveWeightKg, declared_value: Number(shipment.declared_value ?? 0), account_code: currentSnapshot.account_scope, provider_account_id: shipment.provider_account_id ?? undefined }, `weight-reconciliation:${reconciliation.id}`, currentSnapshot.version_id, bookedPricing.oda === true, { usePublishedFallback: bookedPricing.published_pricing_matrix_fallback === true, odaMinimum: bookedPricing.oda_policy_minimum, standardFloorIncludesFuel: bookedPricing.standard_freight_floor_includes_fuel, coloaderPickup: bookedPricing.client_coloader_pickup, pickupOda: bookedPricing.client_pickup_oda, destinationOda: bookedPricing.client_destination_oda });
             const recalculatedAmount = Number((JSON.parse(repricedQuote.client_breakdown_json) as { total?: number }).total ?? 0);
@@ -8085,19 +8091,31 @@ const worker = {
         ];
         if (invoiceAdjustment > 0 && currentBilling && currentSnapshot && repricedQuote && amendedInvoiceAmount !== null) {
           statements.push(
+            env.DB.prepare(`INSERT INTO billing_amendments (id, billing_id, shipment_id, client_id, amendment_type, previous_amount, new_amount, reason, weight_received_at, ticket_deadline_at, actor_user_id)
+              VALUES (?, ?, ?, ?, 'courier_weight_debit', (SELECT b.amount FROM billing_records b
+                JOIN pricing_shipment_snapshots p ON p.id = ? AND p.client_id = b.client_id AND p.shipment_id = b.shipment_id
+                WHERE b.id = ? AND b.amount = ? AND p.client_breakdown_json = ?), ?, ?, CURRENT_TIMESTAMP, datetime(CURRENT_TIMESTAMP, '+24 hours'), ?)`)
+              .bind(crypto.randomUUID(), currentBilling.id, reconciliation.shipment_id, reconciliation.client_id, currentSnapshot.id, currentBilling.id, currentBilling.amount, currentSnapshot.client_breakdown_json, amendedInvoiceAmount, reason, actor),
             env.DB.prepare("UPDATE billing_records SET amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(amendedInvoiceAmount, currentBilling.id),
             env.DB.prepare("UPDATE pricing_shipment_snapshots SET client_breakdown_json = ?, chargeable_weight_kg = ? WHERE id = ?").bind(repricedQuote.client_breakdown_json, repricedQuote.chargeable_weight_kg, currentSnapshot.id),
             env.DB.prepare("DELETE FROM billing_line_items WHERE billing_id = ?").bind(currentBilling.id),
             ...billingLineItemStatements(env, currentBilling.id, reconciliation.shipment_id, reconciliation.client_id, repricedQuote.client_breakdown_json),
             env.DB.prepare("INSERT INTO pricing_overrides (id, shipment_id, client_id, billing_id, component_code, previous_amount, new_amount, reason, actor_user_id) VALUES (?, ?, ?, ?, 'weight_reconciliation_debit', ?, ?, ?, ?)").bind(crypto.randomUUID(), reconciliation.shipment_id, reconciliation.client_id, currentBilling.id, Number(currentBilling.amount), amendedInvoiceAmount, reason, actor),
-            env.DB.prepare("INSERT INTO billing_amendments (id, billing_id, shipment_id, client_id, amendment_type, previous_amount, new_amount, reason, weight_received_at, ticket_deadline_at, actor_user_id) VALUES (?, ?, ?, ?, 'courier_weight_debit', ?, ?, ?, CURRENT_TIMESTAMP, datetime(CURRENT_TIMESTAMP, '+24 hours'), ?)").bind(crypto.randomUUID(), currentBilling.id, reconciliation.shipment_id, reconciliation.client_id, Number(currentBilling.amount), amendedInvoiceAmount, reason, actor),
             env.DB.prepare("INSERT INTO wallet_transactions (id, client_id, type, amount, reference, status, balance_after) VALUES (?, ?, 'debit', ?, ?, 'posted', 0)").bind(weightDebitTransactionId, reconciliation.client_id, invoiceAdjustment, `WEIGHT-DEBIT-${reconciliation.shipment_id}`),
             walletShipmentLinkStatement(env, weightDebitTransactionId!, reconciliation.client_id, reconciliation.shipment_id),
+            walletBalanceUpdate(env, reconciliation.client_id),
           );
         }
-        await env.DB.batch(statements);
-        if (invoiceAdjustment > 0) await recalculateWalletBalances(env, reconciliation.client_id);
-        if (repricedQuote) await env.DB.prepare("DELETE FROM pricing_quotes WHERE id = ?").bind(repricedQuote.id).run();
+        try {
+          await env.DB.batch(statements);
+        } catch (cause) {
+          if (String(cause).includes("NOT NULL constraint failed: billing_amendments.previous_amount")) {
+            return error("CONFLICT", "The invoice changed while processing the reweigh. Refresh and try again.", 409, id, headers);
+          }
+          throw cause;
+        } finally {
+          if (repricedQuote) await env.DB.prepare("DELETE FROM pricing_quotes WHERE id = ?").bind(repricedQuote.id).run();
+        }
         await audit(env, ctx, auth, id, "provider_weight.updated", "weight_reconciliation", reconciliation.id, { client_id: reconciliation.client_id, shipment_id: reconciliation.shipment_id, measured_weight_kg: measured, courier_billed_weight_kg: courierBilled, provider_dispute_status: providerStatus, reason, actor_user_id: actor });
         return json({ ok: true, data: { reconciliation_id: reconciliation.id, shipment_id: reconciliation.shipment_id, measured_weight_kg: measured, courier_billed_weight_kg: courierBilled, billable_weight_kg: effectiveWeightKg, provider_weight_received_at: new Date().toISOString(), client_dispute_deadline_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), provider_dispute_status: providerStatus, invoice_adjustment_amount: invoiceAdjustment, invoice_amount: amendedInvoiceAmount, status: "measured" } }, 200, headers);
       }
@@ -8109,8 +8127,8 @@ const worker = {
         const ticket = await env.DB.prepare("SELECT id, status FROM weight_reconciliation_tickets WHERE reconciliation_id = ? LIMIT 1").bind(reconciliation.id).first<{ id: string; status: string }>();
         if (ticket && ticket.status !== "open") return error("CONFLICT", "This client weight ticket has already been resolved", 409, id, headers);
         if (!ticket && reconciliation.provider_dispute_status === "recovered") return error("CONFLICT", "Provider recovery has already been recorded for this reconciliation", 409, id, headers);
-        const payload = await bodyJson(request); const reason = typeof payload.reason === "string" ? payload.reason.trim() : ""; const measured = Number(payload.measured_weight_kg); const clientCredit = Number(payload.client_credit_amount ?? 0); const providerRecovery = Number(payload.provider_recovery_amount ?? 0);
-        if (!reason || !Number.isFinite(measured) || measured <= 0 || !Number.isFinite(clientCredit) || clientCredit < 0 || !Number.isFinite(providerRecovery) || providerRecovery < 0) return error("VALIDATION_ERROR", "Measured weight, non-negative amounts, and a resolution reason are required", 400, id, headers);
+        const payload = await bodyJson(request); const reason = typeof payload.reason === "string" ? payload.reason.trim() : ""; const measured = Number(payload.measured_weight_kg); const rawClientCredit = Number(payload.client_credit_amount ?? 0); const clientCreditPaise = Math.round(rawClientCredit * 100); const clientCredit = clientCreditPaise / 100; const providerRecovery = Number(payload.provider_recovery_amount ?? 0);
+        if (!reason || !Number.isFinite(measured) || measured <= 0 || !Number.isSafeInteger(clientCreditPaise) || rawClientCredit < 0 || rawClientCredit !== clientCredit || !Number.isFinite(providerRecovery) || providerRecovery < 0) return error("VALIDATION_ERROR", "Enter a measured weight, a reason, and non-negative amounts. Credit must be in rupees and paise.", 400, id, headers);
         if (!ticket && clientCredit > 0) return error("CONFLICT", "A client weight ticket is required before issuing a client credit", 409, id, headers);
         if (!ticket && providerRecovery <= 0) return error("CONFLICT", "Record a provider recovery or open a client weight ticket before resolving this record", 409, id, headers);
         // Client billing resolution and provider recovery are independent decisions.
@@ -8119,9 +8137,12 @@ const worker = {
         // remains PSS-retained.
         const effectiveProviderRecovery = Math.max(providerRecovery, Number(reconciliation.provider_recovery_amount ?? 0));
         const retained = Math.max(effectiveProviderRecovery - clientCredit, 0); const actor = auth.userId ?? `api:${reconciliation.client_id}`;
-        const billing = clientCredit > 0 ? await env.DB.prepare("SELECT id, amount FROM billing_records WHERE shipment_id = ? AND client_id = ? ORDER BY created_at ASC LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ id: string; amount: number }>() : null;
+        const billing = clientCredit > 0 ? await env.DB.prepare("SELECT id, amount, status FROM billing_records WHERE shipment_id = ? AND client_id = ? ORDER BY created_at ASC LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ id: string; amount: number; status: string }>() : null;
         if (clientCredit > 0 && !billing) return error("NOT_FOUND", "Invoice not found for the weight credit", 404, id, headers);
-        const adjustedBillingAmount = billing ? Math.max(Number(billing.amount) - clientCredit, 0) : null;
+        const invoicePaise = Math.round(Number(billing?.amount) * 100);
+        if (billing && billing.status !== "paid") return error("CONFLICT", "Only a paid shipment invoice can be credited to the wallet", 409, id, headers);
+        if (billing && (!Number.isSafeInteger(invoicePaise) || clientCreditPaise > invoicePaise)) return error("VALIDATION_ERROR", "Weight credit cannot exceed the current invoice amount", 400, id, headers);
+        const adjustedBillingAmount = billing ? (invoicePaise - clientCreditPaise) / 100 : null;
         const snapshot = clientCredit > 0 ? await env.DB.prepare("SELECT id, client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id = ? AND client_id = ? LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ id: string; client_breakdown_json: string }>() : null;
         if (clientCredit > 0 && !snapshot) return error("NOT_FOUND", "Pricing snapshot not found for the weight credit", 404, id, headers);
         let adjustedSnapshotJson: string | null = null;
@@ -8129,34 +8150,52 @@ const worker = {
           try {
             const breakdown = JSON.parse(snapshot.client_breakdown_json) as { lines?: Array<{ code: string; label: string; amount: number; marker?: "*" }>; subtotal?: number; total?: number };
             const lines = Array.isArray(breakdown.lines) ? breakdown.lines : [];
+            const lineTotalPaise = lines.reduce((sum, line) => sum + Math.round(Number(line.amount) * 100), 0);
+            if (lineTotalPaise !== invoicePaise || Math.round(Number(breakdown.total) * 100) !== invoicePaise || lines.some(line => line.code === "weight_reconciliation_credit")) {
+              return error("CONFLICT", "Invoice and pricing lines must reconcile before a weight credit can be applied", 409, id, headers);
+            }
+            // This is a credit against the billed total, not a recalculation of the original tax.
             lines.push({ code: "weight_reconciliation_credit", label: "Weight reconciliation credit", amount: -clientCredit });
             breakdown.lines = lines;
-            breakdown.subtotal = Math.max(Math.round((Number(breakdown.subtotal ?? 0) - clientCredit) * 100) / 100, 0);
-            breakdown.total = Math.max(Math.round((Number(breakdown.total ?? billing?.amount ?? 0) - clientCredit) * 100) / 100, 0);
+            breakdown.total = adjustedBillingAmount!;
             adjustedSnapshotJson = JSON.stringify(breakdown);
           } catch { return error("CONFLICT", "The pricing snapshot is invalid", 409, id, headers); }
         }
         const weightCreditTransactionId = clientCredit > 0 ? crypto.randomUUID() : null;
-        await env.DB.batch([
-          env.DB.prepare("UPDATE weight_reconciliations SET measured_weight_kg = ?, billable_weight_kg = ?, provider_recovery_amount = ?, retained_recovery_amount = ?, provider_dispute_status = CASE WHEN ? > 0 THEN 'recovered' ELSE provider_dispute_status END, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(measured, measured, effectiveProviderRecovery, retained, effectiveProviderRecovery, ticket ? "resolved" : "measured", reconciliation.id),
-          ...(ticket ? [env.DB.prepare("UPDATE weight_reconciliation_tickets SET status = 'resolved', resolved_by_user_id = ?, resolution_reason = ?, client_credit_amount = ?, updated_at = CURRENT_TIMESTAMP WHERE reconciliation_id = ?").bind(actor, reason, clientCredit, reconciliation.id)] : []),
-          ...(billing && adjustedBillingAmount !== null ? [
-            env.DB.prepare("UPDATE billing_records SET amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(adjustedBillingAmount, billing.id),
-            env.DB.prepare("INSERT INTO pricing_overrides (id, shipment_id, client_id, billing_id, component_code, previous_amount, new_amount, reason, actor_user_id) VALUES (?, ?, ?, ?, 'weight_reconciliation_credit', ?, ?, ?, ?)").bind(crypto.randomUUID(), reconciliation.shipment_id, reconciliation.client_id, billing.id, Number(billing.amount), adjustedBillingAmount, reason, actor),
-            env.DB.prepare("INSERT INTO billing_amendments (id, billing_id, shipment_id, client_id, amendment_type, previous_amount, new_amount, reason, actor_user_id) VALUES (?, ?, ?, ?, 'client_weight_credit', ?, ?, ?, ?)").bind(crypto.randomUUID(), billing.id, reconciliation.shipment_id, reconciliation.client_id, Number(billing.amount), adjustedBillingAmount, reason, actor),
-          ] : []),
-          ...(snapshot && adjustedSnapshotJson && billing ? [
-            env.DB.prepare("UPDATE pricing_shipment_snapshots SET client_breakdown_json = ? WHERE id = ?").bind(adjustedSnapshotJson, snapshot.id),
-            env.DB.prepare("DELETE FROM billing_line_items WHERE billing_id = ?").bind(billing.id),
-            ...billingLineItemStatements(env, billing.id, reconciliation.shipment_id, reconciliation.client_id, adjustedSnapshotJson),
-          ] : []),
-          ...(clientCredit > 0 ? [
-            env.DB.prepare("INSERT INTO wallet_transactions (id, client_id, type, amount, reference, status, balance_after) VALUES (?, ?, 'credit', ?, ?, 'posted', 0)").bind(weightCreditTransactionId, reconciliation.client_id, clientCredit, `WEIGHT-CREDIT-${reconciliation.shipment_id}`),
-            walletShipmentLinkStatement(env, weightCreditTransactionId!, reconciliation.client_id, reconciliation.shipment_id),
-          ] : []),
-          ...(providerRecovery > 0 ? [env.DB.prepare("INSERT INTO pricing_provider_recoveries (id, shipment_id, client_id, reconciliation_id, provider, recovered_amount, client_credit_amount, retained_amount, reason, actor_user_id) VALUES (?, ?, ?, ?, 'delhivery', ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), reconciliation.shipment_id, reconciliation.client_id, reconciliation.id, providerRecovery, clientCredit, retained, reason, actor)] : []),
-        ]);
-        if (clientCredit > 0) await recalculateWalletBalances(env, reconciliation.client_id);
+        // Guard the whole transaction against a concurrent resolution or invoice change.
+        // The required previous_amount aborts the D1 batch if any source row has changed.
+        try {
+          await env.DB.batch([
+            ...(billing && snapshot && ticket ? [env.DB.prepare(`INSERT INTO billing_amendments (id, billing_id, shipment_id, client_id, amendment_type, previous_amount, new_amount, reason, actor_user_id)
+              VALUES (?, ?, ?, ?, 'client_weight_credit', (SELECT b.amount FROM billing_records b
+                JOIN pricing_shipment_snapshots p ON p.id = ? AND p.client_id = b.client_id AND p.shipment_id = b.shipment_id
+                JOIN weight_reconciliation_tickets t ON t.id = ? AND t.client_id = b.client_id AND t.shipment_id = b.shipment_id
+                WHERE b.id = ? AND b.amount = ? AND b.status = 'paid' AND p.client_breakdown_json = ? AND t.status = 'open'), ?, ?, ?)`)
+              .bind(crypto.randomUUID(), billing.id, reconciliation.shipment_id, reconciliation.client_id, snapshot.id, ticket.id, billing.id, billing.amount, snapshot.client_breakdown_json, adjustedBillingAmount, reason, actor)] : []),
+            env.DB.prepare("UPDATE weight_reconciliations SET measured_weight_kg = ?, billable_weight_kg = ?, provider_recovery_amount = ?, retained_recovery_amount = ?, provider_dispute_status = CASE WHEN ? > 0 THEN 'recovered' ELSE provider_dispute_status END, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(measured, measured, effectiveProviderRecovery, retained, effectiveProviderRecovery, ticket ? "resolved" : "measured", reconciliation.id),
+            ...(ticket ? [env.DB.prepare("UPDATE weight_reconciliation_tickets SET status = 'resolved', resolved_by_user_id = ?, resolution_reason = ?, client_credit_amount = ?, updated_at = CURRENT_TIMESTAMP WHERE reconciliation_id = ?").bind(actor, reason, clientCredit, reconciliation.id)] : []),
+            ...(billing && adjustedBillingAmount !== null ? [
+              env.DB.prepare("UPDATE billing_records SET amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(adjustedBillingAmount, billing.id),
+              env.DB.prepare("INSERT INTO pricing_overrides (id, shipment_id, client_id, billing_id, component_code, previous_amount, new_amount, reason, actor_user_id) VALUES (?, ?, ?, ?, 'weight_reconciliation_credit', ?, ?, ?, ?)").bind(crypto.randomUUID(), reconciliation.shipment_id, reconciliation.client_id, billing.id, Number(billing.amount), adjustedBillingAmount, reason, actor),
+            ] : []),
+            ...(snapshot && adjustedSnapshotJson && billing ? [
+              env.DB.prepare("UPDATE pricing_shipment_snapshots SET client_breakdown_json = ? WHERE id = ?").bind(adjustedSnapshotJson, snapshot.id),
+              env.DB.prepare("DELETE FROM billing_line_items WHERE billing_id = ?").bind(billing.id),
+              ...billingLineItemStatements(env, billing.id, reconciliation.shipment_id, reconciliation.client_id, adjustedSnapshotJson),
+            ] : []),
+            ...(clientCredit > 0 ? [
+              env.DB.prepare("INSERT INTO wallet_transactions (id, client_id, type, amount, reference, status, balance_after) VALUES (?, ?, 'credit', ?, ?, 'posted', 0)").bind(weightCreditTransactionId, reconciliation.client_id, clientCredit, `WEIGHT-CREDIT-${reconciliation.shipment_id}`),
+              walletShipmentLinkStatement(env, weightCreditTransactionId!, reconciliation.client_id, reconciliation.shipment_id),
+            ] : []),
+            ...(providerRecovery > 0 ? [env.DB.prepare("INSERT INTO pricing_provider_recoveries (id, shipment_id, client_id, reconciliation_id, provider, recovered_amount, client_credit_amount, retained_amount, reason, actor_user_id) VALUES (?, ?, ?, ?, 'delhivery', ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), reconciliation.shipment_id, reconciliation.client_id, reconciliation.id, providerRecovery, clientCredit, retained, reason, actor)] : []),
+            ...(clientCredit > 0 ? [walletBalanceUpdate(env, reconciliation.client_id)] : []),
+          ]);
+        } catch (cause) {
+          if (String(cause).includes("NOT NULL constraint failed: billing_amendments.previous_amount")) {
+            return error("CONFLICT", "This ticket or invoice changed while it was being resolved. Refresh and try again.", 409, id, headers);
+          }
+          throw cause;
+        }
         await audit(env, ctx, auth, id, ticket ? "weight_ticket.resolved" : "provider_weight.recovered", "weight_reconciliation", reconciliation.id, { client_id: reconciliation.client_id, shipment_id: reconciliation.shipment_id, measured_weight_kg: measured, client_credit_amount: clientCredit, provider_recovery_amount: effectiveProviderRecovery, retained_amount: retained, client_ticket: Boolean(ticket), reason });
         return json({ ok: true, data: { reconciliation_id: reconciliation.id, shipment_id: reconciliation.shipment_id, status: ticket ? "resolved" : "measured", measured_weight_kg: measured, client_credit_amount: clientCredit, provider_recovery_amount: effectiveProviderRecovery, retained_amount: retained } }, 200, headers);
       }

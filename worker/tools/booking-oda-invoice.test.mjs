@@ -43,7 +43,7 @@ async function loadViewExports(root, relativePath, exports) {
   new Function("require","module","exports",bundle.outputFiles[0].text)(createRequire(join(root,"package.json")),result,result.exports);
   return result.exports;
 }
-const { makeBulkRows, bulkPackageFields } = await loadViewExports(clientRoot,"components/block/shipmentBooking.tsx","makeBulkRows, bulkPackageFields");
+const { makeBulkRows, bulkPackageFields, bulkCommercialFields } = await loadViewExports(clientRoot,"components/block/shipmentBooking.tsx","makeBulkRows, bulkPackageFields, bulkCommercialFields");
 const columns = ["pieces","box_length_cm","box_width_cm","box_height_cm"];
 const fixtureRow = makeBulkRows([columns,["3","50","40","30"]])[0];
 const packages = bulkPackageFields(fixtureRow);
@@ -97,8 +97,11 @@ CREATE TABLE api_key_scopes(api_key_id,scope);
 CREATE TABLE api_key_usage(id,api_key_id,client_id,endpoint,method,status_code,bytes_in,bytes_out,request_id);
 CREATE TABLE request_rate_limits(rate_key PRIMARY KEY,window_start,request_count);
 CREATE TABLE pricing_overrides(billing_id,id,client_id,shipment_id,component_code,previous_amount,new_amount,reason,actor_user_id,created_at);
-CREATE TABLE billing_amendments(billing_id,client_id,id,shipment_id,amendment_type,previous_amount,new_amount,reason,weight_received_at,ticket_deadline_at,actor_user_id,created_at);
+CREATE TABLE billing_amendments(billing_id,client_id,id,shipment_id,amendment_type,previous_amount NOT NULL,new_amount,reason,weight_received_at,ticket_deadline_at,actor_user_id,created_at);
 CREATE TABLE weight_reconciliations(courier_billed_weight_kg,provider_dispute_status,updated_at,id,client_id,declared_weight_kg,declared_volumetric_weight_kg,initial_billable_weight_kg,measured_weight_kg,billable_weight_kg,status,shipment_id,provider_weight_received_at,client_dispute_deadline_at);
+ALTER TABLE weight_reconciliations ADD COLUMN provider_recovery_amount;
+ALTER TABLE weight_reconciliations ADD COLUMN retained_recovery_amount;
+CREATE TABLE weight_reconciliation_tickets(id PRIMARY KEY,reconciliation_id UNIQUE,shipment_id,client_id,status,resolved_by_user_id,resolution_reason,client_credit_amount,updated_at);
 ALTER TABLE billing_line_items ADD COLUMN created_at;
 ALTER TABLE billing_records ADD COLUMN created_at;
 ALTER TABLE billing_records ADD COLUMN updated_at;
@@ -112,10 +115,10 @@ for (const field of ["id","quote_id","version_id","original_client_breakdown_jso
 const { createHash } = await import("node:crypto");
 const key = crypto.randomUUID();
 sql.prepare("INSERT INTO api_keys VALUES ('fixture','mock',?,'active',NULL,NULL)").run(createHash("sha256").update(key).digest("hex"));
-sql.exec("INSERT INTO api_key_scopes VALUES ('fixture','billing.read'),('fixture','quotes.create'),('fixture','shipments.create')");
+sql.exec("INSERT INTO api_key_scopes VALUES ('fixture','billing.read'),('fixture','quotes.create'),('fixture','shipments.create'),('fixture','wallet.read')");
 const operatorKey = crypto.randomUUID();
 sql.prepare("INSERT INTO api_keys VALUES ('operator','mock',?,'active',NULL,NULL)").run(createHash("sha256").update(operatorKey).digest("hex"));
-sql.exec("INSERT INTO api_key_scopes VALUES ('operator','weight.manage')");
+sql.exec("INSERT INTO api_key_scopes VALUES ('operator','weight.manage'),('operator','weight_dispute.resolve')");
 async function request(path, body, authorized = true, credential = key) {
   const pending = [];
   const response = await worker.fetch(new Request("https://local.invalid/v1/" + path, {
@@ -354,6 +357,49 @@ assert.equal(scopedReweigh.status,200,JSON.stringify(scopedReweigh.body));
 const scopedAdjusted=(await request("billing")).body.data.find(row=>row.id===scopedInvoice.id);
 assert.equal(scopedAdjusted.line_items.find(l=>l.code==="oda").amount,750);
 assert.equal(scopedAdjusted.line_items.find(l=>l.code==="csd_army_delivery").amount,750);
+// The real bulk form's shared fields must drive both quote and booking.
+sql.exec("INSERT INTO wallet_transactions (id,client_id,type,amount,status) VALUES ('bulk-fixture-funds','mock','credit',10000,'posted')");
+for (const mode of ["COD", "Prepaid"]) {
+  const row = makeBulkRows([["payment_mode","cod_amount"],[mode,"72.50"]])[0];
+  const commercial = bulkCommercialFields(row, "normal-pickup");
+  assert.equal(commercial.payment_mode, mode);
+  assert.equal(commercial.warehouse_id, "normal-pickup");
+  assert.equal(commercial.cod_amount, mode === "COD" ? 72.5 : undefined);
+  const quote = await request("pricing/quotes", {...scopedBase, ...commercial});
+  assert.equal(quote.status,200,JSON.stringify(quote.body));
+  assert.equal(quote.body.data.lines.find(l=>l.code==="cod_fee")?.amount, mode === "COD" ? 80 : undefined);
+  const order = "bulk-fixture-" + mode;
+  const booking = await request("shipments",{...coloaderBooking,...commercial, order_id:order,invoice_reference:order,pricing_quote_id:quote.body.data.quote_id});
+  assert.equal(booking.status,201,JSON.stringify(booking.body));
+  const bill=(await request("billing")).body.data.find(row=>row.shipment_id===booking.body.data.id);
+  assert.equal(bill.amount,quote.body.data.total);
+}
+const creditTarget = sql.prepare("SELECT id, shipment_id FROM weight_reconciliations WHERE shipment_id=?").get(editedInvoice.shipment_id);
+sql.prepare("INSERT INTO weight_reconciliation_tickets (id,reconciliation_id,shipment_id,client_id,status) VALUES (?,?,?,'mock','open')").run("credit-ticket",creditTarget.id,creditTarget.shipment_id);
+const resolveUrl = "weight-reconciliation/" + creditTarget.id + "/resolve";
+const resolveCredit = (amount) => request(resolveUrl,{measured_weight_kg:20,client_credit_amount:amount,reason:"Synthetic approved credit"},true,operatorKey);
+for (const credit of [editedInvoice.amount + 0.01, 1.001]) {
+  const rejected = await resolveCredit(credit);
+  assert.equal(rejected.status,400,JSON.stringify(rejected.body));
+}
+assert.equal(sql.prepare("SELECT amount FROM billing_records WHERE id=?").get(editedInvoice.id).amount,editedInvoice.amount);
+assert.equal(sql.prepare("SELECT status FROM weight_reconciliation_tickets WHERE id='credit-ticket'").get().status,"open");
+const attempts = await Promise.all([resolveCredit(editedInvoice.amount),resolveCredit(editedInvoice.amount)]);
+assert.deepEqual(attempts.map(item=>item.status).sort(),[200,409],JSON.stringify(attempts));
+const adjusted = (await request("billing")).body.data.find(row=>row.id===editedInvoice.id);
+assert.equal(adjusted.amount,0);
+assert.equal(adjusted.pricing.subtotal,editedInvoice.pricing.subtotal);
+assert.equal(adjusted.line_items.reduce((total,line)=>total+Math.round(line.amount*100),0),0);
+assert.equal(adjusted.line_items.find(line=>line.code==="gst").amount,77.58);
+const credits=sql.prepare("SELECT amount FROM wallet_transactions WHERE reference=?").all("WEIGHT-CREDIT-"+creditTarget.shipment_id);
+assert.deepEqual(credits.map(tx=>tx.amount),[editedInvoice.amount]);
+assert.equal((await request("weight-reconciliation/"+creditTarget.id+"/provider-update",{measured_weight_kg:60},true,operatorKey)).status,409);
+sql.exec(`INSERT INTO wallet_transactions (id,client_id,type,amount,balance_after,status,created_at)
+  VALUES ('tie-a','mock','credit',100,100,'posted','2099-01-01'),('tie-z','mock','debit',30,70,'posted','2099-01-01')`);
+const wallet = await request("wallet");
+assert.equal(wallet.status,200,JSON.stringify(wallet.body));
+assert.deepEqual(wallet.body.data.slice(0,2).map(tx=>tx.id),["tie-z","tie-a"]);
+assert.equal(wallet.body.data[0].balance_after,70);
 const invalid = await request("pricing/quotes", { origin_pincode: "bad" });
 assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
 console.log("Synthetic HTTP quote, booking, billing, Client PDF, weight correction and retry checks passed.");
