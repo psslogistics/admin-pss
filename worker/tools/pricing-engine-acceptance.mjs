@@ -226,4 +226,21 @@ assert.equal(conditionQuote({deliveryService:"csd_army",csdArmyMall:true}).csd_a
 assert.equal(conditionQuote({deliveryService:"mall",csdArmyMall:true}).csd_army_mall,undefined);
 assert.equal(conditionQuote({deliveryService:"mall",csdArmyMall:true}).mall_delivery,undefined);
 assert.equal(conditionQuote({csdArmyMall:true}).csd_army_mall,700);
+
+const halfPaise = calculatePssRate({
+  ...base,
+  account: "04",
+  originCity: "Delhi",
+  originState: "Delhi",
+  destinationCity: "Delhi",
+  destinationState: "Delhi",
+  rateMatrix: { "N1->N1": 2.015 },
+  gstPercent: 18,
+  chargeRules: [{ code: "fuel", label: "Fuel", kind: "percent", basis: "freight", value: 25 }],
+});
+assert.equal(halfPaise.lines.find(line => line.code === "freight")?.amount, 40.30);
+assert.equal(halfPaise.lines.find(line => line.code === "fuel")?.amount, 10.08, "₹10.075 must round half-up to ₹10.08");
+assert.equal(halfPaise.subtotal, 50.38);
+assert.equal(halfPaise.total, 59.45);
+
 console.log("Delhivery B2B pricing engine acceptance scenarios passed.");

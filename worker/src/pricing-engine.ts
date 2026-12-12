@@ -191,7 +191,12 @@ function resolveNamoZone(city?: string, state?: string): typeof NAMO_ZONES[numbe
   throw new Error("ZONE_NOT_CONFIGURED");
 }
 
-function roundMoney(value: number) { return Math.round((value + Number.EPSILON) * 100) / 100; }
+function roundMoney(value: number) {
+  const paise = value * 100;
+  // Floating-point error grows with the amount. Nudge by the precision
+  // of the scaled value so a true half-paise (e.g. 10.075) rounds up.
+  return Math.round(paise + Math.abs(paise) * Number.EPSILON) / 100;
+}
 function rateFor(account: PricingAccount, origin: string, destination: string) {
   if (account !== "04" && account !== "08") {
     const row = NAMO_ZONES.indexOf(origin as typeof NAMO_ZONES[number]); const column = NAMO_ZONES.indexOf(destination as typeof NAMO_ZONES[number]);
