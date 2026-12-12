@@ -7693,10 +7693,27 @@ const worker = {
         const endDate = String(url.searchParams.get("end_date") ?? "");
         const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value);
         const explicitDateRange = validDate(startDate) && validDate(endDate) && startDate <= endDate;
-        const dateClause = explicitDateRange
-          ? " AND date(b.created_at) >= date(?) AND date(b.created_at) <= date(?)"
-          : Number.isInteger(days) && days >= 1 && days <= 90 ? " AND datetime(b.created_at) >= datetime('now', ?)" : "";
-        const dateBind = explicitDateRange ? [startDate, endDate] : dateClause ? [`-${days - 1} days`] : [];
+        // Newer clients send their local midnight boundaries as UTC instants.
+        // Keep the existing UTC date-only behavior for API callers using it.
+        const startAt = url.searchParams.get("start_at");
+        const endBefore = url.searchParams.get("end_before");
+        const utcMillis = (value: string | null) => {
+          if (value === null || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return NaN;
+          const time = Date.parse(value);
+          return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+        };
+        const exactRangeRequested = startAt !== null || endBefore !== null;
+        const duration = utcMillis(endBefore) - utcMillis(startAt);
+        if (exactRangeRequested && (!Number.isFinite(duration) || duration <= 0 || duration > 91 * 86_400_000)) {
+          return error("VALIDATION_ERROR", "Provide valid UTC start_at and end_before timestamps for a range up to 91 days", 400, id, headers);
+        }
+        const appliedRange = exactRangeRequested ? { applied_range: { start_at: startAt, end_before: endBefore } } : {};
+        const dateClause = exactRangeRequested
+          ? " AND julianday(b.created_at) >= julianday(?) AND julianday(b.created_at) < julianday(?)"
+          : explicitDateRange
+            ? " AND date(b.created_at) >= date(?) AND date(b.created_at) <= date(?)"
+            : Number.isInteger(days) && days >= 1 && days <= 90 ? " AND datetime(b.created_at) >= datetime('now', ?)" : "";
+        const dateBind = exactRangeRequested ? [startAt, endBefore] : explicitDateRange ? [startDate, endDate] : dateClause ? [`-${days - 1} days`] : [];
         const pageLimit = url.searchParams.has("limit") ? Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") ?? "100", 10) || 100, 1), 200) : null;
         const pageOffset = Math.max(Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0, 0);
         const pageSql = pageLimit === null ? "" : ` LIMIT ${pageLimit + 1} OFFSET ${pageOffset}`;
@@ -7712,12 +7729,12 @@ const worker = {
         const pageRows = pageLimit === null ? rows.results : rows.results.slice(0, pageLimit);
         const parseJson = (value: unknown) => { if (typeof value !== "string") return value ?? null; try { return JSON.parse(value); } catch { return null; } };
         const data = pageRows.map((row) => { const record = row as Record<string, unknown>; const safe = { ...record }; const pricing = parseJson(record.client_breakdown_json); const adjustments = parseJson(record.adjustments_json); const amendments = parseJson(record.amendments_json); const lineItems = parseJson(record.line_items_json); delete safe.client_breakdown_json; delete safe.adjustments_json; delete safe.amendments_json; delete safe.line_items_json; return { ...safe, pricing, line_items: Array.isArray(lineItems) ? lineItems : [], adjustments: Array.isArray(adjustments) ? adjustments : [], amendments: Array.isArray(amendments) ? amendments : [], shipment_origin_address: parseJson(record.shipment_origin_address_json), shipment_destination_address: parseJson(record.shipment_destination_address_json), dimensions: parseJson(record.dimensions_json) }; });
-        if (pageLimit === null) return json({ ok: true, data }, 200, headers);
+        if (pageLimit === null) return json({ ok: true, data, ...appliedRange }, 200, headers);
         const countQuery = auth.system
           ? `SELECT COUNT(*) AS total FROM billing_records b WHERE 1 = 1${dateClause}`
           : `SELECT COUNT(*) AS total FROM billing_records b LEFT JOIN shipments sh ON sh.id = b.shipment_id WHERE b.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${hidesClientTestData(auth) ? " AND COALESCE(sh.is_test, 0) = 0" : ""}${dateClause}`;
         const count = auth.system ? await env.DB.prepare(countQuery).bind(...dateBind).first<{ total: number }>() : auth.clientIds.size ? await env.DB.prepare(countQuery).bind(...auth.clientIds, ...dateBind).first<{ total: number }>() : { total: 0 };
-        return json({ ok: true, data, pagination: { limit: pageLimit, offset: pageOffset, total: Number(count?.total ?? 0), next_offset: pageOffset + data.length, has_more: rows.results.length > pageLimit } }, 200, headers);
+        return json({ ok: true, data, ...appliedRange, pagination: { limit: pageLimit, offset: pageOffset, total: Number(count?.total ?? 0), next_offset: pageOffset + data.length, has_more: rows.results.length > pageLimit } }, 200, headers);
       }
       if (route === "/weight-reconciliation" && request.method === "GET") {
         if (!hasScope(auth, "weight.read")) return error("FORBIDDEN", "Permission required", 403, id, headers);

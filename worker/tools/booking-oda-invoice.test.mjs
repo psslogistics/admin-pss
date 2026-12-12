@@ -400,6 +400,28 @@ const wallet = await request("wallet");
 assert.equal(wallet.status,200,JSON.stringify(wallet.body));
 assert.deepEqual(wallet.body.data.slice(0,2).map(tx=>tx.id),["tie-z","tie-a"]);
 assert.equal(wallet.body.data[0].balance_after,70);
+// IST December 10 starts on December 9 at 18:30 UTC. Exercise
+// both stored timestamp formats and ensure next-day midnight is excluded.
+const insertBillingDate = sql.prepare("INSERT INTO billing_records (id,client_id,invoice_number,amount,status,created_at) VALUES (?,'mock',?,20,'paid',?)");
+for (const [name, timestamp] of [
+  ["before", "2098-12-09 18:29:59"],
+  ["start", "2098-12-09 18:30:00"],
+  ["last", "2098-12-10T18:29:59.999Z"],
+  ["after", "2098-12-10T18:30:00.000Z"],
+]) insertBillingDate.run("range-" + name, "FIXTURE-" + name, timestamp);
+const exactBounds = { start_at: "2098-12-09T18:30:00.000Z", end_before: "2098-12-10T18:30:00.000Z" };
+const exact = await request("billing?" + new URLSearchParams(exactBounds));
+assert.equal(exact.status, 200, JSON.stringify(exact.body));
+assert.deepEqual(exact.body.data.map(row => row.id), ["range-last", "range-start"]);
+assert.deepEqual(exact.body.applied_range, exactBounds);
+const page = await request("billing?" + new URLSearchParams({ ...exactBounds, limit: "1" }));
+assert.equal(page.body.pagination.total, 2);
+assert.equal(page.body.pagination.has_more, true);
+assert.deepEqual(page.body.applied_range, exactBounds);
+assert.equal((await request("billing?start_at=invalid")).status, 400);
+assert.equal((await request("billing?" + new URLSearchParams({ start_at: exactBounds.end_before, end_before: exactBounds.start_at }))).status, 400);
+const legacyDate = await request("billing?start_date=2098-12-10&end_date=2098-12-10");
+assert.deepEqual(legacyDate.body.data.map(row => row.id), ["range-after", "range-last"]);
 const invalid = await request("pricing/quotes", { origin_pincode: "bad" });
 assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
 console.log("Synthetic HTTP quote, booking, billing, Client PDF, weight correction and retry checks passed.");
