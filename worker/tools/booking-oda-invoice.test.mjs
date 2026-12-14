@@ -75,8 +75,10 @@ INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('seed',
 CREATE TABLE wallet_transaction_shipment_links(wallet_transaction_id,shipment_id,client_id);
 CREATE TABLE billing_line_items(id,billing_id,shipment_id,client_id,code,label,amount,marker,display_order);
 `);
+const preparedQueries = [];
 const DB = {
   prepare(query) {
+    preparedQueries.push(query);
     const statement = sql.prepare(query);
     return { first: () => statement.get(), run: () => statement.run(), bind(...args) {
       return { first: () => statement.get(...args), all: () => ({ results: statement.all(...args) }), run: () => statement.run(...args) };
@@ -400,6 +402,18 @@ const wallet = await request("wallet");
 assert.equal(wallet.status,200,JSON.stringify(wallet.body));
 assert.deepEqual(wallet.body.data.slice(0,2).map(tx=>tx.id),["tie-z","tie-a"]);
 assert.equal(wallet.body.data[0].balance_after,70);
+// An isolate may run a bootstrap hundreds of times per day. Booking and
+// wallet reads must not scan all historical wallet rows to rebuild links.
+assert.equal(preparedQueries.filter(query =>
+  /INSERT OR IGNORE INTO wallet_transaction_shipment_links[\s\S]*FROM wallet_transactions w/.test(query)
+).length, 0, "normal Worker requests must not replay the historical link migration");
+const historicalShipment = sql.prepare("SELECT id,lr_number FROM shipments WHERE id=?").get(editedInvoice.shipment_id);
+assert.ok(historicalShipment?.lr_number);
+sql.prepare("INSERT INTO wallet_transactions (id,client_id,type,amount,reference,balance_after,status,created_at) VALUES ('legacy-wallet-fixture','mock','debit',10,?,60,'posted','2099-01-02')").run("SHIPMENT-" + historicalShipment.id);
+const olderLink = (await request("wallet")).body.data.find(tx => tx.id === "legacy-wallet-fixture");
+assert.equal(olderLink.reference, "Shipment · " + historicalShipment.lr_number);
+assert.equal(sql.prepare("SELECT COUNT(*) AS total FROM wallet_transaction_shipment_links WHERE wallet_transaction_id='legacy-wallet-fixture'").get().total, 0);
+assert.ok(sql.prepare("SELECT shipment_id FROM wallet_transaction_shipment_links WHERE wallet_transaction_id=?").get("wallet-" + historicalShipment.id));
 // IST December 10 starts on December 9 at 18:30 UTC. Exercise
 // both stored timestamp formats and ensure next-day midnight is excluded.
 const insertBillingDate = sql.prepare("INSERT INTO billing_records (id,client_id,invoice_number,amount,status,created_at) VALUES (?,'mock',?,20,'paid',?)");

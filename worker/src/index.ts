@@ -536,6 +536,10 @@ function ensureShipmentInvoiceReferenceSchema(env: Env): Promise<void> {
 }
 
 function ensureWalletShipmentLinkSchema(env: Env): Promise<void> {
+  // Keep historical backfills in D1 migration 20261102; replaying them at
+  // each isolate startup scans the full wallet ledger even when nothing is
+  // inserted. New transactions link on write and legacy reads still resolve
+  // the stored shipment reference if the explicit link is missing.
   if (walletShipmentLinkSchemaPromise) return walletShipmentLinkSchemaPromise;
   walletShipmentLinkSchemaPromise = env.DB.batch([
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS wallet_transaction_shipment_links (
@@ -545,36 +549,6 @@ function ensureWalletShipmentLinkSchema(env: Env): Promise<void> {
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )`),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_wallet_tx_shipment_links_client_shipment ON wallet_transaction_shipment_links(client_id, shipment_id)"),
-    env.DB.prepare(`INSERT OR IGNORE INTO wallet_transaction_shipment_links (wallet_transaction_id, shipment_id, client_id)
-      SELECT w.id,
-        CASE
-          WHEN w.reference LIKE 'SHIPMENT-%' OR w.reference LIKE 'REVERSAL-%' THEN substr(w.reference, 10)
-          WHEN w.reference LIKE 'WEIGHT-DEBIT-%' THEN substr(w.reference, 14)
-          WHEN w.reference LIKE 'WEIGHT-CREDIT-%' THEN substr(w.reference, 15)
-        END,
-        w.client_id
-      FROM wallet_transactions w
-      JOIN shipments s
-        ON s.client_id = w.client_id
-       AND s.id = CASE
-          WHEN w.reference LIKE 'SHIPMENT-%' OR w.reference LIKE 'REVERSAL-%' THEN substr(w.reference, 10)
-          WHEN w.reference LIKE 'WEIGHT-DEBIT-%' THEN substr(w.reference, 14)
-          WHEN w.reference LIKE 'WEIGHT-CREDIT-%' THEN substr(w.reference, 15)
-        END
-      WHERE w.reference LIKE 'SHIPMENT-%'
-         OR w.reference LIKE 'REVERSAL-%'
-         OR w.reference LIKE 'WEIGHT-DEBIT-%'
-         OR w.reference LIKE 'WEIGHT-CREDIT-%'`),
-    env.DB.prepare(`INSERT OR IGNORE INTO wallet_transaction_shipment_links (wallet_transaction_id, shipment_id, client_id)
-      SELECT w.id, p.shipment_id, w.client_id
-      FROM wallet_transactions w
-      JOIN pricing_overrides p
-        ON p.id = substr(w.reference, 18)
-       AND p.client_id = w.client_id
-      JOIN shipments s
-        ON s.id = p.shipment_id
-       AND s.client_id = w.client_id
-      WHERE w.reference LIKE 'PRICING-OVERRIDE-%'`),
   ]).then(() => undefined).catch((cause) => {
     walletShipmentLinkSchemaPromise = null;
     throw cause;

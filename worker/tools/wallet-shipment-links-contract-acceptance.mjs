@@ -6,6 +6,7 @@ const extension = await readFile(new URL("../production-extension.sql", import.m
 const migration = await readFile(new URL("../migrations/20261102_wallet_transaction_shipment_links.sql", import.meta.url), "utf8");
 const workflow = await readFile(new URL("../../.github/workflows/deploy-worker.yml", import.meta.url), "utf8");
 
+const bootstrap = source.slice(source.indexOf("function ensureWalletShipmentLinkSchema"), source.indexOf("function stableSerialize"));
 const checks = [
   ["canonical and extension schemas define the link table", schema.includes("CREATE TABLE IF NOT EXISTS wallet_transaction_shipment_links") && extension.includes("CREATE TABLE IF NOT EXISTS wallet_transaction_shipment_links")],
   ["link identity is one transaction to one shipment", migration.includes("wallet_transaction_id TEXT PRIMARY KEY")],
@@ -19,7 +20,7 @@ const checks = [
   ["client wallet reads prefer explicit links", source.includes("linkedShipmentByTransaction.get(String(row.id)) ?? referenceParts(row.reference)?.shipmentId")],
   ["collection joins are tenant scoped", source.includes('walletShipmentIdExpression("w")} AND s.client_id = w.client_id')],
   ["test-data filtering and deletion protection use explicit links", source.includes("test_shipment.id = ${walletShipmentIdExpression(alias)}") && source.includes("SELECT COUNT(*) FROM wallet_transaction_shipment_links WHERE client_id = ? AND shipment_id = ?")],
-  ["runtime bootstrap creates and safely backfills the table", source.includes("function ensureWalletShipmentLinkSchema") && source.includes("CREATE TABLE IF NOT EXISTS wallet_transaction_shipment_links") && source.includes("await ensureWalletShipmentLinkSchema(env)") && source.includes("s.client_id = w.client_id")],
+  ["runtime bootstrap creates the table but does not replay historical backfills", bootstrap.includes("CREATE TABLE IF NOT EXISTS wallet_transaction_shipment_links") && !bootstrap.includes("FROM wallet_transactions") && source.includes("await ensureWalletShipmentLinkSchema(env)")],
   ["deployment does not require D1 import permission", !workflow.includes("wrangler d1 import") && workflow.includes("Deploy pss-api")],
 ];
 
