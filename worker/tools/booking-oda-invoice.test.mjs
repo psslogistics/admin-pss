@@ -448,7 +448,7 @@ for (const [providerAccount, divisor] of [["fixture-six", 4500], ["fixture-ten",
   for (const [mode, actual, dimensions, suppliedWeight, expectedVolume] of [
     ["volume-wins",20,groups,104.8,volume],
     ["actual-wins",200,groups,104.8,volume],
-    ["small",5,[],99,0],
+    ["small",5,[{length:30,width:30,height:30,quantity:1}],99,27000/divisor],
   ]) {
     const upstream = { ...scopedBase, provider_account_id:providerAccount, actual_weight_kg:actual,
       dimensions, volumetric_weight_kg:suppliedWeight, risk_type:"carrier" };
@@ -459,7 +459,7 @@ for (const [providerAccount, divisor] of [["fixture-six", 4500], ["fixture-ten",
       const rate=result.body.data;
       assert.equal(rate.volumetric_divisor,divisor);
       assert.ok(Math.abs(rate.volumetric_weight_kg-expectedVolume)<1e-9);
-      assert.ok(Math.abs(rate.chargeableWeightKg-Math.max(actual,expectedVolume))<1e-9);
+      assert.ok(Math.abs(rate.chargeableWeightKg-Math.max(20,actual,expectedVolume))<1e-9);
     }
     assert.equal(preview.body.data.total,quote.body.data.total);
     const id="volumetric-"+providerAccount+"-"+mode;
@@ -471,7 +471,7 @@ for (const [providerAccount, divisor] of [["fixture-six", 4500], ["fixture-ten",
     const snapshot=sql.prepare("SELECT chargeable_weight_kg, client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id=?").get(booked.body.data.id);
     assert.ok(Math.abs(snapshot.chargeable_weight_kg-quote.body.data.chargeableWeightKg)<1e-9);
     assert.equal(JSON.parse(snapshot.client_breakdown_json).total,quote.body.data.total);
-    if(mode==="small") assert.equal(snapshot.chargeable_weight_kg,5);
+    if(mode==="small") assert.equal(snapshot.chargeable_weight_kg,20);
     if (mode==="volume-wins") {
       const recon=sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(booked.body.data.id);
       const adjusted=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:40,reason:"Synthetic volumetric reweigh"},true,operatorKey);
