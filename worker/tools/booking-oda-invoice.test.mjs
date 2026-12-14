@@ -10,7 +10,7 @@ const source = new URL("../src/index.ts", import.meta.url);
 // Replace only external account, KYC, and carrier adapters inside this in-memory bundle.
 const adapters = `
 resolveDelhiveryProviderAccountId = async () => "fixture-account";
-bookingProviderAccountDiagnostics = async (env) => ({ eligible: [await env.DB.prepare("SELECT id, account_name FROM provider_accounts WHERE id = ?").bind("fixture-account").first()], accounts: [] });
+bookingProviderAccountDiagnostics = async (env, _client, requested) => ({ eligible: [await env.DB.prepare("SELECT id, account_name FROM provider_accounts WHERE id = ?").bind(requested ?? "fixture-account").first()].filter(Boolean), accounts: [] });
 verifyDelhiveryServiceability = async (_env, _from, to) => ({ ok: true, provenance: "live_provider", origin: {}, destination: { oda: to === "000001" } });
 safeProviderRequest = async (_env, _provider, action, payload) => providerTestDouble(action, payload);
 loadBookingKyc = async () => ({ available: true, profile: { status: "approved", gst_number: "MOCK-GSTIN", pan_number: "MOCK-PAN", aadhaar_number: "MOCK-AADHAAR" } });
@@ -89,7 +89,7 @@ const DB = {
 sql.exec(`
 CREATE TABLE tracking_events(id,shipment_id,status,description,created_by_user_id,event_time,created_at);
 CREATE TABLE provider_accounts(id,provider,account_name);
-INSERT INTO provider_accounts VALUES ('fixture-account','delhivery','');
+INSERT INTO provider_accounts VALUES ('fixture-account','delhivery',''),('fixture-six','delhivery','PSSCHANDIGARHCARGO6 B2BC'),('fixture-ten','delhivery','PSSLOGISTICS10 B2BC');
 CREATE TABLE shipment_documents(id,shipment_id,client_id,object_key,original_filename,content_type,file_size_bytes,uploaded_by_user_id);
 CREATE TABLE idempotency_keys(idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at,PRIMARY KEY(idempotency_key,client_id,endpoint));
 CREATE TABLE activity_events(id,actor_user_id,client_id,shipment_id,action,entity_type,entity_id,details_json,created_at);
@@ -439,3 +439,46 @@ assert.deepEqual(legacyDate.body.data.map(row => row.id), ["range-after", "range
 const invalid = await request("pricing/quotes", { origin_pincode: "bad" });
 assert.equal(invalid.status, 400, JSON.stringify(invalid.body));
 console.log("Synthetic HTTP quote, booking, billing, Client PDF, weight correction and retry checks passed.");
+
+
+sql.exec("INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('volumetric-fixture-funds','mock','credit',50000,'posted')");
+for (const [providerAccount, divisor] of [["fixture-six", 4500], ["fixture-ten", 2832]]) {
+  const groups = [{length:100,width:50,height:50,quantity:2}, {length:20,breadth:30,height:40,box_count:1}];
+  const volume = 524000/divisor;
+  for (const [mode, actual, dimensions, suppliedWeight, expectedVolume] of [
+    ["volume-wins",20,groups,104.8,volume],
+    ["actual-wins",200,groups,104.8,volume],
+    ["small",5,[],99,0],
+  ]) {
+    const upstream = { ...scopedBase, provider_account_id:providerAccount, actual_weight_kg:actual,
+      dimensions, volumetric_weight_kg:suppliedWeight, risk_type:"carrier" };
+    const preview=await request("pricing/quotes",{...upstream,preview_only:true});
+    const quote=await request("pricing/quotes",upstream);
+    for (const result of [preview,quote]) {
+      assert.equal(result.status,200,JSON.stringify(result.body));
+      const rate=result.body.data;
+      assert.equal(rate.volumetric_divisor,divisor);
+      assert.ok(Math.abs(rate.volumetric_weight_kg-expectedVolume)<1e-9);
+      assert.ok(Math.abs(rate.chargeableWeightKg-Math.max(actual,expectedVolume))<1e-9);
+    }
+    assert.equal(preview.body.data.total,quote.body.data.total);
+    const id="volumetric-"+providerAccount+"-"+mode;
+    const booked=await request("shipments",{...coloaderBooking,
+      order_id:id, invoice_reference:id, provider_account_id:providerAccount, warehouse_id:undefined,
+      total_weight_kg:actual, dimensions, pieces:dimensions.length?3:1, length:undefined,width:undefined,height:undefined,
+      volumetric_weight_kg:suppliedWeight, risk_type:"carrier", pricing_quote_id:quote.body.data.quote_id});
+    assert.equal(booked.status,201,JSON.stringify(booked.body));
+    const snapshot=sql.prepare("SELECT chargeable_weight_kg, client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id=?").get(booked.body.data.id);
+    assert.ok(Math.abs(snapshot.chargeable_weight_kg-quote.body.data.chargeableWeightKg)<1e-9);
+    assert.equal(JSON.parse(snapshot.client_breakdown_json).total,quote.body.data.total);
+    if(mode==="small") assert.equal(snapshot.chargeable_weight_kg,5);
+    if (mode==="volume-wins") {
+      const recon=sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(booked.body.data.id);
+      const adjusted=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:40,reason:"Synthetic volumetric reweigh"},true,operatorKey);
+      assert.equal(adjusted.status,200,JSON.stringify(adjusted.body));
+      const invoice=(await request("billing")).body.data.find(row=>row.shipment_id===booked.body.data.id);
+      assert.equal(invoice.amount,quote.body.data.total);
+    }
+  }
+}
+console.log("Verified assigned 6 and 10 CFT quote/booking price and weight parity for six shipments.");
