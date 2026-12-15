@@ -113,6 +113,24 @@ try {
   assert.equal(ticket.assigned_to_user_id, "pilot-operator");
   assert.equal(ticket.status, "open");
 
+  // An employee-side retry after a lost response must refer to the same ticket.
+  await first.db.prepare("INSERT INTO api_key_scopes (api_key_id, scope) VALUES ('pilot-owner','tickets.create')").run();
+  const retryTitle = "Synthetic retry after lost response";
+  const submitTicket = () => source.dispatchFetch(api + "/v1/tickets", {
+    method: "POST",
+    headers: { Origin: origin, Authorization: "ApiKey " + tokens[0][2], "Content-Type": "application/json", "Idempotency-Key": "pilot-create-ticket-retry" },
+    body: JSON.stringify({ client_id: "pilot-a", title: retryTitle, description: "Synthetic pilot retry", priority: "normal" }),
+  });
+  const firstTicket = await submitTicket();
+  assert.equal(firstTicket.status, 201);
+  const replayTicket = await submitTicket();
+  assert.equal(replayTicket.status, 201);
+  const replayId = (await replayTicket.json()).data.id;
+  const saved = await first.db.prepare("SELECT id FROM support_tickets WHERE title = ?").bind(retryTitle).all();
+  assert.deepEqual(saved.results.map(row => row.id), [replayId]);
+  const messages = await first.db.prepare("SELECT COUNT(*) AS total FROM support_messages WHERE ticket_id = ?").bind(replayId).first();
+  assert.equal(messages.total, 1, "ticket replay does not duplicate its first message");
+
   await putMetadata(first.db, {
     id: doc, client_id: "pilot-a", object_key: key, original_filename: "pilot-recovery.txt",
     content_type: "text/plain", file_size_bytes: bytes.length, uploaded_by_user_id: "pilot-fixture",
@@ -135,7 +153,7 @@ try {
   assert.equal((await restored.bucket.head(key)).customMetadata.classification, "synthetic");
   await verifyDocument(receiver);
   assert.equal(attemptedOutbound, 0);
-  console.log("Local Worker pilot recovery passed: health, CORS, private document, cross-tenant denial, scope denial, missing-object handling, SHA-256 recovery, and scheduled ticket SLA.");
+  console.log("Local Worker pilot recovery passed: health, CORS, private document, cross-tenant denial, scope denial, missing-object handling, SHA-256 recovery, scheduled ticket SLA, and retry-safe ticket creation.");
 } finally {
   await Promise.allSettled([source.dispose(), ...(receiver ? [receiver.dispose()] : [])]);
 }
