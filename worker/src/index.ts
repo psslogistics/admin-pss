@@ -674,8 +674,8 @@ function exactCourierWeightDivisor(account: string): number | undefined {
   }
 }
 
-function panelWeightDivisor(account: string, scoped?: number, version?: number): number {
-  const valid = (value?: number): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
+function panelWeightDivisor(account: string, scoped?: unknown, version?: unknown): number {
+  const valid = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
   return valid(scoped) ? scoped : exactCourierWeightDivisor(account) ?? (valid(version) ? version : 5000);
 }
 
