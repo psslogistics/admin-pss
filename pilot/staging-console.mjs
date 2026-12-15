@@ -7,6 +7,7 @@ import ts from "typescript";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { SOURCE_REVIEW_RULES } from "../worker/src/client-charge-overrides.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const workerTest = await fs.readFile(new URL("../worker/tools/staging-rate-card-http.test.mjs", import.meta.url), "utf8");
@@ -84,7 +85,10 @@ async function run() {
     if(url.pathname==="/rest/v1/rpc/get_auth_context") return Promise.resolve(respond({
       user_id:USER_ID,profile_status:"active",employment_status:"active",roles:[{role_code:"super_admin",scope:"system"}],permissions:[],active_client_ids:[CLIENT_ID],audience:"system",
     }));
-    if(url.pathname==="/rest/v1/rate_cards") return Promise.resolve(respond([...cards.values()]));
+    if(url.pathname==="/rest/v1/rate_cards"){
+      const get = (key) => url.searchParams.get(key)?.replace(/^eq\./,"");
+      return Promise.resolve(respond([...cards.values()].filter(row => row.id===get("id") && row.client_id===get("client_id") && row.account_code===get("account_code"))));
+    }
     throw Error("Unknown fixture endpoint "+url.pathname);
   };
   let worker;
@@ -107,17 +111,20 @@ async function run() {
     assert.equal(source.status,201);const fallback=(await source.json()).rateCard;
     const exactSource=await uploadFixture("04",legacy,11);
     assert.equal(exactSource.status,201);const exact=(await exactSource.json()).rateCard;
-    const publish=async(matrices,id)=>worker.request("/v1/pricing/versions",{method:"POST",headers:{"Idempotency-Key":id},body:JSON.stringify({
-      client_id:CLIENT_ID,source_rate_card_ids:{other:fallback.id,"04":exact.id},rate_matrices:matrices,charge_rules:charges,status:"active",
+    const publish=(rate_matrices,source_rate_card_ids,id)=>worker.request("/v1/pricing/versions",{method:"POST",headers:{"Idempotency-Key":id},body:JSON.stringify({
+      client_id:CLIENT_ID,source_rate_card_ids,rate_matrices,charge_rules:charges,status:"active",
     })});
-    const matrices={other:fallback.normalized_matrix_json,"04":exact.normalized_matrix_json};
-    assert.equal(matrices.other.length,256);
+    const fallbackMatrix=fallback.normalized_matrix_json;
+    assert.equal(fallbackMatrix.length,256);
     const expected=new Map(matrixFor(standard,3).map((x)=>[x.origin_zone+"->"+x.destination_zone,x.rate_per_kg]));
-    for (const x of matrices.other) assert.equal(x.rate_per_kg,expected.get(x.origin_zone+"->"+x.destination_zone));
-    const active=await publish(matrices,"local-pilot-1");
-    assert.equal(active.status,201,await active.clone().text());
-    const version= (await active.json()).data.id;
-    async function quote(account){
+    for (const x of fallbackMatrix) assert.equal(x.rate_per_kg,expected.get(x.origin_zone+"->"+x.destination_zone));
+    assert.equal(exact.normalized_matrix_json.length,81);
+    const combined=await publish({other:fallbackMatrix,"04":exact.normalized_matrix_json},{other:fallback.id,"04":exact.id},"local-pilot-combined");
+    assert.equal(combined.status,409,"an unreviewed exact workbook must not be activated");
+    const baseline=await publish({other:fallbackMatrix},{other:fallback.id},"local-pilot-baseline");
+    assert.equal(baseline.status,201,await baseline.clone().text());
+    const baselineVersion=(await baseline.json()).data.id;
+    async function quote(account,version){
       const response=await worker.request("/v1/pricing/quotes",{method:"POST",body:JSON.stringify({
         client_id:CLIENT_ID,account_code:account,origin_pincode:"110001",destination_pincode:"201301",actual_weight_kg:20,volumetric_weight_kg:0,invoice_value:1000,preview_only:true,
       })});
@@ -126,13 +133,31 @@ async function run() {
       assert.equal(body.versionId,version);assert.equal(body.pricing_matrix_scope,account);
       return {freight:body.lines.find((x)=>x.code==="freight").amount,lines:body.lines};
     }
-    const before=await quote("04");assert.equal(before.freight,220);assert.equal((await quote("other")).freight,60);
+    const shared=await quote("other",baselineVersion);assert.equal(shared.freight,60);
+    const reviewed={
+      client_id:CLIENT_ID,account_scope:"04",source_rate_card:{id:exact.id,updated_at:exact.updated_at},
+      gst_percent:18,minimum_weight_kg:20,volumetric_divisor:5000,
+      overrides:SOURCE_REVIEW_RULES.map(code=>{
+        const rule=charges.find(x=>x.code===code);
+        return rule ? {...rule,enabled:true} : {code,label:code,calculation_type:"fixed",basis:"freight",value:0,enabled:false};
+      }),
+    };
+    const review=(data,id)=>worker.request("/v1/pricing/versions/"+baselineVersion+"/client-charges",{method:"POST",headers:{"Idempotency-Key":id},body:JSON.stringify({...reviewed,...data})});
+    const compare=await review({preview_only:true},"local-pilot-compare");
+    assert.equal(compare.status,200,await compare.clone().text());
+    const comparison=(await compare.json()).data;
+    assert.ok(comparison.token);assert.ok(comparison.cases.length>0);
+    assert.deepEqual(await quote("other",baselineVersion),shared,"review must not activate a tariff");
+    const active=await review({review_token:comparison.token},"local-pilot-activate-exact");
+    assert.equal(active.status,201,await active.clone().text());
+    const version=(await active.json()).data.id;
+    const before=await quote("04",version);assert.equal(before.freight,220);assert.deepEqual(await quote("other",version),shared);
     const bad=await uploadFixture("other",standard,3,false,true);assert.equal(bad.status,400);
     assert.equal(cards.size,2);assert.equal(files.size,2);assert.equal(audit.length,2);
-    const invalid=await publish({...matrices,other:matrices.other.slice(0,-1)},"local-pilot-bad");
-    assert.equal(invalid.status,400);assert.deepEqual(await quote("04"),before);
+    const invalid=await publish({other:fallbackMatrix.slice(0,-1)},{other:fallback.id},"local-pilot-bad");
+    assert.equal(invalid.status,400);assert.deepEqual(await quote("04",version),before);
     return {ok:true,environment:"isolated loopback; temporary synthetic data",
-      checks:["256-lane preview changed nothing","Saved two synthetic source cards","Activated exact version and resolved both rate scopes","Rejected malformed source and incomplete publication","Exact-account quote was unchanged after rejection"],
+      checks:["256-lane preview changed nothing","Saved two synthetic source cards","Blocked combined activation without exact-courier review","Activated shared baseline, then compared and activated the exact courier without changing shared pricing","Rejected malformed source and incomplete publication","Exact-account quote was unchanged after rejection"],
       version,standardFreight:60,exactFreight:220};
   } finally {try {await worker?.restore();} finally {delete globalThis.__PSS_PILOT_AUTH;}}
 }
