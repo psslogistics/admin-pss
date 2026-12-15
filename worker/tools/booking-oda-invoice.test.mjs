@@ -493,3 +493,36 @@ for (const [providerAccount, divisor] of [["fixture-six",4500],["fixture-ten",28
   }
 }
 console.log("Verified signed-in B2B rate/booking parity across named, scoped, and inherited divisors; API-key behavior unchanged.");
+
+{
+  // More than 200 newer rows used to make this invoice impossible to find in Employee Billing.
+  const insert = sql.prepare("INSERT INTO billing_records (id, client_id, shipment_id, invoice_number, amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
+  for (let index = 0; index < 210; index++) insert.run(`new-history-${index}`, "mock", null, "Recent invoice", 100, "paid", "2099-02-01");
+  sql.prepare("INSERT INTO shipments (id, client_id, master_awb) VALUES (?, ?, ?)").run("history-shipment", "mock", "Older_AWB%123");
+  insert.run("older-history-bill", "mock", "history-shipment", "Archived invoice", 300, "paid", "2000-01-02");
+  insert.run("other-history-bill", "unassigned-client", null, "Archived invoice", 300, "paid", "2000-01-02");
+
+  const pageOne = await request("billing?limit=50");
+  const pageTwo = await request("billing?limit=50&offset=50");
+  assert.equal(pageOne.status, 200);
+  assert.equal(pageOne.body.pagination.next_offset, 50);
+  assert.equal(pageOne.body.pagination.has_more, true);
+  assert.equal(pageTwo.body.pagination.offset, 50);
+  assert.ok(pageTwo.body.data.every((row) => !pageOne.body.data.some((first) => first.id === row.id)));
+  assert.ok(!pageOne.body.data.some((row) => row.id === "older-history-bill"));
+  const find = (filters) => request("billing?" + new URLSearchParams({ limit: "50", ...filters }));
+  const byAwb = await find({ billing_search: "  OLDER_AWB%123  ", billing_client: "mock" });
+  assert.equal(byAwb.status, 200);
+  assert.equal(byAwb.body.applied_billing_filters, true);
+  assert.equal(pageOne.body.applied_billing_filters, undefined);
+  assert.equal(byAwb.body.pagination.total, 1);
+  assert.deepEqual(byAwb.body.data.map((row) => row.id), ["older-history-bill"]);
+  assert.equal((await find({ billing_search: "older_awb_" })).body.pagination.total, 0);
+  const byInvoice = await find({ billing_search: "archived invoice" });
+  assert.deepEqual(byInvoice.body.data.map((row) => row.id), ["older-history-bill"]);
+  const unassigned = await find({ billing_search: "archived invoice", billing_client: "unassigned-client" });
+  assert.equal(unassigned.body.pagination.total, 0);
+  assert.deepEqual(unassigned.body.data, []);
+  assert.equal((await find({ billing_search: "x".repeat(129) })).status, 400);
+  console.log("Employee billing search reaches older invoices and preserves scoped pagination.");
+}

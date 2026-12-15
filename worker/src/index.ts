@@ -7728,6 +7728,19 @@ const worker = {
             ? " AND date(b.created_at) >= date(?) AND date(b.created_at) <= date(?)"
             : Number.isInteger(days) && days >= 1 && days <= 90 ? " AND datetime(b.created_at) >= datetime('now', ?)" : "";
         const dateBind = exactRangeRequested ? [startAt, endBefore] : explicitDateRange ? [startDate, endDate] : dateClause ? [`-${days - 1} days`] : [];
+        const billingClient = (url.searchParams.get("billing_client") ?? "").trim();
+        const billingSearch = (url.searchParams.get("billing_search") ?? "").trim().toLowerCase();
+        if (billingClient.length > 128 || billingSearch.length > 128) {
+          return error("VALIDATION_ERROR", "Billing filters must be 128 characters or fewer", 400, id, headers);
+        }
+        const clientFilterSql = billingClient ? " AND b.client_id = ?" : "";
+        const searchColumns = ["b.invoice_number", "sh.pss_reference", "sh.tracking_number", "sh.lr_number", "sh.master_awb", "b.status"];
+        const searchSql = billingSearch
+          ? ` AND (${searchColumns.map((column) => `instr(lower(COALESCE(${column}, '')), ?) > 0`).join(" OR ")})`
+          : "";
+        const filterSql = dateClause + clientFilterSql + searchSql;
+        const filterBinds = [...dateBind, ...(billingClient ? [billingClient] : []), ...(billingSearch ? searchColumns.map(() => billingSearch) : [])];
+        const appliedFilters = billingClient || billingSearch ? { applied_billing_filters: true } : {};
         const pageLimit = url.searchParams.has("limit") ? Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") ?? "100", 10) || 100, 1), 200) : null;
         const pageOffset = Math.max(Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0, 0);
         const pageSql = pageLimit === null ? "" : ` LIMIT ${pageLimit + 1} OFFSET ${pageOffset}`;
@@ -7736,19 +7749,19 @@ const worker = {
           (SELECT json_group_array(json_object('id', ba.id, 'amendment_type', ba.amendment_type, 'previous_amount', ba.previous_amount, 'new_amount', ba.new_amount, 'reason', ba.reason, 'weight_received_at', ba.weight_received_at, 'ticket_deadline_at', ba.ticket_deadline_at, 'actor_user_id', ba.actor_user_id, 'created_at', ba.created_at) ORDER BY ba.created_at ASC) FROM billing_amendments ba WHERE ba.shipment_id = b.shipment_id) AS amendments_json,
           (SELECT json_group_array(json_object('id', li.id, 'code', li.code, 'label', li.label, 'amount', li.amount, 'marker', li.marker, 'display_order', li.display_order, 'created_at', li.created_at) ORDER BY li.display_order ASC, li.code ASC) FROM billing_line_items li WHERE li.billing_id = b.id) AS line_items_json`;
         const rows = auth.system
-          ? await env.DB.prepare(`SELECT b.*, ps.account_scope, ps.origin_zone, ps.destination_zone, ps.chargeable_weight_kg, ps.client_breakdown_json, ${shipmentColumns.replaceAll("s.", "sh.")}, w.provider_weight_received_at, w.client_dispute_deadline_at${financeDetails} FROM billing_records b LEFT JOIN pricing_shipment_snapshots ps ON ps.shipment_id = b.shipment_id LEFT JOIN shipments sh ON sh.id = b.shipment_id LEFT JOIN weight_reconciliations w ON w.shipment_id = b.shipment_id WHERE 1 = 1${dateClause} ORDER BY b.created_at DESC, b.id DESC${pageSql}`).bind(...dateBind).all()
+          ? await env.DB.prepare(`SELECT b.*, ps.account_scope, ps.origin_zone, ps.destination_zone, ps.chargeable_weight_kg, ps.client_breakdown_json, ${shipmentColumns.replaceAll("s.", "sh.")}, w.provider_weight_received_at, w.client_dispute_deadline_at${financeDetails} FROM billing_records b LEFT JOIN pricing_shipment_snapshots ps ON ps.shipment_id = b.shipment_id LEFT JOIN shipments sh ON sh.id = b.shipment_id LEFT JOIN weight_reconciliations w ON w.shipment_id = b.shipment_id WHERE 1 = 1${filterSql} ORDER BY b.created_at DESC, b.id DESC${pageSql}`).bind(...filterBinds).all()
           : auth.clientIds.size
-            ? await env.DB.prepare(`SELECT b.*, ps.account_scope, ps.origin_zone, ps.destination_zone, ps.chargeable_weight_kg, ps.client_breakdown_json, ${shipmentColumns.replaceAll("s.", "sh.")}, w.provider_weight_received_at, w.client_dispute_deadline_at${financeDetails} FROM billing_records b LEFT JOIN pricing_shipment_snapshots ps ON ps.shipment_id = b.shipment_id LEFT JOIN shipments sh ON sh.id = b.shipment_id LEFT JOIN weight_reconciliations w ON w.shipment_id = b.shipment_id WHERE b.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${hidesClientTestData(auth) ? " AND COALESCE(sh.is_test, 0) = 0" : ""}${dateClause} ORDER BY b.created_at DESC, b.id DESC${pageSql}`).bind(...auth.clientIds, ...dateBind).all()
+            ? await env.DB.prepare(`SELECT b.*, ps.account_scope, ps.origin_zone, ps.destination_zone, ps.chargeable_weight_kg, ps.client_breakdown_json, ${shipmentColumns.replaceAll("s.", "sh.")}, w.provider_weight_received_at, w.client_dispute_deadline_at${financeDetails} FROM billing_records b LEFT JOIN pricing_shipment_snapshots ps ON ps.shipment_id = b.shipment_id LEFT JOIN shipments sh ON sh.id = b.shipment_id LEFT JOIN weight_reconciliations w ON w.shipment_id = b.shipment_id WHERE b.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${hidesClientTestData(auth) ? " AND COALESCE(sh.is_test, 0) = 0" : ""}${filterSql} ORDER BY b.created_at DESC, b.id DESC${pageSql}`).bind(...auth.clientIds, ...filterBinds).all()
             : { results: [] };
         const pageRows = pageLimit === null ? rows.results : rows.results.slice(0, pageLimit);
         const parseJson = (value: unknown) => { if (typeof value !== "string") return value ?? null; try { return JSON.parse(value); } catch { return null; } };
         const data = pageRows.map((row) => { const record = row as Record<string, unknown>; const safe = { ...record }; const pricing = parseJson(record.client_breakdown_json); const adjustments = parseJson(record.adjustments_json); const amendments = parseJson(record.amendments_json); const lineItems = parseJson(record.line_items_json); delete safe.client_breakdown_json; delete safe.adjustments_json; delete safe.amendments_json; delete safe.line_items_json; return { ...safe, pricing, line_items: Array.isArray(lineItems) ? lineItems : [], adjustments: Array.isArray(adjustments) ? adjustments : [], amendments: Array.isArray(amendments) ? amendments : [], shipment_origin_address: parseJson(record.shipment_origin_address_json), shipment_destination_address: parseJson(record.shipment_destination_address_json), dimensions: parseJson(record.dimensions_json) }; });
-        if (pageLimit === null) return json({ ok: true, data, ...appliedRange }, 200, headers);
+        if (pageLimit === null) return json({ ok: true, data, ...appliedRange, ...appliedFilters }, 200, headers);
         const countQuery = auth.system
-          ? `SELECT COUNT(*) AS total FROM billing_records b WHERE 1 = 1${dateClause}`
-          : `SELECT COUNT(*) AS total FROM billing_records b LEFT JOIN shipments sh ON sh.id = b.shipment_id WHERE b.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${hidesClientTestData(auth) ? " AND COALESCE(sh.is_test, 0) = 0" : ""}${dateClause}`;
-        const count = auth.system ? await env.DB.prepare(countQuery).bind(...dateBind).first<{ total: number }>() : auth.clientIds.size ? await env.DB.prepare(countQuery).bind(...auth.clientIds, ...dateBind).first<{ total: number }>() : { total: 0 };
-        return json({ ok: true, data, ...appliedRange, pagination: { limit: pageLimit, offset: pageOffset, total: Number(count?.total ?? 0), next_offset: pageOffset + data.length, has_more: rows.results.length > pageLimit } }, 200, headers);
+          ? `SELECT COUNT(*) AS total FROM billing_records b${billingSearch ? " LEFT JOIN shipments sh ON sh.id = b.shipment_id" : ""} WHERE 1 = 1${filterSql}`
+          : `SELECT COUNT(*) AS total FROM billing_records b LEFT JOIN shipments sh ON sh.id = b.shipment_id WHERE b.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${hidesClientTestData(auth) ? " AND COALESCE(sh.is_test, 0) = 0" : ""}${filterSql}`;
+        const count = auth.system ? await env.DB.prepare(countQuery).bind(...filterBinds).first<{ total: number }>() : auth.clientIds.size ? await env.DB.prepare(countQuery).bind(...auth.clientIds, ...filterBinds).first<{ total: number }>() : { total: 0 };
+        return json({ ok: true, data, ...appliedRange, ...appliedFilters, pagination: { limit: pageLimit, offset: pageOffset, total: Number(count?.total ?? 0), next_offset: pageOffset + data.length, has_more: rows.results.length > pageLimit } }, 200, headers);
       }
       if (route === "/weight-reconciliation" && request.method === "GET") {
         if (!hasScope(auth, "weight.read")) return error("FORBIDDEN", "Permission required", 403, id, headers);
