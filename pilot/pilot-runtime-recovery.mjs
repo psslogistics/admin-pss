@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { Miniflare, convertV4MiniflareOptions, Log, LogLevel } from "miniflare";
 
 // Keep the rehearsal wholly local. Do not read Wrangler or dotenv config, or
 // pass through environment variables/secrets to the Worker. Every binding is
@@ -11,8 +11,8 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 const origin = "https://pilot-panel.invalid";
 const api = "https://pss-pilot.invalid";
 const schema = (await Promise.all([
-  "schema.sql", "migrations/20260917_production_contract.sql", "migrations/20260930_delhivery_b2b_pricing.sql",
-].map((file) => readFile(new URL("../worker/" + file, import.meta.url), "utf8")))).join("\n");
+  "schema.sql", "migrations/20260917_production_contract.sql", "migrations/20260919_provider_accounts.sql", "migrations/20260925_provider_account_client_policies.sql", "migrations/20260930_delhivery_b2b_pricing.sql", "migrations/20260930_weight_reconciliation_provider_timestamp.sql", "migrations/20261012_explicit_provider_references.sql", "migrations/20261013_shipment_weight_provenance.sql", "migrations/20261014_fujiyama_tracking_refresh.sql",
+].map((file) => readFile(new URL("../worker/" + file, import.meta.url), "utf8")))).join("\n").replace("ALTER TABLE shipments ADD COLUMN provider_sync_status TEXT;", ""); // Already in the baseline.
 const [{ text: script }] = (await build({
   entryPoints: [fileURLToPath(new URL("../worker/src/index.ts", import.meta.url))],
   bundle: true, write: false, platform: "browser", format: "esm", target: "es2022",
@@ -29,7 +29,7 @@ const tokens = [
 let attemptedOutbound = 0;
 function runtime() {
   return new Miniflare(convertV4MiniflareOptions({
-    modules: true, script, host: "127.0.0.1", port: 0,
+    modules: true, script, host: "127.0.0.1", port: 0, unsafeTriggerHandlers: true, log: new Log(LogLevel.DEBUG),
     compatibilityDate: "2026-09-17", compatibilityFlags: ["nodejs_compat"],
     bindings: {
       ENVIRONMENT: "staging",
@@ -99,6 +99,20 @@ try {
   assert.deepEqual(await health.json(), { ok: true, environment: "staging" });
   assert.equal((await get(source, "/health", undefined, "https://not-allowed.invalid")).status, 403);
 
+  await first.db.prepare("INSERT INTO api_key_scopes (api_key_id, scope) VALUES ('pilot-owner','tickets.read')").run();
+  await first.db.prepare("INSERT INTO support_tickets (id, client_id, title, description, status, sla_due_at, created_by_user_id, assigned_to_user_id) VALUES ('pilot-due-ticket','pilot-a','Synthetic SLA','Test only','open','2020-01-01 00:00:00','fixture','pilot-operator')").run();
+  const beforeSweep = await get(source, "/v1/tickets", tokens[0][2]);
+  assert.equal(beforeSweep.status, 200);
+  assert.equal((await beforeSweep.json()).data[0].escalation_state, "normal", "a read must not update the ticket");
+  const scheduled = await source.dispatchFetch(api + "/cdn-cgi/local/scheduled?format=json&cron=" + encodeURIComponent("*/5 * * * *") );
+  assert.equal(scheduled.status, 200, await scheduled.text());
+  const afterSweep = await get(source, "/v1/tickets", tokens[0][2]);
+  assert.equal(afterSweep.status, 200);
+  const ticket = (await afterSweep.json()).data[0];
+  assert.equal(ticket.escalation_state, "overdue");
+  assert.equal(ticket.assigned_to_user_id, "pilot-operator");
+  assert.equal(ticket.status, "open");
+
   await putMetadata(first.db, {
     id: doc, client_id: "pilot-a", object_key: key, original_filename: "pilot-recovery.txt",
     content_type: "text/plain", file_size_bytes: bytes.length, uploaded_by_user_id: "pilot-fixture",
@@ -121,7 +135,7 @@ try {
   assert.equal((await restored.bucket.head(key)).customMetadata.classification, "synthetic");
   await verifyDocument(receiver);
   assert.equal(attemptedOutbound, 0);
-  console.log("Local Worker pilot recovery passed: health, CORS, private document, cross-tenant denial, scope denial, missing-object handling, and SHA-256 recovery.");
+  console.log("Local Worker pilot recovery passed: health, CORS, private document, cross-tenant denial, scope denial, missing-object handling, SHA-256 recovery, and scheduled ticket SLA.");
 } finally {
   await Promise.allSettled([source.dispose(), ...(receiver ? [receiver.dispose()] : [])]);
 }

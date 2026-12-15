@@ -8,6 +8,7 @@ import { alternateDelhiveryB2bBase, delhiveryFreightBreakupUrl, resolveDelhivery
 import { ticketUpdatePermissions } from "./ticket-update-policy";
 import { canPerformTicketAction } from "./ticket-access-policy";
 import { TICKET_ATTENTION_SQL } from "./ticket-attention";
+import { OVERDUE_TICKET_SWEEP_SQL } from "./ticket-sla";
 import { isExplicitKycTestOrganization, isKycTestModeEnabled } from "./kyc-test-identity";
 import { providerAmountForBookingResult } from "./provider-cost-amount";
 import { activitySnapshotPair } from "./activity-snapshots";
@@ -458,10 +459,6 @@ async function employeeCanBeAssigned(env: Env, auth: Auth, employeeId: unknown, 
   const assignments = await supabaseGet<{ client_id: string }>(env, `employee_client_assignments?employee_user_id=eq.${encodeURIComponent(employeeId)}&client_id=eq.${encodeURIComponent(clientId)}&is_active=eq.true&select=client_id`, auth.accessToken);
   return assignments.length > 0;
 }
-async function refreshTicketEscalations(env: Env) {
-  await env.DB.prepare("UPDATE support_tickets SET escalation_state = 'overdue', updated_at = CURRENT_TIMESTAMP WHERE escalation_state = 'normal' AND sla_due_at IS NOT NULL AND datetime(sla_due_at) < CURRENT_TIMESTAMP AND status NOT IN ('resolved', 'closed')").run();
-}
-
 async function bodyJson(request: Request, maxBytes = 1024 * 1024) {
   const length = Number(request.headers.get("content-length") ?? 0);
   if (length > maxBytes) throw new Error("PAYLOAD_TOO_LARGE");
@@ -7587,7 +7584,6 @@ const worker = {
 
       if (route === "/tickets" && request.method === "GET") {
         if (!hasScope(auth, "tickets.read")) return error("FORBIDDEN", "Ticket read permission required", 403, id, headers);
-        await refreshTicketEscalations(env);
         const limit = Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") ?? "100", 10) || 100, 1), 100);
         const offset = Math.max(Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0, 0);
         const clientClause = auth.system ? "1 = 1" : auth.clientIds.size ? `client_id IN (${[...auth.clientIds].map(() => "?").join(",")})` : "0 = 1";
@@ -9485,6 +9481,10 @@ const worker = {
     }
   },
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(env.DB.prepare(OVERDUE_TICKET_SWEEP_SQL).run().catch((cause) => {
+      console.error("Scheduled support SLA sweep failed", cause);
+      throw cause;
+    }));
     ctx.waitUntil((async () => {
       await ensureShipmentInvoiceReferenceSchema(env);
       await ensureWalletShipmentLinkSchema(env);
@@ -9495,7 +9495,10 @@ const worker = {
       await refreshDelhiveryShipments(env, controller.cron);
       await refreshDelhiveryPickupStatuses(env, controller.cron);
       await reconcileShipmentLinkedPickupStatuses(env, controller.cron);
-    })());
+    })().catch((cause) => {
+      console.error("Scheduled shipment maintenance failed", cause);
+      throw cause;
+    }));
   },
 };
 

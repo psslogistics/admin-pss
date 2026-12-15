@@ -14,6 +14,7 @@ if(full && ![root,master,client].every((dir)=>existsSync(join(dir,"node_modules"
 const tasks=[
   [root,"pilot/check-pilot-config.mjs","--self-test"],
   [root,"pilot/pilot-runtime-recovery.mjs"],
+  [root,"--test","worker/tools/ticket-sla-sweep.test.mjs"],
   [root,"--test","worker/tools/kyc-test-identity.test.mjs","worker/tools/provider-test-double.test.mjs","worker/tools/staging-flow-contract.test.mjs"],
   [root,"--test","worker/tools/staging-rate-card-http.test.mjs"],
   [root,"worker/tools/employee-rate-card-publish-contract.mjs"],

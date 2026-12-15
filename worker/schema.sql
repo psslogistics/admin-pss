@@ -509,6 +509,7 @@ CREATE TABLE IF NOT EXISTS master_records (
 CREATE INDEX IF NOT EXISTS idx_ndr_client_status ON ndr_cases(client_id, status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_exception_client_status ON exception_cases(client_id, status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_returns_client_status ON return_shipments(client_id, status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_tickets_sla_state ON support_tickets(escalation_state, sla_due_at, status);
 CREATE INDEX IF NOT EXISTS idx_tickets_client_status ON support_tickets(client_id, status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_messages_ticket_time ON support_messages(ticket_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(recipient_user_id, is_read, created_at);
