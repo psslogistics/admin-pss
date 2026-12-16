@@ -1323,7 +1323,8 @@ async function delhiveryWarehouseProviderContext(env: Env, clientId: string, req
   const token = await delhiveryB2bBearer(env, credential, account.account_name, requestIdValue, timeoutMs);
   if (!token) return { ok: false as const, error: "Delhivery B2B authentication failed" };
   const warehouseApiToken = delhiveryWarehouseApiToken(env, account.account_name, delhiveryB2bCredential(credential));
-  if (!warehouseApiToken) return { ok: false as const, error: "Delhivery warehouse registration requires the production API token for this account" };
+  // The authenticated B2B registration attempt does not need a legacy token.
+  // Pass the account-scoped token through only as an optional fallback.
   return { ok: true as const, accountId: account.id, accountName: canonicalDelhiveryAccountName(account.account_name), token, warehouseApiToken, base: env.DELHIVERY_B2B_API_BASE_URL ?? "https://ltl-clients-api.delhivery.com" };
 }
 
