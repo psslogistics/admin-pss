@@ -21,3 +21,7 @@ export function formatEmployeeBillingAmount(value?: number | string | null, curr
   if (!Number.isFinite(amount)) return "Amount pending";
   return `${currency || "INR"} ${amount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
+
+export function isEmployeeBillingPageOutOfRange(offset: number, total: number, visibleRows: number): boolean {
+  return offset > 0 && total > 0 && offset >= total && visibleRows === 0;
+}

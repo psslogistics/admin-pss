@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { validateEmployeeBillingPage, formatEmployeeBillingAmount } from "../../lib/employee-billing-page.ts";
+import { validateEmployeeBillingPage, formatEmployeeBillingAmount, isEmployeeBillingPageOutOfRange } from "../../lib/employee-billing-page.ts";
 
 const page = { data: [{ id: "invoice" }], pagination: { offset: 50, total: 65, next_offset: 51, has_more: true } };
 test("existing Worker can supply unfiltered pages but cannot silently ignore new filters", () => {
@@ -19,4 +19,12 @@ test("a pending amount isn't posted as zero; a true zero is still displayed", ()
   for (const value of [null, undefined, "   ", NaN, "pending"]) assert.equal(formatEmployeeBillingAmount(value), "Amount pending");
   assert.equal(formatEmployeeBillingAmount(0), "INR 0.00");
   assert.equal(formatEmployeeBillingAmount("1234.5"), "INR 1,234.50");
+});
+
+test("an empty page after records shrink still distinguishes remaining matches", () => {
+  assert.equal(isEmployeeBillingPageOutOfRange(50, 49, 0), true);
+  assert.equal(isEmployeeBillingPageOutOfRange(50, 50, 0), true);
+  assert.equal(isEmployeeBillingPageOutOfRange(50, 51, 1), false);
+  assert.equal(isEmployeeBillingPageOutOfRange(50, 0, 0), false);
+  assert.equal(isEmployeeBillingPageOutOfRange(0, 0, 0), false);
 });
