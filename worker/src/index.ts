@@ -6918,7 +6918,7 @@ const worker = {
           .first<{ client_id: string; provider: string | null; provider_booking_id: string | null; tracking_number: string | null; lr_number: string | null; master_awb: string | null; provider_reference: string | null; provider_account_id: string | null }>();
         if (!owner || !canAccessClient(auth, owner.client_id) || (owner.client_id !== FUJIYAMA_FORWARD_CLIENT_ID && owner.client_id !== FUJIYAMA_REVERSE_CLIENT_ID)) return error("NOT_FOUND", "Fujiyama shipment not found", 404, id, headers);
         const refreshPendingReference = url.searchParams.get("refresh_provider") === "1"
-          && owner.provider === "delhivery" && owner.provider_booking_id && !owner.lr_number && !owner.master_awb;
+          && owner.provider === "delhivery" && owner.provider_booking_id && (!owner.lr_number || !owner.master_awb);
         if (refreshPendingReference) {
           await safeProviderRequest(env, "delhivery", "shipment_status", {
             shipment_id: shipmentId,

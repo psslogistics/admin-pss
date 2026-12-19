@@ -29,14 +29,14 @@ const { default: worker, FUJIYAMA_FORWARD_CLIENT_ID: forward, FUJIYAMA_REVERSE_C
   "data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"),
 );
 
-function fixture(t, { ready = false, publish = true, tenant = forward, available = true } = {}) {
+function fixture(t, { lr = null, awb = null, job = "test-job", publish = true, tenant = forward, available = true } = {}) {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
   sql.exec(`
     CREATE TABLE shipments (id PRIMARY KEY, client_id, order_id, status, provider, provider_booking_id, provider_sync_status, tracking_number, lr_number, master_awb, provider_reference, updated_at, provider_account_id, pieces, provider_retry_at, provider_booking_payload_json, provider_last_error);
     CREATE TABLE shipment_documents (id PRIMARY KEY, shipment_id, client_id, original_filename, content_type, file_size_bytes, created_at DEFAULT CURRENT_TIMESTAMP, object_key, uploaded_by_user_id);
   `);
-  sql.prepare("INSERT INTO shipments (id,client_id,order_id,status,provider,provider_booking_id,provider_sync_status,lr_number,master_awb,provider_account_id,pieces) VALUES ('test-shipment',?,'test-order','booked','delhivery','test-job','pending',?,?,'test-account',1)").run(tenant, ready ? "12345" : null, ready ? "67890" : null);
+  sql.prepare("INSERT INTO shipments (id,client_id,order_id,status,provider,provider_booking_id,provider_sync_status,lr_number,master_awb,provider_account_id,pieces) VALUES ('test-shipment',?,'test-order','booked','delhivery',?,'pending',?,?,'test-account',1)").run(tenant, job, lr, awb);
   const requests = [];
   const puts = [];
   const pdf = Buffer.from("%PDF-1.4\nfixture\n".padEnd(128, " ") + "%%EOF").toString("base64");
@@ -54,7 +54,7 @@ function fixture(t, { ready = false, publish = true, tenant = forward, available
       requests.push(operation);
       if (operation === "shipment_status") {
         assert.equal(payload.provider_booking_id, "test-job");
-        if (publish) sql.prepare("UPDATE shipments SET lr_number='12345', master_awb='67890' WHERE id=? AND client_id=?").run("test-shipment", tenant);
+        if (publish) sql.prepare("UPDATE shipments SET lr_number=COALESCE(lr_number,'12345'), master_awb=COALESCE(master_awb,'67890') WHERE id=? AND client_id=?").run("test-shipment", tenant);
         return {status: publish ? "accepted" : "pending"};
       }
       assert.ok(["lr_copy", "labels"].includes(operation), "Never submit another booking");
@@ -123,5 +123,35 @@ test("a scoped customer cannot poll another account or without a read scope", as
   const f = fixture(t);
   assert.equal((await f.get("?refresh_provider=1", "reverse")).status, 404);
   assert.equal((await f.get("?refresh_provider=1", "no-scope")).status, 403);
+  assert.deepEqual(f.requests, []);
+});
+
+for (const [first, lr, awb] of [["LR", "12345", null], ["master AWB", null, "67890"]]) {
+  test(`an explicit refresh fills the missing reference when ${first} arrived first`, async (t) => {
+    const f = fixture(t, { lr, awb });
+    const ordinary = (await (await f.get("")).json()).data;
+    assert.equal(ordinary.handoff_status, "pending");
+    assert.equal(ordinary.lr_number, lr);
+    assert.equal(ordinary.master_awb, awb);
+    assert.ok(!f.requests.includes("shipment_status"));
+    const refresh = (await (await f.get()).json()).data;
+    assert.equal(f.requests.filter((request) => request === "shipment_status").length, 1);
+    assert.equal(refresh.lr_number, "12345");
+    assert.equal(refresh.master_awb, "67890");
+    assert.equal(refresh.handoff_status, "ready");
+    assert.equal(refresh.documents.length, 2);
+    assert.equal(f.puts.length, 2);
+    assert.equal((await (await f.get()).json()).data.handoff_status, "ready");
+    assert.equal(f.requests.filter((request) => request === "shipment_status").length, 1);
+    assert.equal(f.puts.length, 2);
+  });
+}
+
+test("partial handoff without an accepted job never submits a status request", async (t) => {
+  const f = fixture(t, { awb: "67890", job: null });
+  const { data } = await (await f.get()).json();
+  assert.equal(data.handoff_status, "pending");
+  assert.equal(data.lr_number, null);
+  assert.equal(data.master_awb, "67890");
   assert.deepEqual(f.requests, []);
 });
