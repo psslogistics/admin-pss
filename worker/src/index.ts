@@ -1455,7 +1455,8 @@ async function recordDelhiveryWarehouseVerificationFailure(env: Env, clientId: s
     .bind(state, message.slice(0, 500), warehouseId, clientId, providerAccountId).run();
 }
 
-async function ensureDelhiveryWarehouse(env: Env, clientId: string, token: string, origin: { name: string; line: string; city: string; state: string; pincode: string; phone: string }, requestIdValue: string, timeoutMs: number, b2bBaseUrl = env.DELHIVERY_B2B_API_BASE_URL ?? "https://ltl-clients-api.delhivery.com", providerAccountId?: string | null, selectedWarehouseId?: string | null, warehouseApiToken?: string | null) {
+async function ensureDelhiveryWarehouse(env: Env, clientId: string, token: string, origin: { name: string; line: string; city: string; state: string; pincode: string; phone: string }, requestIdValue: string, timeoutMs: number, b2bBaseUrl = env.DELHIVERY_B2B_API_BASE_URL ?? "https://ltl-clients-api.delhivery.com", providerAccountId?: string | null, selectedWarehouseId?: string | null, warehouseApiToken?: string | null, verificationMode: "explicit" | "implicit" = "implicit") {
+  const verifySavedWarehouse = verificationMode === "explicit" && Boolean(selectedWarehouseId);
   const warehouseRow = "id, name, address, city, state, pincode, contact, contact_name, provider, provider_status, provider_account_id, provider_reference, provider_name, provider_activated_at";
   const existing = selectedWarehouseId
     ? await env.DB.prepare(`SELECT ${warehouseRow} FROM warehouses WHERE client_id = ? AND id = ? LIMIT 1`)
@@ -1693,10 +1694,10 @@ async function ensureDelhiveryWarehouse(env: Env, clientId: string, token: strin
     // The facility-list endpoint can lag or use a different projection than
     // the manifestation API, so let manifestation be the final authority.
   }
-  if (registrationPending) return { ok: false as const, code: "WAREHOUSE_ACTIVATION_PENDING" as const, error: "Delhivery has not activated this warehouse yet. Verify it again before booking." };
+  if (verifySavedWarehouse && registrationPending) return { ok: false as const, code: "WAREHOUSE_ACTIVATION_PENDING" as const, error: "Delhivery has not activated this warehouse yet. Verify it again before booking." };
   const normalizeRegistrationName = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
   const matchingRegistrationName = Boolean(createdProviderName?.trim() && [providerName, existing?.name ?? ""].some((name) => normalizeRegistrationName(name) === normalizeRegistrationName(createdProviderName!)));
-  if (response.ok && createdProviderName?.trim() && !matchingRegistrationName) {
+  if (verifySavedWarehouse && response.ok && createdProviderName?.trim() && !matchingRegistrationName) {
     return { ok: false as const, code: "WAREHOUSE_PROVIDER_MISMATCH" as const, error: "Delhivery returned a different warehouse identity. Check the warehouse and account before retrying." };
   }
   // The warehouse-create response and the manifestation endpoint are the
@@ -1707,8 +1708,9 @@ async function ensureDelhiveryWarehouse(env: Env, clientId: string, token: strin
   // queued for a truthful retry.
   const registeredName = createdProviderName || providerName;
   if (existing) {
-    await env.DB.prepare(`UPDATE warehouses SET provider = 'delhivery', provider_account_id = ?, provider_status = 'pending', provider_reference = COALESCE(?, provider_reference), provider_name = ?, provider_error = NULL, provider_activated_at = NULL, status = 'active', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND provider_account_id IS ? AND NOT (${verifiedWarehouseStateSql})`)
-      .bind(providerAccountId ?? null, createdProviderReference, registeredName, existing.id, clientId, existing.provider_account_id ?? null).run();
+    const verificationGuard = verifySavedWarehouse ? ` AND provider_account_id IS ? AND NOT (${verifiedWarehouseStateSql})` : "";
+    await env.DB.prepare(`UPDATE warehouses SET provider = 'delhivery', provider_account_id = ?, provider_status = 'pending', provider_reference = COALESCE(?, provider_reference), provider_name = ?, provider_error = NULL, provider_activated_at = NULL, status = 'active', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?${verificationGuard}`)
+      .bind(providerAccountId ?? null, createdProviderReference, registeredName, existing.id, clientId, ...(verifySavedWarehouse ? [existing.provider_account_id ?? null] : [])).run();
   } else {
     await env.DB.prepare("INSERT INTO warehouses (id, client_id, name, address, city, state, pincode, contact, contact_name, provider, provider_account_id, provider_status, provider_reference, provider_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'delhivery', ?, 'pending', ?, ?)")
       .bind(crypto.randomUUID(), clientId, localName, resolvedOrigin.line, resolvedOrigin.city, resolvedOrigin.state, resolvedOrigin.pincode, resolvedOrigin.phone, resolvedOrigin.name, providerAccountId ?? null, createdProviderReference, registeredName)
@@ -1717,7 +1719,7 @@ async function ensureDelhiveryWarehouse(env: Env, clientId: string, token: strin
   // Auto-activation requires both an actual reference and matching name from
   // this scoped registration. An empty/duplicate acknowledgement alone still
   // follows the existing explicit Verify flow.
-  const matchingRegistration = response.ok && createdProviderReference?.trim() && matchingRegistrationName;
+  const matchingRegistration = verifySavedWarehouse && response.ok && createdProviderReference?.trim() && matchingRegistrationName;
   return { ok: true as const, name: registeredName, reused: false as const, origin: resolvedOrigin, confirmedProviderReference: matchingRegistration ? createdProviderReference : null };
 }
 
@@ -3222,12 +3224,12 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
       delhiveryCanonicalOrigin = warehouse.origin;
     } else {
       const warehouseApiToken = delhiveryWarehouseApiToken(env, delhiveryB2bAccountName, parsedDelhiveryCredential);
-      let warehouse = await ensureDelhiveryWarehouse(env, clientId, delhiveryB2bToken, origin, requestIdValue, providerTimeoutMs, base, account?.id ?? requestedAccountId, selectedWarehouseId, warehouseApiToken);
+      let warehouse = await ensureDelhiveryWarehouse(env, clientId, delhiveryB2bToken, origin, requestIdValue, providerTimeoutMs, base, account?.id ?? requestedAccountId, selectedWarehouseId, warehouseApiToken, "explicit");
       if (!warehouse.ok && /\b401\b|invalid token|unauthorized|token decode|not enough segments/i.test(warehouse.error)) {
         const refreshedToken = await delhiveryB2bBearer(env, credential, delhiveryB2bAccountName, requestIdValue, providerTimeoutMs, true, delhiveryLabelAuthBase);
         if (refreshedToken) {
           delhiveryB2bToken = refreshedToken;
-          warehouse = await ensureDelhiveryWarehouse(env, clientId, delhiveryB2bToken, origin, requestIdValue, providerTimeoutMs, base, account?.id ?? requestedAccountId, selectedWarehouseId, warehouseApiToken);
+          warehouse = await ensureDelhiveryWarehouse(env, clientId, delhiveryB2bToken, origin, requestIdValue, providerTimeoutMs, base, account?.id ?? requestedAccountId, selectedWarehouseId, warehouseApiToken, "explicit");
         }
       }
       if (!warehouse.ok) return { enabled: true, status: "failed" as const, code: warehouse.code, error: warehouse.error };
@@ -8005,7 +8007,7 @@ const worker = {
                 state: String(payload.state ?? ""),
                 pincode: warehousePincode,
                 phone: String(payload.contact ?? ""),
-              }, id, 30000, context.base, context.accountId, recordId, context.warehouseApiToken);
+              }, id, 30000, context.base, context.accountId, recordId, context.warehouseApiToken, "explicit");
               if (!sync.ok) {
                 await recordDelhiveryWarehouseVerificationFailure(env, clientId, recordId, providerAccountId, sync.code === "WAREHOUSE_ACTIVATION_PENDING" ? "pending" : "failed", sync.error);
               } else if ("confirmedProviderReference" in sync && sync.confirmedProviderReference) {

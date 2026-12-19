@@ -22,9 +22,10 @@ resolveDelhiveryProviderAccountId = async (_env, _client, requested) => requeste
 delhiveryWarehouseProviderContext = async () => ({ok:true, accountId:"test-account", accountName:"Fixture B2B", token:"synthetic-bearer", base:"https://carrier.test", warehouseApiToken:null});
 verifyDelhiveryServiceability = async (env) => env.mockServiceability();
 delhiveryWarehouseHasConfirmedBooking = async () => false;
+export { ensureDelhiveryWarehouse };
 `;
 const { outputFiles } = await build({ stdin: { contents: (await readFile(workerSource,"utf8")) + mockAdapters, resolveDir:fileURLToPath(new URL(".",workerSource)), loader:"ts" }, write:false,bundle:true,platform:"node",format:"esm" });
-const { default: worker } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+const { default: worker, ensureDelhiveryWarehouse } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const warehouse = { provider_account_id:"test-account", name:"Test Hub", address:"Facility Lane", city:"Delhi", state:"Delhi", pincode:"110001", contact:"9999999999", contact_name:"Test contact" };
 
@@ -57,13 +58,15 @@ function fixture(t, status, result, { mockServiceability } = {}) {
     headers:{ Authorization:`Bearer ${options.key ?? "mine"}`, "Content-Type":"application/json", "Idempotency-Key":"fixture-key" },
     body: options.body ? JSON.stringify(options.body) : undefined,
   }), env, {waitUntil(promise) { pending.push(promise); }});
-  return { request, sql, calls, flush: async () => Promise.all(pending) };
+  return { request, sql, calls, env, flush: async () => Promise.all(pending) };
 }
 
 test("exact read returns requested same-address record for its own courier, independent of list aliases", async (t) => {
   const f = fixture(t);
   f.sql.exec("INSERT INTO warehouses (id,client_id,address,provider,provider_account_id,provider_status,provider_reference,provider_name) VALUES ('original','test-client','Facility Lane','delhivery','test-account','pending',NULL,NULL), ('alias','test-client','Facility Lane','delhivery','other-account','active','other-ref','Other Facility')");
-  const record = await (await f.request("/warehouses/original")).json();
+  const response = await f.request("/warehouses/original");
+  assert.match(response.headers.get("cache-control"), /\bno-store\b/);
+  const record = await response.json();
   assert.equal(record.ok, true);
   assert.equal(record.data.id, "original");
   assert.equal(record.data.provider_account_id, "test-account");
@@ -136,3 +139,22 @@ test("a stale background failure cannot downgrade a warehouse verified in parall
   assert.equal(record.provider_error, null);
   assert.deepEqual(f.calls, []);
 });
+
+for (const [name, httpStatus, body, expectedName] of [
+  ["asynchronous registration", 202, registration, registration.warehouse_name],
+  ["carrier-selected name", 201, {success:true, ...registration, warehouse_name:"Carrier alias"}, "Carrier alias"],
+]) {
+  test("implicit registration preserves the existing API booking behavior for " + name, async (t) => {
+    const f = fixture(t, httpStatus, body);
+    const result = await ensureDelhiveryWarehouse(f.env, "test-client", "synthetic-bearer", {
+      name: warehouse.name, line: warehouse.address, city: warehouse.city, state: warehouse.state, pincode: warehouse.pincode, phone: warehouse.contact,
+    }, "fixture-request", 1000, "https://carrier.test", "test-account");
+    assert.equal(result.ok, true);
+    assert.equal(result.name, expectedName);
+    assert.equal(result.confirmedProviderReference, null);
+    assert.equal(f.calls.length, 1);
+    const row = f.sql.prepare("SELECT provider_status, provider_activated_at FROM warehouses").get();
+    assert.equal(row.provider_status, "pending");
+    assert.equal(row.provider_activated_at, null);
+  });
+}
