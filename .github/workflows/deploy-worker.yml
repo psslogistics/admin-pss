@@ -29,6 +29,10 @@ jobs:
         run: npm run test:wallet-links
       - name: Verify Delhivery warehouse identity
         run: npm run test:warehouse
+      - name: Verify shipment label permissions
+        run: |
+          node --test worker/tools/client-label-permission.test.mjs
+          npm run test:label-permissions
       - name: Verify Delhivery margin cost references
         run: npm run test:margin-sync
       - name: Repair known invoice-reference migration drift

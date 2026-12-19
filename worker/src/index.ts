@@ -72,6 +72,7 @@ type Auth = {
   system: boolean;
   scopes: Set<string>;
   permissions: Set<string>;
+  revokedPermissions?: Set<string>;
   audience: "employee" | "client" | "system" | "unknown";
   apiKeyId?: string;
   accessToken?: string;
@@ -251,8 +252,14 @@ async function loadUserAuth(env: Env, token: string): Promise<Auth | null> {
   for (const override of permissionOverrides) if (override.mode === "grant" && override.permission_key) permissions.add(override.permission_key);
   // Match the Supabase `has_permission` policy: an explicit revoke wins over
   // a grant, independent of the order returned by PostgREST.
-  for (const override of permissionOverrides) if (override.mode === "revoke" && override.permission_key) permissions.delete(override.permission_key);
-  return { kind: "user", userId: context.user_id, clientIds, roles: roleSet, system, audience: system ? "system" : (context.audience ?? "unknown"), scopes: new Set(["authenticated"]), permissions, accessToken: token };
+  const revokedPermissions = new Set<string>();
+  for (const override of permissionOverrides) {
+    if (override.mode === "revoke" && override.permission_key) {
+      permissions.delete(override.permission_key);
+      revokedPermissions.add(override.permission_key);
+    }
+  }
+  return { kind: "user", userId: context.user_id, clientIds, roles: roleSet, system, audience: system ? "system" : (context.audience ?? "unknown"), scopes: new Set(["authenticated"]), permissions, revokedPermissions, accessToken: token };
 }
 
 async function authenticate(request: Request, env: Env): Promise<Auth | null> {
@@ -6785,10 +6792,16 @@ const worker = {
         const url = new URL(request.url);
         const kind = shipmentArtifact[2];
         const operation = kind === "lr-copy" ? "lr_copy" : kind === "document" ? "document" : "labels";
-        // Authorize before shipment refresh/provider work. Label viewing and
-        // explicit downloading are separate employee permissions.
+        // Tenant and test-data checks above already proved this shipment is
+        // visible. A first-party client can print its own label, but employees
+        // and integration keys still require their explicit permissions.
         const artifactPermission = url.searchParams.get("download") === "1" ? "documents.label.download" : "documents.label.view";
-        if (operation === "labels" && !hasScope(auth, artifactPermission)) return error("FORBIDDEN", "Label permission required", 403, id, headers);
+        if (operation === "labels") {
+          const ownClientLabel = auth.kind === "user" && auth.audience === "client"
+            && auth.roles.has("client") && !hasRole(auth, ["employee", "admin", "super_admin"])
+            && !auth.revokedPermissions?.has(artifactPermission);
+          if (!ownClientLabel && !hasScope(auth, artifactPermission)) return error("FORBIDDEN", "Label permission required", 403, id, headers);
+        }
         const requestedSize = url.searchParams.get("size") ?? (kind === "sticker" ? "3x2" : "a4");
         if (operation === "labels" && !["a4", "4x2", "4x2.5", "3x2"].includes(requestedSize)) return error("INVALID_REQUEST", "Delhivery label size must be a4, 4x2, 4x2.5, or 3x2", 400, id, headers);
         if (!shipment.lr_number && !shipment.master_awb && shipment.provider_booking_id) {
