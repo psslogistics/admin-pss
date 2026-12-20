@@ -33,6 +33,8 @@ jobs:
         run: |
           node --test worker/tools/client-label-permission.test.mjs
           npm run test:label-permissions
+      - name: Verify Fujiyama docket and document refresh
+        run: node --experimental-strip-types --test worker/tools/fujiyama-same-poll.test.mjs
       - name: Verify Delhivery margin cost references
         run: npm run test:margin-sync
       - name: Repair known invoice-reference migration drift
