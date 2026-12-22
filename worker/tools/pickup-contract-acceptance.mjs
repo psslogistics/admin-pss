@@ -4,7 +4,9 @@ const source = await readFile(new URL("../src/index.ts", import.meta.url), "utf8
 const schema = await readFile(new URL("../schema.sql", import.meta.url), "utf8");
 const migration = await readFile(new URL("../migrations/20261012_pickup_scheduling_contract.sql", import.meta.url), "utf8");
 const groupingMigration = await readFile(new URL("../migrations/20261015_manifest_pickup_grouping.sql", import.meta.url), "utf8");
-const adminWorkspace = await readFile(new URL("../../components/dashboard/operations-workspace.tsx", import.meta.url), "utf8");
+const adminPickupPage = await readFile(new URL("../../app/dashboard/pickup/page.tsx", import.meta.url), "utf8");
+const adminPickupForm = await readFile(new URL("../../components/dashboard/employee-pickup-form.tsx", import.meta.url), "utf8");
+const adminPickupPayload = await readFile(new URL("../../lib/employee-pickup.ts", import.meta.url), "utf8");
 
 const checks = [
   ["canonical pickup fields are selected", ["requested_date", "requested_time_slot", "pickup_address", "contact_name", "contact_phone"].every((field) => source.includes(field))],
@@ -25,7 +27,7 @@ const checks = [
   ["verified pickup warehouses reuse the persisted provider identity without the console facility-list lookup", source.includes("persistedFacilityId") && source.includes("provider_status") && source.includes("facility list is not a")],
   ["provider warehouse reuse is tracked", source.includes("provider_status = 'active'") && source.includes("reused: true") && migration.includes("provider_status")],
   ["migration carries canonical fields", ["provider_account_id", "warehouse_id", "provider_slot_id", "idempotency_key"].every((field) => migration.includes(field))],
-  ["admin does not post incomplete pickup payloads", !adminWorkspace.includes('scheduled_date: new Date().toISOString().slice(0, 10)') && adminWorkspace.includes("Open the full Pickup desk")],
+  ["admin does not post incomplete pickup payloads", adminPickupPage.includes("EmployeePickupDesk") && adminPickupForm.includes("/v1/pickup-candidates?") && adminPickupForm.includes("buildEmployeePickupPayload") && adminPickupPayload.includes('selection_mode:"manifested"') && adminPickupPayload.includes("client_id:clientId") && adminPickupPayload.includes("shipment_ids:selected") && !adminPickupPayload.includes("awb_number:")],
   ["provider webhook persists accepted pickup date and slot", source.includes("requested_date = COALESCE(?, requested_date)") && source.includes("requestedTimeSlot")],
   ["past linked pickups become provider-pending without a scan", source.includes("pastDateWithoutProviderScan") && source.includes("Pickup date passed; Delhivery has not reported a pickup scan") && source.includes("? 'provider_pending'")],
   ["manifested shipments are grouped by consignor pickup", source.includes("ensureManifestPickupGroup") && source.includes("pickup_request_shipments") && groupingMigration.includes("CREATE TABLE IF NOT EXISTS pickup_request_shipments")],

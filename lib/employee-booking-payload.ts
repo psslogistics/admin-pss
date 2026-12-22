@@ -31,8 +31,9 @@ export function validateEmployeeBooking(b: EmployeeBookingInput): string | null 
   if (!count || !positive(b.weight) || Number(b.weight) > 100000 || !positive(b.value)) return "Enter valid shipment weight, value and 1–10,000 whole boxes.";
   const required = b.dimensionMode === "same" ? 1 : count;
   if (b.dimensions.length !== required || b.dimensions.some(d => !positive(d.length) || !positive(d.width) || !positive(d.height))) return "Enter positive dimensions for every box.";
-  if (!b.invoices.length || b.invoices.some(f => !bookingDocumentType(f) || !f.size || f.size > maxFile || f.name.length > 200) || b.invoices.reduce((n,f)=>n+f.size,0) > 2 * maxFile) return "Upload valid PDF, JPG or PNG invoices, up to 10 MB each and 20 MB total.";
+  if (!b.invoices.length || b.invoices.length > 20 || b.invoices.some(f => !bookingDocumentType(f) || !f.size || f.size > maxFile || f.name.length > 200) || b.invoices.reduce((n,f)=>n+f.size,0) > 2 * maxFile) return "Upload 1–20 valid PDF, JPG or PNG invoices, up to 10 MB each and 20 MB total.";
   if (Number(b.value) >= 50000 && (!/^\d{12}$/.test(b.ewayNumber.trim()) || !b.ewayDocument || !bookingDocumentType(b.ewayDocument) || !b.ewayDocument.size || b.ewayDocument.size > maxFile || b.ewayDocument.name.length > 200)) return "Shipments valued ₹50,000 or more require a 12-digit E-Way Bill number and valid document.";
+  if (b.invoices.reduce((total,file)=>total+file.size,0) + (Number(b.value)>=50000 ? b.ewayDocument?.size??0 : 0)>23*1024*1024) return "Reduce invoice and E-Way Bill files to 23 MB combined to fit the authenticated shipment request.";
   return null;
 }
 const dimensionsOf = (b: EmployeeBookingInput) => b.dimensions.map(d=>({length:Number(d.length),width:Number(d.width),height:Number(d.height),quantity:b.dimensionMode==="same"?Number(b.pieces):1}));
