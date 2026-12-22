@@ -1,0 +1,65 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { build } from "esbuild";
+
+const entry = new URL("../src/index.ts", import.meta.url);
+const source = await readFile(entry, "utf8");
+const adapters = `
+authenticate = async (req) => ({
+  kind: "user", userId: "fixture-user", clientId: "a", clientIds: new Set(["a"]),
+  system: false, audience: req.headers.get("x-test-audience") || "client",
+  roles: new Set(["client"]), permissions: new Set(["shipments.read"]), scopes: new Set(),
+});
+ensureShipmentInvoiceReferenceSchema = async () => {};
+ensureWalletShipmentLinkSchema = async () => {};
+rateLimited = async () => false;
+`;
+const bundle = await build({stdin:{contents:source+adapters,resolveDir:fileURLToPath(new URL(".",entry)),loader:"ts"},bundle:true,write:false,format:"esm",platform:"node"});
+const {default:worker} = await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
+
+test("Client register searches older pages and literal references without leaving its tenant", async () => {
+  const sql = new DatabaseSync(":memory:");
+  sql.exec(`
+    CREATE TABLE shipments(id PRIMARY KEY, client_id, pss_reference, order_id, invoice_reference, tracking_number, lr_number, master_awb, box_awbs_json, provider_reference, provider_booking_id, provider_pickup_id, provider_sync_status, status, provider, origin, destination, origin_address_json, destination_address_json, consignee, total_weight_kg, weight_override_kg, weight_source, weight_updated_at, pieces, edd, delivered_at, created_at, updated_at, dimensions_json, provider_booking_payload_json, is_test);
+    CREATE TABLE pickup_requests(id PRIMARY KEY, shipment_id, client_id, provider_reference, is_test, created_at);
+    CREATE TABLE shipment_documents(id PRIMARY KEY, shipment_id, client_id, original_filename, created_at);
+  `);
+  const insert = sql.prepare("INSERT INTO shipments (id,client_id,pss_reference,order_id,invoice_reference,box_awbs_json,provider_booking_id,provider_pickup_id,status,origin,origin_address_json,destination_address_json,created_at,provider_booking_payload_json,is_test) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+  for(let i=0;i<56;i++) insert.run("item-"+String(i).padStart(2,"0"),"a","PSS-REF-"+i,"ORDER-"+i,i===0?"invoice-100%_'xyz":null,i===0?'["BOX-WAYBILL-0"]':null,i===0?"booking-only":null,i===0?"pickup-only":null,"booked","Test City",i===0?'{"name":"Fixture Consignor"}':null,i===0?'{"name":"Fixture Consignee"}':null,"2026-12-"+String(i<28?i+1:i-27).padStart(2,"0")+" "+(i<28?"00":"12")+":00:00",i===0?'{"invoice_number":"old","secrets":"not-for-return"}':"malformed",0);
+  // Make the only matching real row older than the fifty-row first page.
+  sql.exec(`UPDATE shipments SET created_at='2026-11-01' WHERE id='item-00';
+    INSERT INTO shipments(id,client_id,pss_reference,status,created_at,is_test) VALUES ('other','b','PSS-REF-0','booked','2026-12-20',0),('test','a','PSS-REF-0','booked','2026-12-20',1);
+    INSERT INTO pickup_requests VALUES ('right','item-00','a','PUR-unique',0,'2026-11-01'),('foreign','item-00','b','FOREIGN-PUR',0,'2026-12-20'),('hidden','item-00','a','HIDDEN-PUR',1,'2026-12-21');
+    INSERT INTO shipment_documents VALUES ('pod','item-00','a','delhivery-pod-item-00.pdf','2026-11-01'),('foreign-pod','item-00','b','delhivery-pod-item-00.pdf','2026-12-21');`);
+  const prep=(query,args=[])=>({bind:(...params)=>prep(query,params),all:()=>({results:sql.prepare(query).all(...args)}),first:()=>sql.prepare(query).get(...args)});
+  async function get(params, audience = "client") {
+    const response = await worker.fetch(new Request("https://fixture.test/v1/shipments?"+new URLSearchParams(params),{headers:{"x-test-audience":audience}}),{DB:{prepare:prep},ENVIRONMENT:"staging"},{waitUntil(){}});
+    return {status:response.status, body:await response.json()};
+  }
+  const page=await get({view:"client_register",status:"booked"});
+  assert.equal(page.status,200,JSON.stringify(page.body));
+  assert.equal(page.body.data.length,50);
+  assert.equal(page.body.pagination.total,56);
+  assert.equal(page.body.pagination.has_more,true);
+  const second=await get({view:"client_register",offset:String(page.body.pagination.next_offset)});
+  assert.equal(second.body.data.length,6);
+  assert.equal(second.body.data.at(-1).id,"item-00");
+  for(const term of ["PSS-REF-0","invoice-100%_'xyz","ORDER-0","BOX-WAYBILL-0","booking-only","pickup-only","PUR-unique","Fixture Consignor","Fixture Consignee"]) {
+    const result=await get({view:"client_register",search:term});
+    assert.equal(result.status,200,JSON.stringify(result.body));
+    assert.deepEqual(result.body.data.map(row=>row.id),["item-00"],term);
+    assert.equal(result.body.data[0].pickup_reference,"PUR-unique");
+    assert.equal(result.body.data[0].pod_document_id,"pod");
+    assert.equal(result.body.data[0].invoice_number,"invoice-100%_'xyz");
+    assert.ok(!Object.hasOwn(result.body.data[0],"provider_booking_payload_json"));
+  }
+  for(const term of ["FOREIGN-PUR","HIDDEN-PUR","%_%","not-for-return"]) {
+    assert.equal((await get({view:"client_register",search:term})).body.data.length,0,term);
+  }
+  assert.equal((await get({search:"BOX-WAYBILL-0"})).body.data.length,0);
+  assert.equal((await get({view:"client_register"},"employee")).status,403);
+  sql.close();
+});

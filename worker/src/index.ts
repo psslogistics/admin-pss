@@ -6030,6 +6030,8 @@ const worker = {
 
       if (route === "/shipments" && request.method === "GET") {
         const shipmentView = url.searchParams.get("view") ?? "default";
+        const clientRegister = shipmentView === "client_register";
+        if (clientRegister && (auth.kind !== "user" || auth.audience !== "client")) return error("FORBIDDEN", "Client shipment register requires a client session", 403, id, headers);
         const requiredShipmentScope = shipmentView === "tracking" ? "tracking.read" : "shipments.read";
         if (!hasScope(auth, requiredShipmentScope)) return error("FORBIDDEN", "Shipment read scope required", 403, id, headers);
         const compactShipmentView = url.searchParams.get("view") === "register" || shipmentView === "tracking";
@@ -6039,9 +6041,21 @@ const worker = {
         const searchTerm = String(url.searchParams.get("search") ?? "").trim().slice(0, 120);
         const registerClient = shipmentView === "register" ? String(url.searchParams.get("client_id") ?? "").trim() : "";
         if (registerClient && !canAccessClient(auth, registerClient)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
-        const searchFields = ["s.id", "s.pss_reference", "s.tracking_number", "s.lr_number", "s.master_awb", "s.provider_reference", ...(shipmentView === "register" ? ["s.origin", "s.destination", "s.consignee", "s.invoice_reference", "s.order_id"] : [])];
-        const searchFilter = searchTerm ? `(${searchFields.map(field => `${field} LIKE ?`).join(" OR ")})` : "";
-        const searchBinds = searchTerm ? searchFields.map(() => `%${searchTerm}%`) : [];
+        const clientAddressName = (column: string) => `json_extract(CASE WHEN json_valid(${column}) THEN ${column} END, '$.name')`;
+        const bookingJson = "CASE WHEN json_valid(s.provider_booking_payload_json) THEN s.provider_booking_payload_json END";
+        const bookingReference = (field: string) => `json_extract(${bookingJson}, '$.${field}')`;
+        const clientInvoice = `COALESCE(NULLIF(s.invoice_reference, ''), NULLIF(${bookingReference("invoice_reference")}, ''), NULLIF(${bookingReference("invoice_number")}, ''), NULLIF(${bookingReference("order_id")}, ''), NULLIF(s.order_id, ''))`;
+        const pickupScope = "pr.shipment_id = s.id AND pr.client_id = s.client_id AND COALESCE(pr.is_test, 0) = 0";
+        const searchFields = ["s.id", "s.pss_reference", "s.tracking_number", "s.lr_number", "s.master_awb", "s.provider_reference", ...(shipmentView === "register" || clientRegister ? ["s.origin", "s.destination", "s.consignee", "s.invoice_reference", "s.order_id"] : []), ...(clientRegister ? ["s.provider", "s.box_awbs_json", "s.provider_booking_id", "s.provider_pickup_id", clientInvoice, clientAddressName("s.origin_address_json"), clientAddressName("s.destination_address_json")] : [])];
+        const searchTerms = searchFields.map(field => clientRegister ? `instr(lower(COALESCE(${field}, '')), lower(?)) > 0` : `${field} LIKE ?`);
+        const searchPickupIds = clientRegister ? [...auth.clientIds] : [];
+        if (searchPickupIds.length) searchTerms.push(`(s.client_id, s.id) IN (
+          SELECT pr.client_id, pr.shipment_id FROM pickup_requests pr WHERE pr.client_id IN (${searchPickupIds.map(() => "?").join(",")})
+            AND pr.shipment_id IS NOT NULL AND COALESCE(pr.is_test, 0) = 0
+            AND instr(lower(COALESCE(pr.provider_reference,'')), lower(?)) > 0
+        )`);
+        const searchFilter = searchTerm ? `(${searchTerms.join(" OR ")})` : "";
+        const searchBinds = searchTerm ? [...searchFields.map(() => clientRegister ? searchTerm : `%${searchTerm}%`), ...(searchPickupIds.length ? [...searchPickupIds, searchTerm] : [])] : [];
         const registerClientPredicate = registerClient ? "s.client_id = ?" : "";
         const filterBinds = [...searchBinds, ...(registerClient ? [registerClient] : [])];
         const registerSorts: Record<string, string> = { reference: "COALESCE(s.lr_number,s.master_awb,s.tracking_number,s.provider_reference,s.pss_reference)", booked: "s.created_at", origin: "s.origin", destination: "s.destination", pieces: "s.pieces", weight: "COALESCE(NULLIF(s.weight_override_kg,0),s.total_weight_kg)", eta: "s.edd", status: "s.status" };
@@ -6079,7 +6093,10 @@ const worker = {
          // that original reference even when a legacy order_id was normalized
          // to the provider-generated invoice label.
         const trackingShipmentColumns = "s.id, s.pss_reference, s.order_id, s.invoice_reference, COALESCE(NULLIF(s.invoice_reference, ''), NULLIF(json_extract(s.provider_booking_payload_json, '$.invoice_reference'), ''), NULLIF(json_extract(s.provider_booking_payload_json, '$.invoice_number'), ''), NULLIF(json_extract(s.provider_booking_payload_json, '$.order_id'), ''), NULLIF(s.order_id, '')) AS invoice_number, s.client_id, s.tracking_number, s.lr_number, s.master_awb, s.box_awbs_json, s.provider_reference, s.provider_booking_id, s.provider_pickup_id, s.provider_sync_status, s.status, s.provider, s.origin, s.destination, s.origin_address_json, s.destination_address_json, s.consignee, s.total_weight_kg, s.weight_override_kg, s.weight_source, s.weight_updated_at, s.pieces, s.edd, s.delivered_at, s.created_at, s.updated_at, s.dimensions_json";
-        const selectedShipmentColumns = shipmentView === "tracking" || !internalShipmentView ? trackingShipmentColumns : shipmentColumns;
+        const clientRegisterColumns = `s.id, s.pss_reference, s.order_id, ${clientInvoice} AS invoice_number, s.client_id, s.tracking_number, s.lr_number, s.master_awb, s.box_awbs_json, s.provider_reference, s.provider_booking_id, s.provider_pickup_id, s.provider_sync_status, s.status, s.provider, s.origin, s.destination, s.origin_address_json, s.destination_address_json, s.consignee, s.total_weight_kg, s.weight_override_kg, s.weight_source, s.pieces, s.edd, s.created_at, s.dimensions_json,
+          (SELECT pr.provider_reference FROM pickup_requests pr WHERE ${pickupScope} AND pr.provider_reference IS NOT NULL ORDER BY pr.created_at DESC, pr.id DESC LIMIT 1) AS pickup_reference,
+          (SELECT sd.id FROM shipment_documents sd WHERE sd.shipment_id = s.id AND sd.client_id = s.client_id AND lower(sd.original_filename) LIKE 'delhivery-pod-%' ORDER BY sd.created_at DESC, sd.id DESC LIMIT 1) AS pod_document_id`;
+        const selectedShipmentColumns = clientRegister ? clientRegisterColumns : shipmentView === "tracking" || !internalShipmentView ? trackingShipmentColumns : shipmentColumns;
         const queryLimit = pageSize + 1;
         const shipmentVisibility = testDataVisibilityClause(auth, "s");
         const shipmentVisibilityNoAlias = testDataVisibilityClause(auth);
@@ -6142,7 +6159,7 @@ const worker = {
         const clientNameRowsPromise = !hidesClientTestData(auth) && auth.accessToken && pageClientIds.length
           ? supabaseGet<{ id: string; legal_name: string }>(env, `client_accounts?id=in.(${pageClientIds.map((clientId) => encodeURIComponent(clientId)).join(",")})&select=id,legal_name`, auth.accessToken)
           : Promise.resolve([] as Array<{ id: string; legal_name: string }>);
-        const includeTracking = url.searchParams.get("include_tracking") === "1";
+        const includeTracking = !clientRegister && url.searchParams.get("include_tracking") === "1";
         const shipmentIds = pageResults.map((shipment) => String((shipment as Record<string, unknown>).id));
         const eventsPromise = includeTracking && shipmentIds.length
           ? env.DB.prepare(`SELECT shipment_id, status, location, description, created_by_user_id, event_time FROM (SELECT shipment_id, status, location, description, created_by_user_id, event_time, ROW_NUMBER() OVER (PARTITION BY shipment_id ORDER BY event_time ASC) AS event_number FROM tracking_events WHERE shipment_id IN (${shipmentIds.map(() => "?").join(",")})) WHERE event_number <= 50 ORDER BY shipment_id, event_time ASC`).bind(...shipmentIds).all()
