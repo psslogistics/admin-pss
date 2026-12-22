@@ -5547,9 +5547,22 @@ const worker = {
         const trackingType = url.searchParams.get("trackingType")?.trim() || "VENDOR-AWB";
         if (!awb || awb.length > 128) return error("VALIDATION_ERROR", "A valid AWB is required", 400, id, headers);
         if (trackingType !== "VENDOR-AWB") return error("VALIDATION_ERROR", "trackingType must be VENDOR-AWB", 400, id, headers);
-        const shipment = auth.clientId
-          ? await env.DB.prepare("SELECT id, tracking_number, lr_number, provider_reference, provider_account_id, status, provider, destination, edd, delivered_at FROM shipments WHERE client_id = ? AND (tracking_number = ? OR lr_number = ? OR provider_reference = ?) ORDER BY updated_at DESC LIMIT 1").bind(auth.clientId, awb, awb, awb).first<{ id: string; tracking_number: string | null; lr_number: string | null; provider_reference: string | null; provider_account_id: string | null; status: string | null; provider: string | null; destination: string | null; edd: string | null; delivered_at: string | null }>()
+        type TrackingShipment = { id: string; tracking_number: string | null; lr_number: string | null; master_awb: string | null; provider_reference: string | null; provider_account_id: string | null; status: string | null; provider: string | null; destination: string | null; edd: string | null; delivered_at: string | null };
+        const trackingColumns = "id, tracking_number, lr_number, master_awb, provider_reference, provider_account_id, status, provider, destination, edd, delivered_at";
+        let shipment = auth.clientId
+          ? await env.DB.prepare(`SELECT ${trackingColumns} FROM shipments WHERE client_id = ? AND (tracking_number = ? OR lr_number = ? OR provider_reference = ?) ORDER BY updated_at DESC LIMIT 1`).bind(auth.clientId, awb, awb, awb).first<TrackingShipment>()
           : null;
+        // Master and per-box AWBs are also carrier-issued identifiers, but
+        // resolve them only through this client's own stored booking. Never
+        // use a shared carrier assignment as proof of an unknown AWB's owner.
+        if (!shipment && auth.clientId) {
+          const aliases = await env.DB.prepare(`SELECT ${trackingColumns} FROM shipments WHERE client_id = ? AND (master_awb = ? OR EXISTS (
+            SELECT 1 FROM json_each(CASE WHEN json_valid(box_awbs_json) THEN CASE WHEN json_type(box_awbs_json) = 'array' THEN box_awbs_json ELSE '[]' END ELSE '[]' END) AS box
+            WHERE CASE WHEN box.type IN ('text','integer') THEN CAST(box.value AS TEXT) WHEN box.type = 'object' THEN CAST(json_extract(box.value, '$.awb') AS TEXT) ELSE NULL END = ?
+          )) LIMIT 2`).bind(auth.clientId, awb, awb).all<TrackingShipment>();
+          if (aliases.results.length > 1) return error("TRACKING_REFERENCE_AMBIGUOUS", "More than one shipment matches this reference. Contact PSS support.", 409, id, headers);
+          shipment = aliases.results[0] ?? null;
+        }
         if (!shipment) {
           if (auth.kind === "api") return json({ ok: true, data: { tracking_type: trackingType, awb, found: false, source: "pss", status: "not_found", location: "", description: "No shipment found for this client", event_time: null, provider: "delhivery", events: [] }, request_id: id }, 200, headers);
           const assignedAccounts = await env.DB.prepare(`
@@ -5592,23 +5605,33 @@ const worker = {
         const providerResult = shipment.provider === "delhivery"
           ? await safeProviderRequest(env, "delhivery", "tracking", {
               shipment_id: shipment.id,
-              tracking_number: shipment.tracking_number ?? awb,
-              lr_number: shipment.lr_number ?? awb,
-              provider_reference: shipment.provider_reference ?? awb,
+              tracking_number: shipment.master_awb?.trim() || shipment.tracking_number?.trim() || shipment.provider_reference?.trim() || awb,
+              lr_number: shipment.lr_number?.trim() || undefined,
+              provider_reference: shipment.provider_reference?.trim() || undefined,
               provider_account_id: shipment.provider_account_id ?? undefined,
             }, id, auth.clientId, undefined, 5000)
           : { enabled: false, status: "not_requested" as const };
         const events = await env.DB.prepare("SELECT status, location, description, created_by_user_id, event_time FROM tracking_events WHERE shipment_id = ? ORDER BY event_time ASC").bind(shipment.id).all<{ status: string; location: string | null; description: string | null; created_by_user_id: string | null; event_time: string | null }>();
-        const latest = events.results.at(-1);
-        const liveTracking = (providerResult as { tracking?: { status?: string; location?: string; description?: string; event_time?: string | null } }).tracking;
+        const latest = events.results.findLast(event => Boolean(event.status?.trim()));
+        const liveTracking = providerResult.status === "accepted" ? (providerResult as { tracking?: { status?: string; location?: string; description?: string; event_time?: string | null } }).tracking : undefined;
+        const storedStatus = shipment.status?.trim() || "";
+        const liveStatus = liveTracking?.status?.trim() || "";
+        const reportedStatus = liveStatus && liveStatus !== "unknown" ? liveStatus : latest?.status?.trim() || storedStatus || "unknown";
+        // The provider persistence layer already refuses backward transitions.
+        // Apply the same rule to this response so a stale/blank provider scan
+        // cannot hide a confirmed delivery or return status in the FMS report.
+        const knownStoredStatus = ["booked", "picked_up", "in_transit", "out_for_delivery", "delivered", "rto", "cancelled", "exception"].includes(storedStatus);
+        const status = knownStoredStatus && !validProviderShipmentTransition(storedStatus, reportedStatus) ? storedStatus : reportedStatus;
+        const matchingEvent = events.results.findLast(event => event.status?.trim() === status);
+        const currentEvent = liveStatus === status ? liveTracking : matchingEvent;
         return json({ ok: true, data: {
           tracking_type: trackingType,
           awb,
           found: true,
-          status: liveTracking?.status ?? latest?.status ?? shipment.status ?? "unknown",
-          location: liveTracking?.location ?? latest?.location ?? shipment.destination ?? "",
-          description: liveTracking?.description ?? latest?.description ?? "",
-          event_time: liveTracking?.event_time ?? latest?.event_time ?? shipment.delivered_at ?? null,
+          status,
+          location: currentEvent?.location ?? shipment.destination ?? "",
+          description: currentEvent?.description ?? "",
+          event_time: currentEvent?.event_time ?? (status === "delivered" ? shipment.delivered_at : null) ?? null,
           provider: shipment.provider ?? "delhivery",
           provider_status: providerResult.status,
           events: events.results.map((event) => ({ ...event, source: event.created_by_user_id })),

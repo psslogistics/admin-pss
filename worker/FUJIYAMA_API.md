@@ -35,11 +35,13 @@ shipment or wallet charge is created.
 Tracking is read-only. PSS resolves the shipment within Fujiyama's tenant,
 refreshes the assigned Delhivery account through the PSS Worker, persists any
 normalized provider event, and returns the combined PSS history. Delhivery
-credentials are never exposed to Fujiyama. A request for an unknown AWB
-first checks the client's active Delhivery accounts directly; if Delhivery
-returns a normalized result, it is returned with `source: "delhivery"` without
-creating a PSS shipment. If neither PSS nor Delhivery finds it, the endpoint
-returns HTTP 200 with `found: false` and an empty `events` array.
+credentials are never exposed to Fujiyama. An API key resolves exactly a stored
+tracking number, LR, provider reference, master AWB, or box AWB belonging to
+its own client. An unknown reference returns HTTP 200 with `found: false` and
+an empty `events` array; shared carrier accounts do not prove ownership of an
+unregistered shipment. New master/box aliases matching more than one booking
+return HTTP 409. A confirmed stored delivery or return is retained even if a
+later provider response is empty or contains an earlier status.
 
 ```bash
 curl --fail-with-body --request GET \

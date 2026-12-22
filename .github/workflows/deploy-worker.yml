@@ -34,7 +34,7 @@ jobs:
           node --test worker/tools/client-label-permission.test.mjs
           npm run test:label-permissions
       - name: Verify Fujiyama docket and document refresh
-        run: node --experimental-strip-types --test worker/tools/fujiyama-same-poll.test.mjs
+        run: node --experimental-strip-types --test worker/tools/fujiyama-same-poll.test.mjs worker/tools/fujiyama-tracking-reference.test.mjs
       - name: Verify report scope and delay parity
         run: node --experimental-strip-types --test worker/tools/employee-report-filter.test.mjs worker/tools/report-delay-parity.test.mjs
       - name: Verify Delhivery margin cost references
