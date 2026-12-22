@@ -9,6 +9,7 @@ import { ticketUpdatePermissions } from "./ticket-update-policy";
 import { canPerformTicketAction } from "./ticket-access-policy";
 import { TICKET_ATTENTION_SQL } from "./ticket-attention";
 import { OVERDUE_TICKET_SWEEP_SQL } from "./ticket-sla";
+import { observeScheduledJob, readScheduledJobs } from "./scheduled-job-status";
 import { isExplicitKycTestOrganization, isKycTestModeEnabled } from "./kyc-test-identity";
 import { providerAmountForBookingResult } from "./provider-cost-amount";
 import { activitySnapshotPair } from "./activity-snapshots";
@@ -9552,6 +9553,11 @@ const worker = {
         if (!hasScope(auth, "api_keys.manage")) return error("FORBIDDEN", "API key management permission required", 403, id, headers); const key = await env.DB.prepare("SELECT id, client_id FROM api_keys WHERE id = ? LIMIT 1").bind(apiKeyMatch[1]).first<{ id: string; client_id: string }>(); if (!key || !canAccessClient(auth, key.client_id)) return error("NOT_FOUND", "API key not found", 404, id, headers); const payload = await bodyJson(request); if (payload.status !== "revoked") return error("VALIDATION_ERROR", "Only revocation is supported", 400, id, headers); const requestHash = await payloadFingerprint(payload); const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers); const endpoint = `PATCH /v1/api-keys/${key.id}`; const existing = await idempotentResponse(env, idempotencyKey, key.client_id, endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } }); await env.DB.prepare("UPDATE api_keys SET status = 'revoked', revoked_at = CURRENT_TIMESTAMP WHERE id = ?").bind(key.id).run(); await env.DB.prepare("INSERT INTO api_key_events (id, api_key_id, client_id, event_type, actor_user_id, request_id) VALUES (?, ?, ?, 'revoked', ?, ?)").bind(crypto.randomUUID(), key.id, key.client_id, auth.userId ?? null, id).run(); const serialized = JSON.stringify({ ok: true, data: { id: key.id, status: "revoked" }, request_id: id }); await saveIdempotent(env, idempotencyKey, key.client_id, endpoint, 200, serialized, requestHash); return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
       }
 
+      if (route === "/ops/scheduled-jobs" && request.method === "GET") {
+        if (!auth.system || auth.kind !== "user") return error("FORBIDDEN", "Organization administrator required", 403, id, headers);
+        try { return json({ ok: true, data: { jobs: await readScheduledJobs(env.DB) } }, 200, headers); }
+        catch { return error("JOB_STATUS_UNAVAILABLE", "Scheduled job status is temporarily unavailable", 503, id, headers); }
+      }
       const masterRecordRoute = route.match(/^\/master-records(?:\/([^/]+))?$/);
       if (masterRecordRoute) {
         if (!hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Master administrator role required", 403, id, headers);
@@ -9565,7 +9571,7 @@ const worker = {
           const rows = auth.system
             ? await env.DB.prepare(`SELECT * FROM master_records WHERE kind IN (${kindPlaceholders}) ORDER BY updated_at DESC LIMIT 1200`).bind(...requestedKinds).all()
             : auth.clientIds.size
-              ? await env.DB.prepare(`SELECT * FROM master_records WHERE kind IN (${kindPlaceholders}) AND (client_id IS NULL OR client_id IN (${[...auth.clientIds].map(() => "?").join(",")})) ORDER BY updated_at DESC LIMIT 1200`).bind(...requestedKinds, ...auth.clientIds).all()
+              ? await env.DB.prepare(`SELECT * FROM master_records WHERE kind IN (${kindPlaceholders}) AND client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) ORDER BY updated_at DESC LIMIT 1200`).bind(...requestedKinds, ...auth.clientIds).all()
               : { results: [] };
           return json({ ok: true, data: rows.results }, 200, headers);
         }
@@ -9581,7 +9587,8 @@ const worker = {
           if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
           const recordId = typeof payload.id === "string" && /^[A-Za-z0-9._:-]{1,160}$/.test(payload.id) ? payload.id : crypto.randomUUID(); const detail = String(payload.detail ?? ""); const status = String(payload.status ?? "pending"); const meta = String(payload.meta ?? "");
           const recordPayload = payload.payload && typeof payload.payload === "object" ? payload.payload : {};
-          await env.DB.prepare("INSERT INTO master_records (id, kind, client_id, title, detail, status, meta, payload_json, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, client_id = excluded.client_id, title = excluded.title, detail = excluded.detail, status = excluded.status, meta = excluded.meta, payload_json = excluded.payload_json, updated_at = CURRENT_TIMESTAMP").bind(recordId, kind, clientId, title, detail, status, meta, JSON.stringify(recordPayload), auth.userId ?? `api:${clientId ?? "system"}`).run();
+          const savedRecord = await env.DB.prepare("INSERT INTO master_records (id, kind, client_id, title, detail, status, meta, payload_json, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, client_id = excluded.client_id, title = excluded.title, detail = excluded.detail, status = excluded.status, meta = excluded.meta, payload_json = excluded.payload_json, updated_at = CURRENT_TIMESTAMP WHERE ? = 1 OR (master_records.client_id IS excluded.client_id AND master_records.kind = excluded.kind)").bind(recordId, kind, clientId, title, detail, status, meta, JSON.stringify(recordPayload), auth.userId ?? `api:${clientId ?? "system"}`, auth.system ? 1 : 0).run();
+          if (savedRecord.meta?.changes !== 1) return error("NOT_FOUND", "Master record not found", 404, id, headers);
           await audit(env, ctx, auth, id, "master_record.saved", "master_record", recordId, { client_id: clientId, kind });
           const serialized = JSON.stringify({ ok: true, data: { id: recordId, kind, client_id: clientId, title, detail, status, meta, payload: recordPayload }, request_id: id });
           await saveIdempotent(env, idempotencyKey, idempotencyClient, "POST /v1/master-records", 200, serialized, requestHash);
@@ -9595,7 +9602,8 @@ const worker = {
           const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
           const idempotencyClient = current.client_id ?? auth.clientId ?? "system"; const endpoint = `PATCH /v1/master-records/${current.id}`; const existing = await idempotentResponse(env, idempotencyKey, idempotencyClient, endpoint, requestHash);
           if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
-          await env.DB.prepare(`UPDATE master_records SET ${field} = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).bind(String(payload[field]), current.id).run();
+          const updatedRecord = await env.DB.prepare(`UPDATE master_records SET ${field} = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id IS ? AND kind = ?`).bind(String(payload[field]), current.id, current.client_id, current.kind).run();
+          if (updatedRecord.meta?.changes !== 1) return error("NOT_FOUND", "Master record not found", 404, id, headers);
           await audit(env, ctx, auth, id, "master_record.updated", "master_record", current.id, { client_id: current.client_id, kind: current.kind, field });
           const serialized = JSON.stringify({ ok: true, data: { id: current.id, [field]: String(payload[field]) }, request_id: id }); await saveIdempotent(env, idempotencyKey, idempotencyClient, endpoint, 200, serialized, requestHash);
           return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
@@ -9611,11 +9619,11 @@ const worker = {
     }
   },
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(env.DB.prepare(OVERDUE_TICKET_SWEEP_SQL).run().catch((cause) => {
+    ctx.waitUntil(observeScheduledJob(env.DB, "support_sla", controller.scheduledTime, () => env.DB.prepare(OVERDUE_TICKET_SWEEP_SQL).run()).catch((cause) => {
       console.error("Scheduled support SLA sweep failed", cause);
       throw cause;
     }));
-    ctx.waitUntil((async () => {
+    ctx.waitUntil(observeScheduledJob(env.DB, "shipment_maintenance", controller.scheduledTime, async () => {
       await ensureShipmentInvoiceReferenceSchema(env);
       await ensureWalletShipmentLinkSchema(env);
       await retryPendingDelhiveryBookings(env, controller.cron);
@@ -9625,7 +9633,7 @@ const worker = {
       await refreshDelhiveryShipments(env, controller.cron);
       await refreshDelhiveryPickupStatuses(env, controller.cron);
       await reconcileShipmentLinkedPickupStatuses(env, controller.cron);
-    })().catch((cause) => {
+    }).catch((cause) => {
       console.error("Scheduled shipment maintenance failed", cause);
       throw cause;
     }));

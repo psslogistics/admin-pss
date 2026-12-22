@@ -49,6 +49,6 @@ test("SLA sweep is indexed, bounded, and leaves excess for the next scheduled ru
 });
 
 test("Worker runs the SLA sweep independently on schedule, not on a ticket read", () => {
-  assert.match(source, /async scheduled\([\s\S]{0,300}ctx\.waitUntil\(env\.DB\.prepare\(OVERDUE_TICKET_SWEEP_SQL\)\.run\(\)/);
+  assert.match(source, /async scheduled\([\s\S]{0,300}ctx\.waitUntil\(observeScheduledJob\(env\.DB, "support_sla", controller\.scheduledTime, \(\) => env\.DB\.prepare\(OVERDUE_TICKET_SWEEP_SQL\)\.run\(\)/);
   assert.equal((source.match(/prepare\(OVERDUE_TICKET_SWEEP_SQL\)/g) ?? []).length, 1);
 });

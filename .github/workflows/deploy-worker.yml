@@ -39,6 +39,8 @@ jobs:
         run: node --experimental-strip-types --test worker/tools/employee-report-filter.test.mjs worker/tools/report-delay-parity.test.mjs
       - name: Verify Delhivery margin cost references
         run: npm run test:margin-sync
+      - name: Verify job telemetry and Master record isolation
+        run: node --experimental-strip-types --test worker/tools/scheduled-job-status.test.mjs worker/tools/ticket-sla-sweep.test.mjs
       - name: Repair known invoice-reference migration drift
         run: >-
           npx wrangler d1 execute psslogisticsdatabase --remote

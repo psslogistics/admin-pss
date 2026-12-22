@@ -525,3 +525,15 @@ CREATE INDEX IF NOT EXISTS idx_weight_client_status ON weight_reconciliations(cl
 CREATE INDEX IF NOT EXISTS idx_weight_reconciliations_shipment_client ON weight_reconciliations(shipment_id, client_id);
 CREATE INDEX IF NOT EXISTS idx_master_records_kind_updated ON master_records(kind, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_master_records_client_kind ON master_records(client_id, kind, updated_at DESC);
+-- Bounded operational telemetry: one row per independent scheduled job.
+CREATE TABLE IF NOT EXISTS scheduled_job_status (
+  job_key TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  scheduled_at INTEGER NOT NULL,
+  last_started_at TEXT NOT NULL,
+  last_finished_at TEXT,
+  last_status TEXT NOT NULL CHECK (last_status IN ('running','succeeded','failed')),
+  run_count INTEGER NOT NULL DEFAULT 0,
+  success_count INTEGER NOT NULL DEFAULT 0,
+  failure_count INTEGER NOT NULL DEFAULT 0
+);
