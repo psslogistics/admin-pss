@@ -1,13 +1,13 @@
 // Shared transformations used by the authenticated employee workspace.
 export function summaryCollectionsForPath(pathname: string) {
   if (pathname === "/dashboard") return "shipments,tickets,notifications,tasks,activity,preferences";
-  if (pathname.startsWith("/dashboard/myClients")) return "shipments,tickets,notifications";
-  if (pathname.startsWith("/dashboard/shipments") || pathname.startsWith("/dashboard/tracking")) return "shipments,notifications";
-  if (pathname.startsWith("/dashboard/support")) return "tickets,notifications";
-  if (pathname.startsWith("/dashboard/myTasks")) return "tasks,notifications";
-  if (pathname.startsWith("/dashboard/myActivity")) return "activity,notifications";
+  if (pathname.startsWith("/dashboard/myClients")) return "shipments,tickets,notifications,preferences";
+  if (pathname.startsWith("/dashboard/shipments") || pathname.startsWith("/dashboard/tracking")) return "shipments,notifications,preferences";
+  if (pathname.startsWith("/dashboard/support")) return "tickets,notifications,preferences";
+  if (pathname.startsWith("/dashboard/myTasks")) return "tasks,notifications,preferences";
+  if (pathname.startsWith("/dashboard/myActivity")) return "activity,notifications,preferences";
   if (pathname.startsWith("/dashboard/settings")) return "preferences,notifications";
-  return "notifications";
+  return "notifications,preferences";
 }
 export function ticketStatus(value: unknown): "Open" | "In progress" | "Waiting" | "Resolved" | "Closed" | "Escalated" {
   const normalized = String(value ?? "").toLowerCase().replaceAll(" ", "_");

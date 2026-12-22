@@ -7,7 +7,7 @@ import { build } from "esbuild";
 import { summaryCollectionsForPath, ticketStatus, ticketPriority, ticketSla, dueDateInput, recordedShipmentWeight, validScheduleTimezone } from "../../lib/employee-workspace-state.ts";
 
 test("each route requests its actual operational collections, including settings and client detail tickets", () => {
-  assert.equal(summaryCollectionsForPath("/dashboard/reports"), "notifications");
+  assert.equal(summaryCollectionsForPath("/dashboard/reports"), "notifications,preferences");
   assert.match(summaryCollectionsForPath("/dashboard/support"), /tickets/);
   assert.match(summaryCollectionsForPath("/dashboard/myTasks"), /tasks/);
   assert.match(summaryCollectionsForPath("/dashboard/settings"), /preferences/);
