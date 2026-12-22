@@ -30,10 +30,10 @@ export async function POST(request: Request) {
   const timezone = validScheduleTimezone(payload.timezone) ? payload.timezone : null;
   const recipientEmail = emailReportRecipient(payload.delivery, payload.recipientEmail);
   const clientId = typeof payload.clientId === "string" && payload.clientId.trim() ? payload.clientId.trim() : undefined;
-  if ((payload.clientId !== undefined && typeof payload.clientId !== "string") || !report || !frequency || !time || !timezone || !recipientEmail) {
+  if (!clientId || !report || !frequency || !time || !timezone || !recipientEmail) {
     return errorResponse(400, "REPORT_SCHEDULE_PAYLOAD_INVALID", "Choose a shipment report, frequency, time, timezone, and one valid email recipient. Email is the only automated report delivery method.");
   }
-  if (!actor.assignedClientIds.length || (clientId && !actor.assignedClientIds.includes(clientId))) return errorResponse(403, "REPORT_SCHEDULE_CLIENT_SCOPE_DENIED", "This client is outside your assigned scope.");
+  if (!actor.assignedClientIds.includes(clientId) || !actor.permissions.includes("admin.reports.view") || !actor.permissions.includes("admin.reports.export")) return errorResponse(403, "REPORT_SCHEDULE_CLIENT_SCOPE_DENIED", "This client is outside your assigned scope.");
 
-  return NextResponse.json({ ok: true, dryRun: true, scheduleCreated: false, externalDeliveryStarted: false, validated: { report, frequency, time, timezone, delivery: "email", recipientEmail, clientId: clientId ?? "all-assigned-clients" }, message: "Schedule validated. No recurring job, email, or external delivery was created." });
+  return NextResponse.json({ ok: true, dryRun: true, scheduleCreated: false, externalDeliveryStarted: false, validated: { report, frequency, time, timezone, delivery: "email", recipientEmail, clientId }, message: "Schedule syntax validated only. This does not approve the recipient or create a recurring job; use the Email schedules panel." });
 }

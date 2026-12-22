@@ -18,6 +18,7 @@ import { financeStatusTransition } from "./finance-status-transition";
 import { effectiveShipmentWeightKg, findProviderWeight, type ProviderWeightSnapshot } from "./provider-weight";
 import { providerTestDouble } from "./provider-test-double";
 import { readCloudflareD1Usage } from "./cloudflare-usage";
+import { handleReportEmailSchedules, runReportEmailSchedules, type ReportEmailEnvironment } from "./report-email-scheduler";
 
 // Reports use the existing Employee report's UTC calendar-date convention.
 // One expression serves summary, CSV and client preview/PDF, preventing
@@ -31,6 +32,10 @@ type DelhiveryTokenCache = {
 };
 
 export interface Env extends Omit<Cloudflare.Env, "SUPABASE_PUBLISHABLE_KEY" | "SUPABASE_SERVICE_ROLE_KEY" | "API_KEY_PEPPER" | "DELHIVERY_API_TOKEN" | "DELHIVERY_B2B_API_BASE_URL" | "DELHIVERY_WEBHOOK_SECRET" | "DELHIVERY_TOKEN_CACHE" | "EKART_API_KEY" | "EKART_API_SECRET" | "EKART_WEBHOOK_SECRET" | "EKART_ENABLE_PROVIDER_CALLS" | "TRACKON_API_BASE_URL" | "TRACKON_CREDENTIALS_JSON" | "TRACKON_WEBHOOK_SECRET" | "TRACKON_BOOKING_URL" | "TRACKON_TRACKING_URL" | "TRACKON_LABEL_URL" | "TRACKON_ENABLE_SHIPMENT_CREATION" | "TRACKON_ENABLE_PICKUP_CREATION" | "XPRESSBEES_API_BASE_URL" | "XPRESSBEES_CREDENTIALS_JSON" | "XPRESSBEES_ENABLE_SHIPMENT_CREATION" | "XPRESSBEES_ENABLE_PICKUP_CREATION" | "RIVIGO_API_BASE_URL" | "RIVIGO_AUTH_URL" | "RIVIGO_TRACKING_URL" | "RIVIGO_CREDENTIALS_JSON" | "RIVIGO_ENABLE_PROVIDER_CALLS" | "CLOUDFLARE_ACCOUNT_ID" | "CLOUDFLARE_API_TOKEN" | "CLOUDFLARE_D1_DATABASE_ID"> {
+  REPORT_EMAIL_ENABLED?: string;
+  REPORT_EMAIL_SENDER?: string;
+  REPORT_EMAIL_APPROVED_RECIPIENTS_JSON?: string;
+  REPORT_EMAIL?: ReportEmailEnvironment["REPORT_EMAIL"];
   FUJIYAMA_ENABLE_DELIVERY_CHALLAN?: string;
   CREDIT_RECEIPT_RECONCILIATION_ENABLED?: string;
   SUPABASE_PUBLISHABLE_KEY: string;
@@ -7721,6 +7726,10 @@ const worker = {
         return json({ ok: true, data, request_id: id }, 200, headers);
       }
 
+      if (route === "/report-email-schedules" || /^\/report-email-schedules\/[^/]+$/.test(route)) {
+        return await handleReportEmailSchedules(request, route, env, auth, id, headers, async (action, recordId, details) => audit(env, ctx, auth, id, action, "report_email_schedule", recordId, details));
+      }
+
       if (route === "/reports/shipments" && request.method === "GET") {
         if (!hasScope(auth, "reports.read")) return error("FORBIDDEN", "Report read scope required", 403, id, headers);
         const exportRequested = url.searchParams.get("format") === "csv";
@@ -9907,6 +9916,7 @@ const worker = {
       console.error("Scheduled shipment maintenance failed", cause);
       throw cause;
     }));
+    ctx.waitUntil(observeScheduledJob(env.DB, "report_email_dispatch", controller.scheduledTime, () => runReportEmailSchedules(env, controller.scheduledTime)).catch(() => { console.error("Scheduled report email dispatcher failed; inspect the occurrence ledger"); throw new Error("REPORT_EMAIL_DISPATCH_FAILED"); }));
   },
 };
 

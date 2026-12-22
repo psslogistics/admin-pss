@@ -15,7 +15,7 @@ function fixture(t) {
 test("registry is honest before first run; records actual successful and failed jobs",async t=>{
   const {db}=fixture(t);
   const initial=await readScheduledJobs(db);
-  assert.equal(initial.length,2); assert.equal(initial[0].last_status,null); assert.equal(initial[0].run_count,0);
+  assert.equal(initial.length,3); assert.equal(initial[0].last_status,null); assert.equal(initial[0].run_count,0);
   let ran=0;
   assert.equal(await observeScheduledJob(db,"support_sla",1,async()=>{ran++;return 7}),7);
   await assert.rejects(observeScheduledJob(db,"support_sla",2,async()=>{ran++;throw Error("private error")}),/private error/);
@@ -83,19 +83,20 @@ test("actual Worker cannot read globals or overwrite foreign master records",asy
 test("actual Worker scheduled hook leaves SLA and shipment jobs independent",async t=>{
  const {db,sql}=fixture(t);
  sql.exec(readFileSync(new URL("../schema.sql",import.meta.url),"utf8"));
+ sql.exec(readFileSync(new URL("../migrations/202612220003_report_email_schedules.sql",import.meta.url),"utf8"));
  sql.prepare("INSERT INTO support_tickets(id,client_id,title,description,status,escalation_state,sla_due_at,created_by_user_id) VALUES ('sla','synthetic','test','test','open','normal','2020-01-01','qa')").run();
  const stages=[],waits=[];
  await worker.scheduled({scheduledTime:1,cron:"*/5 * * * *"},{DB:db,stage(name){stages.push(name);if(name==="billing"){const e=Error("synthetic stage failure");e.stack="synthetic stage failure";throw e;}}},{waitUntil(p){waits.push(p);}});
  const results=await Promise.allSettled(waits);
- assert.deepEqual(results.map(r=>r.status),["fulfilled","rejected"]);
+ assert.deepEqual(results.map(r=>r.status),["fulfilled","rejected","fulfilled"]);
  assert.deepEqual(stages,["retry","references","billing"]);
  assert.equal(sql.prepare("SELECT escalation_state FROM support_tickets WHERE id='sla'").get().escalation_state,"overdue");
- assert.deepEqual((await readScheduledJobs(db)).map(r=>r.last_status),["succeeded","failed"]);
+ assert.deepEqual((await readScheduledJobs(db)).map(r=>r.last_status),["succeeded","failed","succeeded"]);
  const next=[];
  await worker.scheduled({scheduledTime:2,cron:"*/5 * * * *"},{DB:db,stage(name){next.push(name);}},{waitUntil(p){waits.push(p);}});
- await Promise.all(waits.slice(2));
+ await Promise.all(waits.slice(3));
  assert.deepEqual(next,["retry","references","billing","weights","tracking","pickup","pickup-links"]);
- assert.deepEqual((await readScheduledJobs(db)).map(r=>r.last_status),["succeeded","succeeded"]);
+ assert.deepEqual((await readScheduledJobs(db)).map(r=>r.last_status),["succeeded","succeeded","succeeded"]);
 });
 
 test("disabled configuration draft validation is enforced at the actual Worker API",async t=>{

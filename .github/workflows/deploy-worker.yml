@@ -43,6 +43,8 @@ jobs:
         env:
           PSS_WORKER_ONLY: "1"
         run: node --experimental-strip-types --test worker/tools/scheduled-job-status.test.mjs worker/tools/ticket-sla-sweep.test.mjs worker/tools/employee-workspace-completion.test.mjs worker/tools/employee-task-pagination.test.mjs worker/tools/email-only-report-schedule.test.mjs worker/tools/internal-pickup-workflow.test.mjs worker/tools/employee-credit-operations.test.mjs worker/tools/booking-oda-invoice.test.mjs
+      - name: Verify recurring email report scope and occurrence deduplication
+        run: node --experimental-strip-types --test worker/tools/report-email-scheduler.test.mjs
       - name: Repair known invoice-reference migration drift
         run: >-
           npx wrangler d1 execute psslogisticsdatabase --remote
