@@ -5915,7 +5915,7 @@ const worker = {
       if (providerPolicyMatch && request.method === "PUT") {
         if (auth.kind !== "user" || !auth.userId || (!auth.system && (auth.revokedPermissions?.has("integrations.manage") || auth.revokedPermissions?.has("admin.integrations.manage"))) || !hasScope(auth, "provider_accounts.manage") || !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Provider account policy management permission required", 403, id, headers);
         const account = await env.DB.prepare("SELECT id, provider, client_id, status FROM provider_accounts WHERE id = ? LIMIT 1").bind(providerPolicyMatch[1]).first<{ id: string; provider: CourierProvider; client_id: string | null; status: string }>();
-        if (!account || account.status !== "active") return error("NOT_FOUND", "Active provider account not found", 404, id, headers);
+        if (!account || account.status !== "active" || (!auth.system && account.client_id && !canAccessClient(auth, account.client_id))) return error("NOT_FOUND", "Active provider account not found", 404, id, headers);
         const payload = await bodyJson(request, 32 * 1024 * 1024);
         const clientId = typeof payload.client_id === "string" ? payload.client_id.trim() : "";
         const enabled = payload.enabled === undefined ? true : payload.enabled;

@@ -102,6 +102,8 @@ test("provider account HTTP authorization, readiness, credential binding, and at
     assert.equal((await patch("global",{status:"disabled"},"master")).status,200);
     assert.equal((await patch("global",{status:"active"},"master")).status,200);
     assert.equal((await policy("foreign",{client_id:"client-a",enabled:true})).status,404);
+    assert.equal((await policy("foreign",{})).status,404);
+    assert.equal((await policy("nonexistent",{})).status,404);
     assert.equal((await policy("global",{client_id:"client-b",enabled:true})).status,403);
     const pol=await policy("global",{client_id:"client-a",enabled:true},"admin","policy-1");assert.equal(pol.status,200,JSON.stringify(pol));assert.equal((await policy("global",{client_id:"client-a",enabled:true},"admin","policy-1")).body.request_id,pol.body.request_id);
     assert.equal((await policy("global",{client_id:"client-a",enabled:false},"admin","policy-1")).status,409);
