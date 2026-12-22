@@ -9382,8 +9382,18 @@ const worker = {
       }
       if (route === "/tasks" && request.method === "GET") {
         if (!hasScope(auth, "tasks.read")) return error("FORBIDDEN", "Task read scope required", 403, id, headers);
-        const rows = auth.system ? await env.DB.prepare("SELECT * FROM tasks ORDER BY due_at ASC LIMIT 100").all() : auth.clientIds.size ? await env.DB.prepare(`SELECT * FROM tasks WHERE client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) OR (client_id IS NULL AND assigned_to_user_id = ?) ORDER BY due_at ASC LIMIT 100`).bind(...auth.clientIds, auth.userId ?? "").all() : auth.userId ? await env.DB.prepare("SELECT * FROM tasks WHERE client_id IS NULL AND assigned_to_user_id = ? ORDER BY due_at ASC LIMIT 100").bind(auth.userId).all() : { results: [] };
-        return json({ ok: true, data: rows.results }, 200, headers);
+        const paginated = url.searchParams.has("limit") || url.searchParams.has("offset");
+        const limitText = url.searchParams.get("limit") ?? "100";
+        const offsetText = url.searchParams.get("offset") ?? "0";
+        const limit = Number(limitText), offset = Number(offsetText);
+        if (paginated && (!/^\d+$/.test(limitText) || !/^\d+$/.test(offsetText) || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0 || offset > 100000)) return error("VALIDATION_ERROR", "Task page requires limit 1–100 and offset 0–100000", 400, id, headers);
+        const scope = auth.system ? "" : auth.clientIds.size ? ` WHERE (client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) OR (client_id IS NULL AND assigned_to_user_id = ?))` : auth.userId ? " WHERE client_id IS NULL AND assigned_to_user_id = ?" : " WHERE 1=0";
+        const params = auth.system ? [] : auth.clientIds.size ? [...auth.clientIds, auth.userId ?? ""] : auth.userId ? [auth.userId] : [];
+        const rows = await env.DB.prepare(`SELECT * FROM tasks${scope} ORDER BY due_at ASC,id ASC LIMIT ? OFFSET ?`).bind(...params, paginated ? limit + 1 : 100, paginated ? offset : 0).all();
+        if (!paginated) return json({ ok: true, data: rows.results }, 200, headers);
+        const count = await env.DB.prepare(`SELECT COUNT(*) AS count FROM tasks${scope}`).bind(...params).first<{count:number}>();
+        const data = rows.results.slice(0,limit);
+        return json({ ok: true, data, pagination:{limit,offset,total:Number(count?.count ?? 0),next_offset:offset+data.length,has_more:rows.results.length>limit} }, 200, headers);
       }
       if (route === "/tasks" && request.method === "POST") {
         if (!hasAnyScope(auth, ["tasks.create", "tasks.manage"])) return error("FORBIDDEN", "Task creation permission required", 403, id, headers);

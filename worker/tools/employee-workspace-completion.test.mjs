@@ -72,3 +72,18 @@ test("private or revoked-client tasks cannot be read or edited; linked task cann
  const ticket=await req("/tickets/ticket","employee","PATCH",{status:"waiting_for_client"}); assert.equal(ticket.status,403);assert.equal(sql.prepare("SELECT title FROM tasks WHERE id='private'").get().title,"Private");
  }finally{sql.close();}
 });
+
+test("task pagination is stable, tenant scoped and backwards compatible",async()=>{
+ const{sql,req}=fixture();try{
+ const insert=sql.prepare("INSERT INTO tasks VALUES(?, ?,NULL,'pending','medium','2026-12-22','worker-1','Task','',NULL)");
+ for(let i=0;i<103;i++)insert.run("task-"+String(i).padStart(3,"0"),"a");
+ insert.run("task-foreign","c");
+ const legacy=await req("/tasks");assert.equal(legacy.status,200);assert.equal(legacy.body.data.length,100);assert.equal(legacy.body.pagination,undefined);
+ const first=await req("/tasks?limit=100&offset=0");assert.equal(first.status,200);assert.equal(first.body.pagination.total,106);assert.equal(first.body.pagination.has_more,true);assert.equal(first.body.pagination.next_offset,100);
+ const next=await req("/tasks?limit=100&offset=100");assert.equal(next.status,200);assert.equal(next.body.data.length,6);assert.equal(next.body.pagination.has_more,false);
+ const ids=[...first.body.data,...next.body.data].map(r=>r.id);assert.equal(new Set(ids).size,106);assert.ok(!ids.includes("task-foreign"));
+ const empty=await req("/tasks?limit=100&offset=0","none");assert.equal(empty.body.pagination.total,1);assert.equal(empty.body.data[0].id,"own");
+ for(const path of ["/tasks?limit=0","/tasks?limit=101","/tasks?offset=-1","/tasks?offset=1.1","/tasks?limit=not-number","/tasks?offset=100001"])assert.equal((await req(path)).status,400);
+ assert.equal((await req("/tasks?limit=100&offset=0","no-read")).status,403);
+ }finally{sql.close();}
+});
