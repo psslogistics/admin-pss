@@ -6304,7 +6304,13 @@ const worker = {
             pricingQuote = recalculatedQuote;
           } catch (caught) { const reason = caught instanceof Error ? caught.message : "PRICING_FAILED"; const knownCodes = new Set(["PRICING_NOT_CONFIGURED", "PRICING_ADDRESS_REQUIRED", "INVALID_ACCOUNT_CODE", "RTO_SOURCE_REQUIRED", "RTO_SOURCE_NOT_FOUND", "RTO_SOURCE_INVALID"]); const code = knownCodes.has(reason) ? reason : "PRICING_INVALID"; return error(code, code === "PRICING_NOT_CONFIGURED" ? "A published Delhivery B2B PSS rate card is not configured for this client" : code === "RTO_SOURCE_REQUIRED" ? "An original shipment is required to price an RTO" : code === "RTO_SOURCE_NOT_FOUND" ? "The original shipment pricing snapshot could not be found" : "The shipment could not be priced using the client PSS rate card", 409, id, headers); }
         }
-        const pricingAmount = pricingQuote ? Number((JSON.parse(pricingQuote.client_breakdown_json) as { total?: number }).total ?? 0) : 0;
+        const bookedBreakdown = pricingQuote ? JSON.parse(pricingQuote.client_breakdown_json) as { total?: number; billing_weight_basis?: string; volumetric_weight_kg?: number } : null;
+        const pricingAmount = Number(bookedBreakdown?.total ?? 0);
+        // Reconciliation must record the same courier-specific volume used by the
+        // immutable booking quote, not the UI's legacy divisor or supplied hint.
+        // Preserve established API-key / Fujiyama / RTO behavior without a panel snapshot.
+        const bookedVolumetricWeight = bookedBreakdown?.billing_weight_basis === "actual_or_volumetric" && typeof bookedBreakdown.volumetric_weight_kg === "number" && Number.isFinite(bookedBreakdown.volumetric_weight_kg) && bookedBreakdown.volumetric_weight_kg >= 0
+          ? bookedBreakdown.volumetric_weight_kg : volumetricWeightFromPayload(payload);
         const pricingDurationMs = Date.now() - pricingStartedAt;
         if (pricingQuote && pricingAmount <= 0) return error("PRICING_INVALID", "The PSS pricing snapshot is invalid", 409, id, headers);
         if (pricingQuote) {
@@ -6357,7 +6363,7 @@ const worker = {
           delete payload.eway_document;
         }
         if (stagedInvoiceObjectKeys.length) await Promise.all(stagedInvoiceObjectKeys.map((objectKey) => env.FILES.delete(objectKey).catch(() => undefined)));
-        if (pricingQuote) await env.DB.prepare("INSERT INTO weight_reconciliations (id, client_id, shipment_id, declared_weight_kg, declared_volumetric_weight_kg, initial_billable_weight_kg, measured_weight_kg, billable_weight_kg, client_dispute_deadline_at, status) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, 'pending')").bind(crypto.randomUUID(), clientId, shipmentId, weight, volumetricWeightFromPayload(payload), pricingQuote.chargeable_weight_kg, pricingQuote.chargeable_weight_kg).run();
+        if (pricingQuote) await env.DB.prepare("INSERT INTO weight_reconciliations (id, client_id, shipment_id, declared_weight_kg, declared_volumetric_weight_kg, initial_billable_weight_kg, measured_weight_kg, billable_weight_kg, client_dispute_deadline_at, status) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, 'pending')").bind(crypto.randomUUID(), clientId, shipmentId, weight, bookedVolumetricWeight, pricingQuote.chargeable_weight_kg, pricingQuote.chargeable_weight_kg).run();
         if (pricingQuote) await env.DB.prepare("INSERT INTO pricing_shipment_snapshots (id, shipment_id, client_id, quote_id, version_id, account_scope, origin_zone, destination_zone, chargeable_weight_kg, client_breakdown_json, original_client_breakdown_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), shipmentId, clientId, pricingQuote.id, pricingQuote.version_id, pricingQuote.account_scope, pricingQuote.origin_zone, pricingQuote.destination_zone, pricingQuote.chargeable_weight_kg, pricingQuote.client_breakdown_json, pricingQuote.client_breakdown_json).run();
         const retryPayload = provider === "delhivery" ? providerRetryPayload(payload) : null;
         if (retryPayload) {
@@ -7833,11 +7839,21 @@ const worker = {
       }
       if (route === "/weight-reconciliation" && request.method === "GET") {
         if (!hasScope(auth, "weight.read")) return error("FORBIDDEN", "Permission required", 403, id, headers);
-        const clientColumns = "w.id, w.client_id, w.shipment_id, s.pss_reference AS shipment_pss_reference, s.lr_number, s.master_awb, s.tracking_number, s.provider_sync_status, s.status AS shipment_status, w.declared_weight_kg, w.declared_volumetric_weight_kg, w.initial_billable_weight_kg, w.measured_weight_kg, w.courier_billed_weight_kg, w.billable_weight_kg, w.status, w.provider_weight_received_at, w.provider_weight_last_attempt_at, w.client_dispute_deadline_at, w.created_at, w.updated_at, w.client_dispute_deadline_at AS ticket_deadline_at, t.id AS ticket_id, t.status AS ticket_status, t.reason AS ticket_reason";
+        // Existing records may have stored a legacy hint despite correct pricing.
+        // Read the immutable booking snapshot for panel bookings only; never rewrite
+        // historical weights, invoices, snapshots or provider adjustments.
+        const bookedVolumeColumn = `CASE WHEN json_valid(ps.original_client_breakdown_json) THEN
+          CASE WHEN json_extract(ps.original_client_breakdown_json, '$.billing_weight_basis') = 'actual_or_volumetric'
+            AND json_type(ps.original_client_breakdown_json, '$.volumetric_weight_kg') IN ('integer', 'real')
+            AND json_extract(ps.original_client_breakdown_json, '$.volumetric_weight_kg') >= 0
+          THEN json_extract(ps.original_client_breakdown_json, '$.volumetric_weight_kg')
+          ELSE w.declared_volumetric_weight_kg END
+          ELSE w.declared_volumetric_weight_kg END AS declared_volumetric_weight_kg`;
+        const clientColumns = `w.id, w.client_id, w.shipment_id, s.pss_reference AS shipment_pss_reference, s.lr_number, s.master_awb, s.tracking_number, s.provider_sync_status, s.status AS shipment_status, w.declared_weight_kg, ${bookedVolumeColumn}, w.initial_billable_weight_kg, w.measured_weight_kg, w.courier_billed_weight_kg, w.billable_weight_kg, w.status, w.provider_weight_received_at, w.provider_weight_last_attempt_at, w.client_dispute_deadline_at, w.created_at, w.updated_at, w.client_dispute_deadline_at AS ticket_deadline_at, t.id AS ticket_id, t.status AS ticket_status, t.reason AS ticket_reason`;
         const employeeColumns = `${clientColumns}, w.provider_dispute_status`;
         const internalColumns = `${employeeColumns}, w.provider_recovery_amount, w.retained_recovery_amount, t.client_credit_amount`;
         const columns = hasScope(auth, "provider_cost.view") || hasScope(auth, "weight_dispute.resolve") ? internalColumns : hasRole(auth, ["employee", "admin", "super_admin"]) ? employeeColumns : clientColumns;
-        const rows = auth.system ? await env.DB.prepare(`SELECT ${columns} FROM weight_reconciliations w LEFT JOIN weight_reconciliation_tickets t ON t.reconciliation_id = w.id LEFT JOIN shipments s ON s.id = w.shipment_id ORDER BY w.updated_at DESC`).all() : auth.clientIds.size ? await env.DB.prepare(`SELECT ${columns} FROM weight_reconciliations w LEFT JOIN weight_reconciliation_tickets t ON t.reconciliation_id = w.id LEFT JOIN shipments s ON s.id = w.shipment_id WHERE w.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${hidesClientTestData(auth) ? " AND COALESCE(s.is_test, 0) = 0" : ""} ORDER BY w.updated_at DESC`).bind(...auth.clientIds).all() : { results: [] };
+        const rows = auth.system ? await env.DB.prepare(`SELECT ${columns} FROM weight_reconciliations w LEFT JOIN weight_reconciliation_tickets t ON t.reconciliation_id = w.id LEFT JOIN shipments s ON s.id = w.shipment_id LEFT JOIN pricing_shipment_snapshots ps ON ps.shipment_id = w.shipment_id AND ps.client_id = w.client_id ORDER BY w.updated_at DESC`).all() : auth.clientIds.size ? await env.DB.prepare(`SELECT ${columns} FROM weight_reconciliations w LEFT JOIN weight_reconciliation_tickets t ON t.reconciliation_id = w.id LEFT JOIN shipments s ON s.id = w.shipment_id LEFT JOIN pricing_shipment_snapshots ps ON ps.shipment_id = w.shipment_id AND ps.client_id = w.client_id WHERE w.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${hidesClientTestData(auth) ? " AND COALESCE(s.is_test, 0) = 0" : ""} ORDER BY w.updated_at DESC`).bind(...auth.clientIds).all() : { results: [] };
         return json({ ok: true, data: rows.results }, 200, headers);
       }
       if (route === "/cod-remittances" && request.method === "GET") {

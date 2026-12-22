@@ -95,7 +95,7 @@ const DB = {
 sql.exec(`
 CREATE TABLE tracking_events(id,shipment_id,status,description,created_by_user_id,event_time,created_at);
 CREATE TABLE provider_accounts(id,provider,account_name);
-INSERT INTO provider_accounts VALUES ('fixture-account','delhivery',''),('fixture-six','delhivery','PSSCHANDIGARHCARGO6 B2BC'),('fixture-ten','delhivery','PSSLOGISTICS10 B2BC'),('fixture-custom','delhivery','PSS CUSTOM B2BC'),('fixture-inherited','delhivery','PSS GENERIC B2BC');
+INSERT INTO provider_accounts VALUES ('fixture-account','delhivery',''),('fixture-six','delhivery','PSSCHANDIGARHCARGO6 B2BC'),('fixture-ten','delhivery','PSSLOGISTICS10 B2BC'),('fixture-custom','delhivery','PSS CUSTOM B2BC'),('fixture-inherited','delhivery','PSS GENERIC B2BC'),('fixture-books','delhivery','PSSBOOKSCFT10 B2BC');
 CREATE TABLE shipment_documents(id,shipment_id,client_id,object_key,original_filename,content_type,file_size_bytes,uploaded_by_user_id);
 CREATE TABLE idempotency_keys(idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at,PRIMARY KEY(idempotency_key,client_id,endpoint));
 CREATE TABLE activity_events(id,actor_user_id,client_id,shipment_id,action,entity_type,entity_id,details_json,created_at);
@@ -109,7 +109,10 @@ CREATE TABLE billing_amendments(billing_id,client_id,id,shipment_id,amendment_ty
 CREATE TABLE weight_reconciliations(courier_billed_weight_kg,provider_dispute_status,updated_at,id,client_id,declared_weight_kg,declared_volumetric_weight_kg,initial_billable_weight_kg,measured_weight_kg,billable_weight_kg,status,shipment_id,provider_weight_received_at,client_dispute_deadline_at);
 ALTER TABLE weight_reconciliations ADD COLUMN provider_recovery_amount;
 ALTER TABLE weight_reconciliations ADD COLUMN retained_recovery_amount;
+ALTER TABLE weight_reconciliations ADD COLUMN provider_weight_last_attempt_at;
+ALTER TABLE weight_reconciliations ADD COLUMN created_at;
 CREATE TABLE weight_reconciliation_tickets(id PRIMARY KEY,reconciliation_id UNIQUE,shipment_id,client_id,status,resolved_by_user_id,resolution_reason,client_credit_amount,updated_at);
+ALTER TABLE weight_reconciliation_tickets ADD COLUMN reason;
 ALTER TABLE billing_line_items ADD COLUMN created_at;
 ALTER TABLE billing_records ADD COLUMN created_at;
 ALTER TABLE billing_records ADD COLUMN updated_at;
@@ -450,19 +453,20 @@ console.log("Synthetic HTTP quote, booking, billing, Client PDF, weight correcti
 sql.exec("INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('volumetric-fixture-funds','mock','credit',50000,'posted')");
 sql.exec("UPDATE pricing_versions SET volumetric_divisor=4200");
 sql.exec("INSERT INTO pricing_charge_rules VALUES ('mock','manual_client_charge:PSS%20CUSTOM%20B2BC:volumetric_divisor','Reviewed divisor','fixed',3600,'freight',NULL,NULL,0,NULL,NULL,0)");
+sql.exec("INSERT INTO pricing_charge_rules VALUES ('mock','manual_client_charge:PSSBOOKSCFT10%20B2BC:volumetric_divisor','Reviewed divisor','fixed',2832,'freight',NULL,NULL,0,NULL,NULL,0)");
 const panelRequest=(path,body)=>request(path,body,true,"panel-fixture");
 const apiWeight=await request("pricing/quotes",{...scopedBase,provider_account_id:"fixture-ten",actual_weight_kg:20,dimensions:[{length:100,width:50,height:50,quantity:1}],volumetric_weight_kg:50,preview_only:true});
 assert.equal(apiWeight.status,200,JSON.stringify(apiWeight.body));
 assert.equal(apiWeight.body.data.chargeableWeightKg,50);
 assert.equal(apiWeight.body.data.volumetric_divisor,undefined);
-for (const [providerAccount, divisor] of [["fixture-six",4500],["fixture-ten",2832],["fixture-custom",3600],["fixture-inherited",4200]]) {
+for (const [providerAccount, divisor] of [["fixture-six",4500],["fixture-ten",2832],["fixture-custom",3600],["fixture-inherited",4200],["fixture-books",2832]]) {
   const groups = [{length:100,width:50,height:50,quantity:2}, {length:20,breadth:30,height:40,box_count:1}];
   const volume = 524000/divisor;
   for (const [mode, actual, dimensions, suppliedWeight, expectedVolume] of [
     ["volume-wins",20,groups,104.8,volume],
     ["actual-wins",200,groups,104.8,volume],
     ["small",5,[{length:30,width:30,height:30,quantity:1}],99,27000/divisor],
-  ].filter(([mode])=>providerAccount==="fixture-six" || providerAccount==="fixture-ten" || mode==="volume-wins")) {
+  ].filter(([mode])=>providerAccount==="fixture-six" || providerAccount==="fixture-ten" || providerAccount==="fixture-books" || mode==="volume-wins")) {
     const upstream = { ...scopedBase, provider_account_id:providerAccount, actual_weight_kg:actual,
       dimensions, volumetric_weight_kg:suppliedWeight, risk_type:"carrier" };
     const preview=await panelRequest("pricing/quotes",{...upstream,preview_only:true});
@@ -485,7 +489,20 @@ for (const [providerAccount, divisor] of [["fixture-six",4500],["fixture-ten",28
     assert.ok(Math.abs(snapshot.chargeable_weight_kg-quote.body.data.chargeableWeightKg)<1e-9);
     assert.equal(JSON.parse(snapshot.client_breakdown_json).total,quote.body.data.total);
     if(mode==="small") assert.equal(snapshot.chargeable_weight_kg,20);
-    if (mode==="volume-wins" && (providerAccount==="fixture-six" || providerAccount==="fixture-ten")) {
+    const reconciliationRow = sql.prepare("SELECT declared_volumetric_weight_kg, initial_billable_weight_kg FROM weight_reconciliations WHERE shipment_id=?").get(booked.body.data.id);
+    assert.ok(Math.abs(reconciliationRow.declared_volumetric_weight_kg-expectedVolume)<1e-9,
+      `Booked reconciliation must use ${providerAccount} divisor ${divisor}, not the supplied weight ${suppliedWeight}; actual ${reconciliationRow.declared_volumetric_weight_kg}`);
+    assert.ok(Math.abs(reconciliationRow.initial_billable_weight_kg-Math.max(20,actual,expectedVolume))<1e-9);
+    // Simulate a historical record created before the fix, retaining the original pricing snapshot.
+    sql.prepare("UPDATE weight_reconciliations SET declared_volumetric_weight_kg=? WHERE shipment_id=?").run(suppliedWeight,booked.body.data.id);
+    const report=await panelRequest("weight-reconciliation");
+    assert.equal(report.status,200,JSON.stringify(report.body));
+    const reported=report.body.data.find(row=>row.shipment_id===booked.body.data.id);
+    assert.ok(Math.abs(reported.declared_volumetric_weight_kg-expectedVolume)<1e-9);
+    assert.equal(reported.original_client_breakdown_json,undefined);
+    assert.equal(sql.prepare("SELECT declared_volumetric_weight_kg FROM weight_reconciliations WHERE shipment_id=?").get(booked.body.data.id).declared_volumetric_weight_kg,suppliedWeight);
+
+    if (mode==="volume-wins" && (providerAccount==="fixture-six" || providerAccount==="fixture-ten" || providerAccount==="fixture-books")) {
       const recon=sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(booked.body.data.id);
       const adjusted=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:40,reason:"Synthetic volumetric reweigh"},true,operatorKey);
       assert.equal(adjusted.status,200,JSON.stringify(adjusted.body));
@@ -495,6 +512,23 @@ for (const [providerAccount, divisor] of [["fixture-six",4500],["fixture-ten",28
   }
 }
 console.log("Verified signed-in B2B rate/booking parity across named, scoped, and inherited divisors; API-key behavior unchanged.");
+{
+  // No original panel-weight marker: legacy recorded measurements remain untouched.
+  const legacy = sql.prepare("SELECT w.shipment_id, w.declared_volumetric_weight_kg FROM weight_reconciliations w JOIN pricing_shipment_snapshots ps ON ps.shipment_id=w.shipment_id WHERE json_extract(ps.original_client_breakdown_json,'$.billing_weight_basis') IS NULL LIMIT 1").get();
+  assert.ok(legacy);
+  const before = await panelRequest("weight-reconciliation");
+  assert.equal(before.status,200,JSON.stringify(before.body));
+  assert.equal(before.body.data.find(row=>row.shipment_id===legacy.shipment_id).declared_volumetric_weight_kg,legacy.declared_volumetric_weight_kg);
+  sql.prepare("UPDATE pricing_shipment_snapshots SET original_client_breakdown_json=? WHERE shipment_id=?").run("not-json",legacy.shipment_id);
+  const malformed=await panelRequest("weight-reconciliation");
+  assert.equal(malformed.status,200,JSON.stringify(malformed.body));
+  assert.equal(malformed.body.data.find(row=>row.shipment_id===legacy.shipment_id).declared_volumetric_weight_kg,legacy.declared_volumetric_weight_kg);
+  sql.prepare("INSERT INTO weight_reconciliations(id,client_id,shipment_id,declared_volumetric_weight_kg) VALUES ('other-tenant-weight','unassigned-client','outside',99)").run();
+  const scoped=await panelRequest("weight-reconciliation");
+  assert.equal(scoped.status,200);
+  assert.ok(!scoped.body.data.some(row=>row.id==="other-tenant-weight"));
+}
+
 
 {
   // More than 200 newer rows used to make this invoice impossible to find in Employee Billing.
