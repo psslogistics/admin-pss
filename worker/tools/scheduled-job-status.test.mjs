@@ -97,3 +97,22 @@ test("actual Worker scheduled hook leaves SLA and shipment jobs independent",asy
  assert.deepEqual(next,["retry","references","billing","weights","tracking","pickup","pickup-links"]);
  assert.deepEqual((await readScheduledJobs(db)).map(r=>r.last_status),["succeeded","succeeded"]);
 });
+
+test("disabled configuration draft validation is enforced at the actual Worker API",async t=>{
+ const {send,sql}=getWorker(t);
+ const valid={id:"draft-one",kind:"ops.draft.workflow",title:"Review SLA timing",detail:"Disabled proposal",status:"draft",client_id:null,payload:{version:1,target:"ticket-sla",proposal:"Discuss the current 24-hour SLA",enabled:false}};
+ assert.equal((await send("master-records","admin","POST",{...valid,client_id:"a"})).status,403);
+ assert.equal((await send("master-records?kind=ops.draft.workflow","admin")).status,403);
+ assert.equal((await send("master-records","system","POST",valid)).status,200);
+ const data=(await(await send("master-records?kind=ops.draft.workflow","system")).json()).data;
+ assert.equal(data.length,1);assert.equal(JSON.parse(data[0].payload_json).enabled,false);
+ for(const invalid of [{...valid,payload:{...valid.payload,enabled:true}},{...valid,payload:{...valid.payload,target:"email"}},{...valid,payload:{...valid.payload,extra:"ignored"}},{...valid,status:"active"},{...valid,client_id:"a"},{...valid,kind:"ops.draft.unrecognized"},{...valid,title:"  "},{...valid,payload:{...valid.payload,proposal:"password=syntheticsecret"}},{...valid,payload:{...valid.payload,proposal:"a".repeat(501)}}]){
+   assert.equal((await send("master-records","system","POST",invalid)).status,400);
+ }
+ assert.equal((await send("master-records/draft-one","system","PATCH",{status:"active"})).status,400);
+ assert.equal((await send("master-records","system","POST",{...valid,id:"global"})).status,404);
+ assert.equal((await send("master-records","system","POST",{...valid,kind:"ops.draft.channels",payload:{...valid.payload,target:"email"}})).status,404);
+ assert.equal((await send("master-records","system","POST",{...valid,kind:"crm.note"})).status,404);
+ assert.equal((await send("master-records","system","POST",{...valid,status:"archived"})).status,200);
+ assert.equal(sql.prepare("SELECT status FROM master_records WHERE id='draft-one'").get().status,"archived");
+});

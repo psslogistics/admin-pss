@@ -10,6 +10,7 @@ import { canPerformTicketAction } from "./ticket-access-policy";
 import { TICKET_ATTENTION_SQL } from "./ticket-attention";
 import { OVERDUE_TICKET_SWEEP_SQL } from "./ticket-sla";
 import { observeScheduledJob, readScheduledJobs } from "./scheduled-job-status";
+import { isOperationsDraftKind, isKnownOperationsDraft, validOperationsDraft } from "./operations-draft";
 import { isExplicitKycTestOrganization, isKycTestModeEnabled } from "./kyc-test-identity";
 import { providerAmountForBookingResult } from "./provider-cost-amount";
 import { activitySnapshotPair } from "./activity-snapshots";
@@ -9564,6 +9565,8 @@ const worker = {
         if (request.method === "GET") {
           const kind = url.searchParams.get("kind")?.trim();
           if (!kind || kind.length > 160) return error("VALIDATION_ERROR", "A record kind is required", 400, id, headers);
+          if (isOperationsDraftKind(kind) && !auth.system) return error("FORBIDDEN", "Organization administrator required", 403, id, headers);
+          if (isOperationsDraftKind(kind) && !isKnownOperationsDraft(kind)) return error("VALIDATION_ERROR", "Unknown operations draft kind", 400, id, headers);
           const requestedKinds = kind === "crm"
             ? ["crm.prospect", "crm.contact", "crm.interaction", "crm.note", "crm.followup", "crm.health"]
             : [kind];
@@ -9578,6 +9581,10 @@ const worker = {
         if (request.method === "POST") {
           const payload = await bodyJson(request); const requestHash = await payloadFingerprint(payload); const kind = String(payload.kind ?? "").trim(); const title = String(payload.title ?? "").trim();
           if (!kind || kind.length > 160 || !title || title.length > 240) return error("VALIDATION_ERROR", "Record kind and title are required", 400, id, headers);
+          if (isOperationsDraftKind(kind)) {
+            if (!auth.system || auth.kind !== "user") return error("FORBIDDEN", "Organization administrator required", 403, id, headers);
+            if (!validOperationsDraft(payload)) return error("VALIDATION_ERROR", "Only valid disabled operations drafts can be saved", 400, id, headers);
+          }
           const clientId = typeof payload.client_id === "string" ? payload.client_id : null;
           if ((!auth.system && !clientId) || (clientId && !canAccessClient(auth, clientId))) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
           const idempotencyKey = request.headers.get("Idempotency-Key");
@@ -9587,7 +9594,7 @@ const worker = {
           if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
           const recordId = typeof payload.id === "string" && /^[A-Za-z0-9._:-]{1,160}$/.test(payload.id) ? payload.id : crypto.randomUUID(); const detail = String(payload.detail ?? ""); const status = String(payload.status ?? "pending"); const meta = String(payload.meta ?? "");
           const recordPayload = payload.payload && typeof payload.payload === "object" ? payload.payload : {};
-          const savedRecord = await env.DB.prepare("INSERT INTO master_records (id, kind, client_id, title, detail, status, meta, payload_json, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, client_id = excluded.client_id, title = excluded.title, detail = excluded.detail, status = excluded.status, meta = excluded.meta, payload_json = excluded.payload_json, updated_at = CURRENT_TIMESTAMP WHERE ? = 1 OR (master_records.client_id IS excluded.client_id AND master_records.kind = excluded.kind)").bind(recordId, kind, clientId, title, detail, status, meta, JSON.stringify(recordPayload), auth.userId ?? `api:${clientId ?? "system"}`, auth.system ? 1 : 0).run();
+          const savedRecord = await env.DB.prepare("INSERT INTO master_records (id, kind, client_id, title, detail, status, meta, payload_json, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, client_id = excluded.client_id, title = excluded.title, detail = excluded.detail, status = excluded.status, meta = excluded.meta, payload_json = excluded.payload_json, updated_at = CURRENT_TIMESTAMP WHERE (? = 1 AND lower(master_records.kind) NOT LIKE 'ops.draft.%' AND lower(excluded.kind) NOT LIKE 'ops.draft.%') OR (master_records.client_id IS excluded.client_id AND master_records.kind = excluded.kind)").bind(recordId, kind, clientId, title, detail, status, meta, JSON.stringify(recordPayload), auth.userId ?? `api:${clientId ?? "system"}`, auth.system ? 1 : 0).run();
           if (savedRecord.meta?.changes !== 1) return error("NOT_FOUND", "Master record not found", 404, id, headers);
           await audit(env, ctx, auth, id, "master_record.saved", "master_record", recordId, { client_id: clientId, kind });
           const serialized = JSON.stringify({ ok: true, data: { id: recordId, kind, client_id: clientId, title, detail, status, meta, payload: recordPayload }, request_id: id });
@@ -9597,6 +9604,7 @@ const worker = {
         if (masterRecordRoute[1] && request.method === "PATCH") {
           const current = await env.DB.prepare("SELECT id, client_id, kind FROM master_records WHERE id = ? LIMIT 1").bind(masterRecordRoute[1]).first<{ id: string; client_id: string | null; kind: string }>();
           if (!current || (!auth.system && (!current.client_id || !canAccessClient(auth, current.client_id)))) return error("NOT_FOUND", "Master record not found", 404, id, headers);
+          if (isOperationsDraftKind(current.kind)) return error("VALIDATION_ERROR", "Update a disabled operations draft using its validated save endpoint", 400, id, headers);
           const payload = await bodyJson(request); const requestHash = await payloadFingerprint(payload); const allowed = ["title", "detail", "status", "meta"] as const; const field = allowed.find((name) => typeof payload[name] === "string");
           if (!field) return error("VALIDATION_ERROR", "A supported record update is required", 400, id, headers);
           const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
