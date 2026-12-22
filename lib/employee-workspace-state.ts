@@ -41,3 +41,9 @@ export function validScheduleTimezone(value: unknown): value is string {
   if (typeof value !== "string" || value.length < 1 || value.length > 64) return false;
   try { new Intl.DateTimeFormat("en-IN", { timeZone: value }).format(new Date(0)); return true; } catch { return false; }
 }
+
+export function emailReportRecipient(delivery: unknown, recipient: unknown): string | null {
+  if (delivery !== "email" || typeof recipient !== "string") return null;
+  const email = recipient.trim();
+  return email.length <= 254 && /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(email) ? email : null;
+}

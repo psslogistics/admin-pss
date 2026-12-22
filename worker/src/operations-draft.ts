@@ -1,7 +1,7 @@
 const TARGETS: Record<string, readonly string[]> = {
   "ops.draft.workflow": ["ticket-sla","booking-retry","provider-references","billing-deferred","provider-weight","tracking-refresh","pickup-refresh","new-process"],
   "ops.draft.notifications": ["shipments","operations","finance","support","other-event"],
-  "ops.draft.channels": ["email","whatsapp","sms"],
+  "ops.draft.channels": ["email"],
   "ops.draft.settings": ["retention-policy","report-timezone","wallet-approval","operational-alerts","other-settings"],
 };
 const DRAFT_KINDS = new Set(Object.keys(TARGETS));

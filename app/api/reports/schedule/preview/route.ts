@@ -1,12 +1,10 @@
 import { NextResponse } from "next/server";
 import { requireEmployeeAccess } from "@/lib/auth/server";
-import { validScheduleTimezone } from "@/lib/employee-workspace-state";
+import { emailReportRecipient, validScheduleTimezone } from "@/lib/employee-workspace-state";
 import { createClient } from "@/lib/supabase/server";
 
 const frequencies = new Set(["daily", "weekly", "monthly"]);
-const deliveries = new Set(["download", "email"]);
 const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
-const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function errorResponse(status: number, code: string, userMessage: string, technicalMessage = userMessage) {
   const requestId = crypto.randomUUID();
@@ -30,13 +28,12 @@ export async function POST(request: Request) {
   const frequency = typeof payload.frequency === "string" && frequencies.has(payload.frequency) ? payload.frequency : null;
   const time = typeof payload.time === "string" && timePattern.test(payload.time) ? payload.time : null;
   const timezone = validScheduleTimezone(payload.timezone) ? payload.timezone : null;
-  const delivery = typeof payload.delivery === "string" && deliveries.has(payload.delivery) ? payload.delivery : null;
-  const recipientEmail = typeof payload.recipientEmail === "string" ? payload.recipientEmail.trim() : "";
+  const recipientEmail = emailReportRecipient(payload.delivery, payload.recipientEmail);
   const clientId = typeof payload.clientId === "string" && payload.clientId.trim() ? payload.clientId.trim() : undefined;
-  if ((payload.clientId !== undefined && typeof payload.clientId !== "string") || !report || !frequency || !time || !timezone || !delivery || (delivery === "email" && (recipientEmail.length > 254 || !emailPattern.test(recipientEmail)))) {
-    return errorResponse(400, "REPORT_SCHEDULE_PAYLOAD_INVALID", "Choose a shipment report, frequency, time, timezone, and delivery method. Email delivery requires a valid recipient.");
+  if ((payload.clientId !== undefined && typeof payload.clientId !== "string") || !report || !frequency || !time || !timezone || !recipientEmail) {
+    return errorResponse(400, "REPORT_SCHEDULE_PAYLOAD_INVALID", "Choose a shipment report, frequency, time, timezone, and one valid email recipient. Email is the only automated report delivery method.");
   }
   if (!actor.assignedClientIds.length || (clientId && !actor.assignedClientIds.includes(clientId))) return errorResponse(403, "REPORT_SCHEDULE_CLIENT_SCOPE_DENIED", "This client is outside your assigned scope.");
 
-  return NextResponse.json({ ok: true, dryRun: true, scheduleCreated: false, externalDeliveryStarted: false, validated: { report, frequency, time, timezone, delivery, recipientEmail: delivery === "email" ? recipientEmail : undefined, clientId: clientId ?? "all-assigned-clients" }, message: "Schedule validated. No recurring job, email, or external delivery was created." });
+  return NextResponse.json({ ok: true, dryRun: true, scheduleCreated: false, externalDeliveryStarted: false, validated: { report, frequency, time, timezone, delivery: "email", recipientEmail, clientId: clientId ?? "all-assigned-clients" }, message: "Schedule validated. No recurring job, email, or external delivery was created." });
 }

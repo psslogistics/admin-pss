@@ -116,3 +116,19 @@ test("disabled configuration draft validation is enforced at the actual Worker A
  assert.equal((await send("master-records","system","POST",{...valid,status:"archived"})).status,200);
  assert.equal(sql.prepare("SELECT status FROM master_records WHERE id='draft-one'").get().status,"archived");
 });
+
+test("only email is accepted for future automated channel configuration", async t=>{
+ const {send,sql}=getWorker(t);
+ const payload={id:"email-draft",kind:"ops.draft.channels",title:"Report email setup",detail:"Disabled proposal",status:"draft",client_id:null,payload:{version:1,target:"email",proposal:"Review authorized recipient and sender",enabled:false}};
+ assert.equal((await send("master-records","system","POST",payload)).status,200);
+ for(const target of ["sms","whatsapp","download","SMS","WhatsApp"]){ assert.equal((await send("master-records","system","POST",{...payload,id:"disallowed-"+target,payload:{...payload.payload,target}})).status,400); }
+ const insert=sql.prepare("INSERT INTO master_records(id,kind,client_id,title,status,payload_json) VALUES (?, 'ops.draft.channels', NULL, 'Retired historical draft','draft',?)");
+ for(const target of ["sms","whatsapp"]){
+  const id="legacy-"+target; const previous=JSON.stringify({...payload.payload,target});insert.run(id,previous);
+  assert.equal((await send("master-records","system","POST",{...payload,id})).status,404);
+  assert.equal(sql.prepare("SELECT payload_json FROM master_records WHERE id=?").get(id).payload_json,previous);
+ }
+ insert.run("malformed-legacy","not-json");
+ assert.equal((await send("master-records","system","POST",{...payload,id:"malformed-legacy"})).status,404);
+ assert.equal((await send("master-records","system","POST",{...payload,title:"Updated email draft"})).status,200);
+});
