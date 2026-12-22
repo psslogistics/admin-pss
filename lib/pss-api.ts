@@ -35,9 +35,10 @@ export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T
   const baseUrl = process.env.NEXT_PUBLIC_PSS_API_URL;
   if (!baseUrl) throw new Error("PSS API is not configured.");
   const mutating = ["POST", "PUT", "PATCH", "DELETE"].includes((init.method ?? "GET").toUpperCase());
+  const cacheRead = !mutating && init.cache !== "no-store";
   const cacheKey = `${session.user.id}:${path}`;
   let staleValue: T | undefined;
-  if (!mutating) {
+  if (cacheRead) {
     const cached = getCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) return cached.value as T;
     if (isSessionCachedRead(path)) {
@@ -70,20 +71,20 @@ export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T
     const payload = await response.json().catch(() => ({})) as T & { error?: { message?: string; user_safe_message?: string } };
     if (response.status === 401) { await expireAuthSession(); throw new PssApiError("Your session has expired. Please sign in again.", 401, payload); }
     if (!response.ok) throw new PssApiError(payload.error?.user_safe_message || payload.error?.message || `Request failed (${response.status}).`, response.status, payload);
-    if (!mutating) {
+    if (cacheRead) {
       const expiresAt = Date.now() + GET_CACHE_TTL_MS;
       getCache.set(cacheKey, { expiresAt, value: payload });
       if (isSessionCachedRead(path)) {
         try { const serialized = JSON.stringify({ expiresAt: Date.now() + SESSION_CACHE_TTL_MS, value: payload }); if (serialized.length <= MAX_SESSION_CACHE_BYTES) sessionStorage.setItem(sessionKey(session.user.id, path), serialized); } catch { /* ignore quota or privacy-mode failures */ }
       }
-    } else { getCache.clear(); }
+    } else if (mutating) { getCache.clear(); }
     return payload;
   } catch (caught) {
     if (caught instanceof DOMException && caught.name === "AbortError") throw new PssApiError("The production API timed out. Check the Worker deployment and try again.", 408, { error: { code: "PROVIDER_TIMEOUT" } });
     throw caught;
   } finally { window.clearTimeout(timeout); }
   })();
-  if (!mutating) {
+  if (cacheRead) {
     getInFlight.set(cacheKey, request);
     void request.finally(() => getInFlight.delete(cacheKey)).catch(() => undefined);
   }
