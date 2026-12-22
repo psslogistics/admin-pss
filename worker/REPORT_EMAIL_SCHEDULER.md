@@ -40,3 +40,6 @@ All schedule endpoints require authenticated staff and an exact `client_id`. `GE
 - `PGLITE_MODULE_PATH=<isolated-installed-module> node worker/tools/report-email-auth-rpc-acceptance.mjs` — the actual Supabase SQL in isolated Postgres with anon, authenticated, service-role authorization checks. No production dependency was added.
 - `npm run test:report-schedule-preview`; TypeScript and exact Next build; `npx wrangler deploy --config worker/wrangler.jsonc --dry-run` (no production change).
 
+
+### Pause, archive, restore
+The additive migration `worker/migrations/202612230001_report_email_schedule_archive.sql` retains the existing rows, unique request keys, and all historical occurrences. Only a paused schedule with no in-flight claim/send may be archived. Administrator review must be acknowledged first; historical ambiguous outcomes remain recorded. Archived schedules do not consume the ten unarchived slots per employee/client. Restore uses the same identity, checks the quota atomically, and stays paused with no next occurrence; the authorized owner has to enable recurring delivery separately. An identical archived schedule cannot be silently recreated, and restoring cannot replay prior runs. No recipient or sender configuration is changed by archive/restore.

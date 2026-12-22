@@ -1,4 +1,5 @@
 "use client";
+import { assignedClientLabel } from "@/lib/assigned-client-label";
 
 import { useEffect, useState } from "react";
 import { FileText, RefreshCw, Search } from "lucide-react";
@@ -82,7 +83,7 @@ export default function EmployeeBilling() {
     <form className="flex flex-col gap-3 rounded-xl border border-border/70 bg-card p-3 shadow-xs sm:flex-row" onSubmit={(event) => { event.preventDefault(); const next = query.trim(); if (next === search && offset === 0) return; start(); setSearch(next); setOffset(0); }}>
       <label className="relative flex-1"><Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><span className="sr-only">Search billing records</span><input maxLength={128} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search invoice, shipment, tracking…" className="h-10 w-full rounded-lg border border-input bg-background pl-9 pr-3 text-sm outline-none focus:border-primary" /></label>
       <label className="sr-only" htmlFor="billing-client-filter">Filter billing by client</label>
-      <select id="billing-client-filter" value={selectedClient} onChange={(event) => { if (event.target.value === selectedClient) return; start(); setSelectedClient(event.target.value); setOffset(0); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="">All assigned clients</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select>
+      <select id="billing-client-filter" value={selectedClient} onChange={(event) => { if (event.target.value === selectedClient) return; start(); setSelectedClient(event.target.value); setOffset(0); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="">All assigned clients</option>{clients.map((client) => <option key={client.id} value={client.id}>{assignedClientLabel(clients,client.id)}</option>)}</select>
       <button type="submit" className="h-10 rounded-lg border border-border px-4 text-xs font-semibold">Search</button>
     </form>
 

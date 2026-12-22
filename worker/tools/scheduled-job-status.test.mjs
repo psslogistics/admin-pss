@@ -84,6 +84,7 @@ test("actual Worker scheduled hook leaves SLA and shipment jobs independent",asy
  const {db,sql}=fixture(t);
  sql.exec(readFileSync(new URL("../schema.sql",import.meta.url),"utf8"));
  sql.exec(readFileSync(new URL("../migrations/202612220003_report_email_schedules.sql",import.meta.url),"utf8"));
+ sql.exec(readFileSync(new URL("../migrations/202612230001_report_email_schedule_archive.sql",import.meta.url),"utf8"));
  sql.prepare("INSERT INTO support_tickets(id,client_id,title,description,status,escalation_state,sla_due_at,created_by_user_id) VALUES ('sla','synthetic','test','test','open','normal','2020-01-01','qa')").run();
  const stages=[],waits=[];
  await worker.scheduled({scheduledTime:1,cron:"*/5 * * * *"},{DB:db,stage(name){stages.push(name);if(name==="billing"){const e=Error("synthetic stage failure");e.stack="synthetic stage failure";throw e;}}},{waitUntil(p){waits.push(p);}});
