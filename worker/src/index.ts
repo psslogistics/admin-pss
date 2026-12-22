@@ -14,6 +14,7 @@ import { isOperationsDraftKind, isKnownOperationsDraft, validOperationsDraft } f
 import { isExplicitKycTestOrganization, isKycTestModeEnabled } from "./kyc-test-identity";
 import { providerAmountForBookingResult } from "./provider-cost-amount";
 import { activitySnapshotPair } from "./activity-snapshots";
+import { financeStatusTransition } from "./finance-status-transition";
 import { effectiveShipmentWeightKg, findProviderWeight, type ProviderWeightSnapshot } from "./provider-weight";
 import { providerTestDouble } from "./provider-test-double";
 import { readCloudflareD1Usage } from "./cloudflare-usage";
@@ -8546,15 +8547,35 @@ const worker = {
         const requestedCaseStatus = typeof payload.status === "string" ? payload.status.trim().toLowerCase() : undefined;
         if (caseEntity && payload.assigned_to_user_id !== undefined && !hasAnyScope(auth, ["exceptions.assign", "cases.manage"]) && !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Exception assignment permission required", 403, id, headers);
         if (caseEntity && ["resolved", "closed"].includes(requestedCaseStatus ?? "") && !hasAnyScope(auth, ["exceptions.resolve", "cases.manage"]) && !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Exception resolution permission required", 403, id, headers);
-        const requestHash = await payloadFingerprint(payload); const allowedFields = entityUpdate[1] === "warehouses" ? ["name", "address", "city", "state", "pincode", "contact", "contact_name", "is_test"] : entityUpdate[1] === "addresses" ? ["label", "address_kind", "contact_name", "phone", "address", "city", "state", "country", "pincode", "is_test"] : entityUpdate[1] === "weight-reconciliation" ? ["status", "measured_weight_kg", "billable_weight_kg"] : entityUpdate[1] === "wallet" ? ["status"] : entityUpdate[1] === "cod-remittances" ? ["status", "settled_at"] : entityUpdate[1] === "ndr" ? ["status", "assigned_to_user_id", "deadline", "notes", "attempt"] : entityUpdate[1] === "exceptions" ? ["status", "assigned_to_user_id", "severity", "details"] : entityUpdate[1] === "returns" ? ["status", "provider_reference"] : ["status", "assigned_to_user_id", "priority"]; if ((entityUpdate[1] === "ndr" || entityUpdate[1] === "exceptions" || entityUpdate[1] === "tickets") && payload.assigned_to_user_id !== undefined && !(await employeeCanBeAssigned(env, auth, payload.assigned_to_user_id, current.client_id))) return error("FORBIDDEN", "Assigned employee is inactive, classified as a test identity, or outside the client scope", 403, id, headers); let updates = allowedFields.filter((field) => typeof payload[field] === "string" || typeof payload[field] === "number" || (field === "is_test" && isTestFlag(payload[field]))).map((field) => ({ field, value: field === "address_kind" && payload[field] !== "consignee" ? "consignor" : field === "is_test" ? testFlagNumber(payload[field]) : payload[field] })); if (entityUpdate[1] === "tickets" && payload.status === "escalated") updates = [...updates, { field: "escalation_state", value: "escalated" }];
+        const requestHash = await payloadFingerprint(payload); const allowedFields = entityUpdate[1] === "warehouses" ? ["name", "address", "city", "state", "pincode", "contact", "contact_name", "is_test"] : entityUpdate[1] === "addresses" ? ["label", "address_kind", "contact_name", "phone", "address", "city", "state", "country", "pincode", "is_test"] : entityUpdate[1] === "weight-reconciliation" ? ["status", "measured_weight_kg", "billable_weight_kg"] : (entityUpdate[1] === "wallet" || entityUpdate[1] === "billing") ? ["status"] : entityUpdate[1] === "cod-remittances" ? ["status", "settled_at"] : entityUpdate[1] === "ndr" ? ["status", "assigned_to_user_id", "deadline", "notes", "attempt"] : entityUpdate[1] === "exceptions" ? ["status", "assigned_to_user_id", "severity", "details"] : entityUpdate[1] === "returns" ? ["status", "provider_reference"] : ["status", "assigned_to_user_id", "priority"]; if ((entityUpdate[1] === "ndr" || entityUpdate[1] === "exceptions" || entityUpdate[1] === "tickets") && payload.assigned_to_user_id !== undefined && !(await employeeCanBeAssigned(env, auth, payload.assigned_to_user_id, current.client_id))) return error("FORBIDDEN", "Assigned employee is inactive, classified as a test identity, or outside the client scope", 403, id, headers); let updates = allowedFields.filter((field) => typeof payload[field] === "string" || typeof payload[field] === "number" || (field === "is_test" && isTestFlag(payload[field]))).map((field) => ({ field, value: field === "address_kind" && payload[field] !== "consignee" ? "consignor" : field === "is_test" ? testFlagNumber(payload[field]) : payload[field] })); if (entityUpdate[1] === "tickets" && payload.status === "escalated") updates = [...updates, { field: "escalation_state", value: "escalated" }];
         if (!updates.length) return error("VALIDATION_ERROR", "A supported update is required", 400, id, headers);
         const safeAuditFields = updates.map((update) => update.field).filter((field) => ["status", "escalation_state", "priority", "assigned_to_user_id", "deadline", "attempt", "severity", "settled_at", "measured_weight_kg", "billable_weight_kg"].includes(field));
         const auditBefore = safeAuditFields.length ? await env.DB.prepare(`SELECT ${safeAuditFields.join(", ")} FROM ${table} WHERE id = ? LIMIT 1`).bind(entityUpdate[2]).first<Record<string, unknown>>() : {};
         const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
         const endpoint = `PATCH /v1/${entityUpdate[1]}/${entityUpdate[2]}`; const existing = await idempotentResponse(env, idempotencyKey, current.client_id, endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
         const timestampClause = entityUpdate[1] === "wallet" ? "" : ", updated_at = CURRENT_TIMESTAMP";
-        await env.DB.prepare(`UPDATE ${table} SET ${updates.map((update) => `${update.field} = ?`).join(", ")}${timestampClause} WHERE id = ?`).bind(...updates.map((update) => update.value), entityUpdate[2]).run();
-        if (entityUpdate[1] === "wallet") await recalculateWalletBalances(env, current.client_id);
+        if (entityUpdate[1] === "billing" || entityUpdate[1] === "wallet") {
+          // No record-level status patch may silently undo settled money or
+          // change a shipment invoice outside its pricing/cancellation flow.
+          if (updates.length !== 1 || updates[0].field !== "status") return error("VALIDATION_ERROR", "Only a finance status transition is supported", 400, id, headers);
+          const financeEntity = entityUpdate[1];
+          const record = await env.DB.prepare(financeEntity === "billing"
+            ? "SELECT status, shipment_id, paid_at FROM billing_records WHERE id = ? AND client_id = ? LIMIT 1"
+            : "SELECT status FROM wallet_transactions WHERE id = ? AND client_id = ? LIMIT 1").bind(entityUpdate[2], current.client_id).first<{ status: string; shipment_id?: string | null; paid_at?: string | null }>();
+          if (!record) return error("NOT_FOUND", "Record not found", 404, id, headers);
+          if (auditBefore) auditBefore.status = record.status;
+          const transition = financeStatusTransition(financeEntity, record, requestedStatus);
+          if (!transition.allowed) return error("FINANCE_RECONCILIATION_REQUIRED", transition.reason, 409, id, headers);
+          if (!transition.unchanged) {
+            const statement = env.DB.prepare(`UPDATE ${table} SET status = ?${timestampClause} WHERE id = ? AND client_id = ? AND status = ?`).bind(requestedStatus, entityUpdate[2], current.client_id, record.status);
+            const result = financeEntity === "wallet"
+              ? (await env.DB.batch([statement, walletBalanceUpdate(env, current.client_id)]))[0]
+              : await statement.run();
+            if (Number(result?.meta?.changes ?? (result as { changes?: number } | undefined)?.changes ?? 0) !== 1) return error("FINANCE_RECORD_CHANGED", "Finance record changed. Refresh before retrying.", 409, id, headers);
+          }
+        } else {
+          await env.DB.prepare(`UPDATE ${table} SET ${updates.map((update) => `${update.field} = ?`).join(", ")}${timestampClause} WHERE id = ?`).bind(...updates.map((update) => update.value), entityUpdate[2]).run();
+        }
         await audit(env, ctx, auth, id, `${entityUpdate[1]}.updated`, entityUpdate[1], entityUpdate[2], { client_id: current.client_id, fields: updates.map((update) => update.field), ...activitySnapshotPair(auditBefore ?? {}, updates) });
         const serialized = JSON.stringify({ ok: true, data: { id: entityUpdate[2], ...Object.fromEntries(updates.map((update) => [update.field, update.value])) }, request_id: id }); await saveIdempotent(env, idempotencyKey, current.client_id, endpoint, 200, serialized, requestHash);
         return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });

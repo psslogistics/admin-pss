@@ -112,7 +112,7 @@ const DB = {
       return { first: () => statement.get(...args), all: () => ({ results: statement.all(...args) }), run: () => statement.run(...args) };
     } };
   },
-  async batch(queries) { sql.exec("BEGIN"); try { queries.forEach(q => q.run()); sql.exec("COMMIT"); } catch (e) { sql.exec("ROLLBACK"); throw e; } },
+  async batch(queries) { sql.exec("BEGIN"); try { const results=queries.map(q => q.run()); sql.exec("COMMIT"); return results; } catch (e) { sql.exec("ROLLBACK"); throw e; } },
 };
 sql.exec(`
 CREATE TABLE tracking_events(id,shipment_id,status,description,created_by_user_id,event_time,created_at);
@@ -631,8 +631,15 @@ console.log("Verified signed-in B2B rate/booking parity across named, scoped, an
   const override=await request("pricing/overrides",{shipment_id:masterShipment,component_code:"freight",new_amount:previousFreight+25,reason:"Synthetic credit invoice override",order_id:"credit-override-1"},true,"master-fixture");
   assert.equal(override.status,200,JSON.stringify(override.body));assert.ok(invoiceFor(masterShipment).amount>previousTotal,JSON.stringify({previousTotal,previousFreight,subtotal:snapshot.subtotal,gst:snapshot.gst,newAmount:invoiceFor(masterShipment).amount,result:override.body}));
   assert.equal(sumItems(masterShipment),invoiceFor(masterShipment).amount);assert.equal(ledgerCount(),ledgerBefore);
-  const voided=await request("billing/"+invoiceFor(masterShipment).id,{status:"void"},true,"master-fixture","PATCH");
-  assert.equal(voided.status,200,JSON.stringify(voided.body));
+  const blockedVoid=await request("billing/"+invoiceFor(masterShipment).id,{status:"void"},true,"master-fixture","PATCH");
+  assert.equal(blockedVoid.status,409,JSON.stringify(blockedVoid.body));
+  assert.equal(invoiceFor(masterShipment).status,"pending");
+  const blockedApproval=await request("billing/"+invoiceFor(masterShipment).id,{status:"approved",order_id:"credit-approval-test"},true,"master-fixture","PATCH");
+  assert.equal(blockedApproval.status,409,JSON.stringify(blockedApproval.body));
+  assert.equal(invoiceFor(masterShipment).status,"pending");
+  assert.equal(ledgerCount(),ledgerBefore);
+  // A pre-existing historical void record still must not be repriced.
+  sql.prepare("UPDATE billing_records SET status='void' WHERE id=?").run(invoiceFor(masterShipment).id);
   const voidAmount=invoiceFor(masterShipment).amount;
   const disallowed=await request("pricing/overrides",{shipment_id:masterShipment,component_code:"freight",new_amount:previousFreight+10,reason:"Synthetic override after void",order_id:"credit-override-void"},true,"master-fixture");
   assert.equal(disallowed.status,409,JSON.stringify(disallowed.body));assert.equal(invoiceFor(masterShipment).amount,voidAmount);assert.equal(ledgerCount(),ledgerBefore);
@@ -761,3 +768,45 @@ const walletBalance = () => sql.prepare("SELECT SUM(CASE WHEN type = 'debit' THE
   assert.equal(getProviderShipmentCalls(),providerCalls+1);
 }
 console.log("Atomic wallet rollback and deferred booking recovery passed.");
+
+// Real route: status-only edits cannot reverse paid invoices or posted wallet entries.
+{
+  const paid=sql.prepare("SELECT id FROM billing_records WHERE status='paid' LIMIT 1").get();
+  assert.ok(paid);
+  const denied=await request("billing/"+paid.id,{status:"approved",order_id:"paid-approval"},true,"master-fixture","PATCH");
+  assert.equal(denied.status,409,JSON.stringify(denied.body));
+  assert.equal(sql.prepare("SELECT status FROM billing_records WHERE id=?").get(paid.id).status,"paid");
+  const before=walletBalance();
+  for(const target of ["pending","rejected","void","approved"]){
+    const result=await request("wallet/seed",{status:target,order_id:"protected-"+target},true,"master-fixture","PATCH");
+    assert.equal(result.status,409,JSON.stringify(result.body));
+  }
+  assert.equal(sql.prepare("SELECT status FROM wallet_transactions WHERE id='seed'").get().status,"posted");
+  assert.equal(walletBalance(),before);
+  sql.prepare("INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('manual-pending-qa','mock','credit',37,'pending')").run();
+  const approval=await request("wallet/manual-pending-qa",{status:"approved",order_id:"manual-approved-qa"},true,"master-fixture","PATCH");
+  assert.equal(approval.status,200,JSON.stringify(approval.body));
+  assert.equal(walletBalance(),before+37);
+  const replay=await request("wallet/manual-pending-qa",{status:"approved",order_id:"manual-approved-qa"},true,"master-fixture","PATCH");
+  assert.equal(replay.status,200);assert.equal(walletBalance(),before+37);
+  const back=await request("wallet/manual-pending-qa",{status:"pending",order_id:"manual-back-qa"},true,"master-fixture","PATCH");
+  assert.equal(back.status,409);assert.equal(walletBalance(),before+37);
+  const posted=await request("wallet/manual-pending-qa",{status:"posted",order_id:"manual-posted-qa"},true,"master-fixture","PATCH");
+  assert.equal(posted.status,200,JSON.stringify(posted.body));assert.equal(walletBalance(),before+37);
+  sql.prepare("INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('pending-atomic-qa','mock','credit',15,'pending')").run();
+  sql.exec("CREATE TRIGGER reject_atomic_balance BEFORE UPDATE OF balance_after ON wallet_transactions WHEN NEW.id='pending-atomic-qa' BEGIN SELECT RAISE(ABORT,'synthetic balance failure'); END");
+  const failed=await request("wallet/pending-atomic-qa",{status:"approved",order_id:"atomic-approval-qa"},true,"master-fixture","PATCH");
+  assert.equal(failed.status,500,JSON.stringify(failed.body));
+  assert.equal(sql.prepare("SELECT status FROM wallet_transactions WHERE id='pending-atomic-qa'").get().status,"pending");
+  assert.equal(walletBalance(),before+37);
+  sql.exec("DROP TRIGGER reject_atomic_balance");
+  const recovered=await request("wallet/pending-atomic-qa",{status:"approved",order_id:"atomic-approval-qa"},true,"master-fixture","PATCH");
+  assert.equal(recovered.status,200,JSON.stringify(recovered.body));
+  assert.equal(walletBalance(),before+52);
+  sql.prepare("INSERT INTO billing_records(id,client_id,amount,status) VALUES ('manual-invoice-qa','mock',37,'pending')").run();
+  const manual=await request("billing/manual-invoice-qa",{status:"approved",order_id:"manual-invoice-approval"},true,"master-fixture","PATCH");
+  assert.equal(manual.status,200,JSON.stringify(manual.body));
+  assert.equal(sql.prepare("SELECT status,paid_at FROM billing_records WHERE id='manual-invoice-qa'").get().status,"approved");
+  assert.equal(sql.prepare("SELECT paid_at FROM billing_records WHERE id='manual-invoice-qa'").get().paid_at,null);
+  console.log("Finance status transitions protect settled invoices and ledger while retaining manual adjustment approvals.");
+}
