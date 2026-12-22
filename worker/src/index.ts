@@ -6393,6 +6393,7 @@ const worker = {
             pricingQuote = recalculatedQuote;
           } catch (caught) { const reason = caught instanceof Error ? caught.message : "PRICING_FAILED"; const knownCodes = new Set(["PRICING_NOT_CONFIGURED", "PRICING_ADDRESS_REQUIRED", "INVALID_ACCOUNT_CODE", "RTO_SOURCE_REQUIRED", "RTO_SOURCE_NOT_FOUND", "RTO_SOURCE_INVALID"]); const code = knownCodes.has(reason) ? reason : "PRICING_INVALID"; return error(code, code === "PRICING_NOT_CONFIGURED" ? "A published Delhivery B2B PSS rate card is not configured for this client" : code === "RTO_SOURCE_REQUIRED" ? "An original shipment is required to price an RTO" : code === "RTO_SOURCE_NOT_FOUND" ? "The original shipment pricing snapshot could not be found" : "The shipment could not be priced using the client PSS rate card", 409, id, headers); }
         }
+        if (creditBooking && !pricingQuote) return error("CREDIT_PRICING_REQUIRED", "A verified PSS rate card is required before an internal credit shipment can be booked.", 409, id, headers);
         if (pricingQuote && creditBooking) pricingQuote = { ...pricingQuote, client_breakdown_json: JSON.stringify({
           client_risk_type: payload.risk_type === "carrier" ? "carrier" : "owner",
           client_payment_mode: String(payload.payment_mode ?? "prepaid").trim().toLowerCase(),
