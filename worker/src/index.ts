@@ -450,6 +450,10 @@ function requireClient(auth: Auth, requested: unknown) {
   if (auth.kind === "api") return auth.clientId ?? null;
   if (auth.system) return requestedId || (auth.clientIds.size === 1 ? [...auth.clientIds][0] : null);
   if (requestedId && auth.clientIds.has(requestedId)) return requestedId;
+  // An explicit out-of-scope employee selection must never silently fall back
+  // to a different assigned client (especially on quotes and booking writes).
+  // API-key and existing client-portal fallback behavior is unchanged.
+  if (requestedId && auth.audience === "employee") return null;
   if (auth.clientId) return auth.clientId;
   if (auth.clientIds.size === 1) return [...auth.clientIds][0];
   return null;

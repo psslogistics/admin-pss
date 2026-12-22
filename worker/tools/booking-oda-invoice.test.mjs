@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { buildEmployeeBookingPayload, buildEmployeeQuotePayload, validPieceCount, validateEmployeeBooking } from "../../lib/employee-booking-payload.ts";
 
 // Exercise the booking-pricing and confirmed-billing implementations with ephemeral local SQL.
 globalThis.fetch = async () => { throw new Error("Unexpected external HTTP request in isolated test"); };
@@ -12,8 +13,10 @@ const adapters = `
 const realAuthenticate = authenticate;
 authenticate = async (request, env) => request.headers.get("Authorization") === "Bearer synthetic-panel-user"
   ? { kind: "user", userId: "synthetic-panel", clientIds: new Set(["mock"]), roles: new Set(["client"]), system: false, audience: "client", scopes: new Set(), permissions: new Set(["quotes.create","shipments.create","shipments.read","billing.read"]) }
-  : realAuthenticate(request, env);
-resolveDelhiveryProviderAccountId = async () => "fixture-account";
+  : request.headers.get("Authorization") === "Bearer synthetic-employee-user"
+    ? { kind: "user", userId: "synthetic-employee", clientIds: new Set(["mock"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.booking.create","admin.shipments.view"]) }
+    : realAuthenticate(request, env);
+resolveDelhiveryProviderAccountId = async (_env, _client, requested) => requested ?? "fixture-account";
 bookingProviderAccountDiagnostics = async (env, _client, requested) => ({ eligible: [await env.DB.prepare("SELECT id, account_name FROM provider_accounts WHERE id = ?").bind(requested ?? "fixture-account").first()].filter(Boolean), accounts: [] });
 verifyDelhiveryServiceability = async (_env, _from, to) => ({ ok: true, provenance: "live_provider", origin: {}, destination: { oda: to === "000001" } });
 let providerShipmentCalls = 0;
@@ -134,7 +137,7 @@ async function request(path, body, authorized = true, credential = key) {
   const pending = [];
   const response = await worker.fetch(new Request("https://local.invalid/v1/" + path, {
     method: body ? "POST" : "GET",
-    headers: { ...(authorized ? { Authorization: credential === "panel-fixture" ? "Bearer synthetic-panel-user" : "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": body?.order_id ?? "mock" },
+    headers: { ...(authorized ? { Authorization: credential === "panel-fixture" ? "Bearer synthetic-panel-user" : credential === "employee-fixture" ? "Bearer synthetic-employee-user" : "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": body?.order_id ?? "mock" },
     body: body ? JSON.stringify(body) : undefined,
   }), { DB, FILES: { put: async (k,v) => objects.set(k,v), delete: async k => objects.delete(k) } }, { waitUntil: promise => pending.push(promise) });
   await Promise.all(pending);
@@ -512,6 +515,53 @@ for (const [providerAccount, divisor] of [["fixture-six",4500],["fixture-ten",28
   }
 }
 console.log("Verified signed-in B2B rate/booking parity across named, scoped, and inherited divisors; API-key behavior unchanged.");
+{
+  // Use the exact shared Employee form request builder at the Worker HTTP boundary.
+  const employeeRequest=(path,body)=>request(path,body,true,"employee-fixture");
+  const doc=new File(["%PDF-1.4\n%%EOF"],"invoice.pdf",{type:"application/pdf"});
+  const party={address:"Synthetic address",city:"Delhi",state:"Delhi",pincode:"000000",phone:"0000000000"};
+  const input={clientName:"Synthetic client",providerAccountId:"fixture-ten",invoiceReference:"EMP-ORDER-01",
+    consignor:"Mock",consignee:"Mock",consignorAddress:party,consigneeAddress:{...party,pincode:"000002"},
+    origin:"Mock origin",destination:"Mock destination",description:"Synthetic goods",weight:"20",pieces:"2",value:"1500",
+    invoices:[doc],dimensionMode:"individual",dimensions:[{length:"100",width:"50",height:"50"},{length:"20",width:"30",height:"40"}],
+    riskType:"owner",paymentMode:"prepaid",appointmentDelivery:false,csdArmyMall:false,ewayNumber:"",ewayDocument:null};
+  for(const bad of ["", "0","1.5","1e309","10001","-1"]) assert.equal(validPieceCount(bad),0);
+  assert.equal(validPieceCount("10000"),10000);
+  assert.match(validateEmployeeBooking({...input,invoiceReference:""}),/invoice reference/);
+  assert.match(validateEmployeeBooking({...input,invoices:[]}),/invoice/);
+  assert.match(validateEmployeeBooking({...input,value:"50000"}),/E-Way Bill/);
+  assert.match(validateEmployeeBooking({...input,pieces:"3"}),/dimensions/);
+  const quote=await employeeRequest("pricing/quotes",buildEmployeeQuotePayload("mock",input));
+  assert.equal(quote.status,200,JSON.stringify(quote.body));
+  const review={...input,quote:quote.body.data,attemptId:"test-employee-booking"};
+  const payload=await buildEmployeeBookingPayload("mock",review);
+  assert.equal(payload.description,input.description);
+  assert.equal(payload.provider_account_id,"fixture-ten");
+  assert.equal(payload.invoice_documents.length,1);
+  await assert.rejects(buildEmployeeBookingPayload("unassigned-client",review),/quote does not match/);
+  await assert.rejects(buildEmployeeBookingPayload("mock",{...review,invoices:[new File(["not PDF"],"invoice.pdf",{type:"application/pdf"})]}),/Invalid document content/);
+  const missingRef=await employeeRequest("shipments",{...payload,order_id:undefined,invoice_reference:undefined});
+  assert.equal(missingRef.body.error.code,"ORDER_ID_REQUIRED");
+  const missingDoc=await employeeRequest("shipments",{...payload,invoice_documents:undefined});
+  assert.equal(missingDoc.body.error.code,"INVOICE_DOCUMENT_REQUIRED");
+  assert.equal((await employeeRequest("pricing/quotes",{...buildEmployeeQuotePayload("mock",input),client_id:"unassigned-client"})).status,403);
+  assert.equal((await employeeRequest("shipments",{...payload,client_id:"unassigned-client"})).status,403);
+  const callsBefore=getProviderShipmentCalls();
+  const booked=await employeeRequest("shipments",payload);
+  assert.equal(booked.status,201,JSON.stringify(booked.body));
+  assert.equal(sql.prepare("SELECT COUNT(*) AS count FROM shipment_documents WHERE shipment_id=?").get(booked.body.data.id).count,1);
+  assert.equal((await employeeRequest("shipments",payload)).body.data.id,booked.body.data.id);
+  assert.equal(getProviderShipmentCalls(),callsBefore+1);
+  const high={...input,invoiceReference:"EMP-ORDER-02",value:"50000",ewayNumber:"123456789012",ewayDocument:new File(["%PDF-1.4\n%%EOF"],"eway.pdf",{type:"application/pdf"})};
+  const highQuote=await employeeRequest("pricing/quotes",buildEmployeeQuotePayload("mock",high));
+  assert.equal(highQuote.status,200,JSON.stringify(highQuote.body));
+  const highPayload=await buildEmployeeBookingPayload("mock",{...high,quote:highQuote.body.data,attemptId:"test-employee-high"});
+  const highBooked=await employeeRequest("shipments",highPayload);
+  assert.equal(highBooked.status,201,JSON.stringify(highBooked.body));
+  assert.equal(sql.prepare("SELECT COUNT(*) AS count FROM shipment_documents WHERE shipment_id=?").get(highBooked.body.data.id).count,2);
+  console.log("Employee form payload: quote scope, invoice-before-provider, mixed dimensions, E-Way Bill, and replay passed.");
+}
+
 {
   // No original panel-weight marker: legacy recorded measurements remain untouched.
   const legacy = sql.prepare("SELECT w.shipment_id, w.declared_volumetric_weight_kg FROM weight_reconciliations w JOIN pricing_shipment_snapshots ps ON ps.shipment_id=w.shipment_id WHERE json_extract(ps.original_client_breakdown_json,'$.billing_weight_basis') IS NULL LIMIT 1").get();
