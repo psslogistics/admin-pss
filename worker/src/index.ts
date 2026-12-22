@@ -5901,8 +5901,9 @@ const worker = {
             SUM(CASE WHEN p.enabled = 1 THEN 1 ELSE 0 END) AS enabled_policy_count
           FROM provider_accounts pa
           LEFT JOIN provider_account_client_policies p ON p.provider_account_id = pa.id
+          ${auth.system ? "" : auth.clientIds.size ? `WHERE pa.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})` : "WHERE 1 = 0"}
           GROUP BY pa.id
-          ORDER BY pa.provider, pa.account_name`).all<Record<string, unknown>>();
+          ORDER BY pa.provider, pa.account_name`).bind(...(auth.system ? [] : [...auth.clientIds])).all<Record<string, unknown>>();
         const data = rows.results.map((row) => {
           const eligibility = providerAccountEligibility(env, { ...row, policy_exists: Number(row.policy_count ?? 0) > 0, policy_enabled: Number(row.enabled_policy_count ?? 0) > 0 });
           const safe = { ...row }; delete safe.credential_secret_name;
@@ -5912,7 +5913,7 @@ const worker = {
       }
       const providerPolicyMatch = route.match(/^\/provider-account-policies\/([^/]+)$/);
       if (providerPolicyMatch && request.method === "PUT") {
-        if (!hasScope(auth, "provider_accounts.manage") || !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Provider account policy management permission required", 403, id, headers);
+        if (auth.kind !== "user" || !auth.userId || (!auth.system && (auth.revokedPermissions?.has("integrations.manage") || auth.revokedPermissions?.has("admin.integrations.manage"))) || !hasScope(auth, "provider_accounts.manage") || !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Provider account policy management permission required", 403, id, headers);
         const account = await env.DB.prepare("SELECT id, provider, client_id, status FROM provider_accounts WHERE id = ? LIMIT 1").bind(providerPolicyMatch[1]).first<{ id: string; provider: CourierProvider; client_id: string | null; status: string }>();
         if (!account || account.status !== "active") return error("NOT_FOUND", "Active provider account not found", 404, id, headers);
         const payload = await bodyJson(request, 32 * 1024 * 1024);
@@ -5924,15 +5925,32 @@ const worker = {
         const notes = payload.notes === undefined || payload.notes === null || payload.notes === "" ? null : String(payload.notes).trim();
         if (!clientId || typeof enabled !== "boolean" || !Number.isInteger(priority) || priority < 0 || priority > 100000 || !Number.isFinite(confidence) || confidence < 0 || confidence > 100 || (notes && notes.length > 500)) return error("VALIDATION_ERROR", "Client, enabled, priority, confidence score, and notes are invalid", 400, id, headers);
         if (!auth.system && !canAccessClient(auth, clientId)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
-        const key = request.headers.get("Idempotency-Key"); if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
+        if (account.client_id && account.client_id !== clientId) return error("NOT_FOUND", "Active provider account not found", 404, id, headers);
+        const key = request.headers.get("Idempotency-Key"); if (!key || key.length > 128) return error("IDEMPOTENCY_KEY_REQUIRED", "A valid Idempotency-Key is required", 400, id, headers);
         const requestHash = await payloadFingerprint(payload); const endpoint = `PUT /v1/provider-account-policies/${account.id}`;
         const existing = await idempotentResponse(env, key, auth.userId ?? "system", endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
-        await env.DB.prepare(`INSERT INTO provider_account_client_policies (provider_account_id, client_id, enabled, priority, confidence_score, rate_card_id, notes, updated_by_user_id, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-          ON CONFLICT(provider_account_id, client_id) DO UPDATE SET enabled = excluded.enabled, priority = excluded.priority, confidence_score = excluded.confidence_score, rate_card_id = excluded.rate_card_id, notes = excluded.notes, updated_by_user_id = excluded.updated_by_user_id, updated_at = CURRENT_TIMESTAMP`).bind(account.id, clientId, enabled ? 1 : 0, priority, confidence, rateCardId, notes, auth.userId ?? "system").run();
-        await audit(env, ctx, auth, id, "provider_account_client_policy.updated", "provider_account_client_policy", `${account.id}:${clientId}`, { provider: account.provider, client_id: clientId, enabled, priority, confidence_score: confidence, rate_card_id: rateCardId });
+        const actor = auth.userId;
         const serialized = JSON.stringify({ ok: true, data: { provider_account_id: account.id, client_id: clientId, enabled, priority, confidence_score: confidence, rate_card_id: rateCardId, notes }, request_id: id });
-        await saveIdempotent(env, key, auth.userId ?? "system", endpoint, 200, serialized, requestHash);
+        try {
+          const results = await env.DB.batch([
+            env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(key,actor,endpoint),
+            env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at)
+              SELECT ?,?,?,?,200,?,datetime('now','+24 hours') WHERE EXISTS(SELECT 1 FROM provider_accounts WHERE id=? AND status='active' AND (client_id IS NULL OR client_id=?))`).bind(key,actor,endpoint,requestHash,serialized,account.id,clientId),
+            env.DB.prepare(`INSERT INTO provider_account_client_policies (provider_account_id, client_id, enabled, priority, confidence_score, rate_card_id, notes, updated_by_user_id, updated_at)
+              SELECT ?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP WHERE EXISTS(SELECT 1 FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND response_body=?)
+              ON CONFLICT(provider_account_id, client_id) DO UPDATE SET enabled=excluded.enabled,priority=excluded.priority,confidence_score=excluded.confidence_score,rate_card_id=excluded.rate_card_id,notes=excluded.notes,updated_by_user_id=excluded.updated_by_user_id,updated_at=CURRENT_TIMESTAMP`).bind(account.id,clientId,enabled?1:0,priority,confidence,rateCardId,notes,actor,key,actor,endpoint,serialized),
+          ]);
+          if (Number(results[1]?.meta?.changes ?? 0) !== 1) {
+            const raced=await idempotentResponse(env,key,actor,endpoint,requestHash);
+            if(raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+            return error("CONFLICT","Provider account changed; refresh before updating client policy",409,id,headers);
+          }
+        } catch(cause) {
+          const raced=await idempotentResponse(env,key,actor,endpoint,requestHash);
+          if(raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+          throw cause;
+        }
+        await audit(env, ctx, auth, id, "provider_account_client_policy.updated", "provider_account_client_policy", `${account.id}:${clientId}`, { provider: account.provider, client_id: clientId, enabled, priority, confidence_score: confidence, rate_card_id: rateCardId });
         return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
       }
       if (route === "/kyc-status" && request.method === "GET") {
@@ -5978,20 +5996,54 @@ const worker = {
         return json({ ok: true, data: rows.results.map((row) => { const value = row as Record<string, unknown>; let capabilities: unknown[] = []; try { capabilities = JSON.parse(String(value.capabilities_json ?? "[]")); } catch { capabilities = []; } const safe = { ...value }; delete safe.capabilities_json; return { ...safe, capabilities }; }) }, 200, headers);
       }
       if (route === "/provider-accounts" && request.method === "POST") {
-        if (!hasScope(auth, "provider_accounts.manage") || !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Provider account management permission required", 403, id, headers);
-        const payload = await bodyJson(request); const provider = String(payload.provider ?? "").toLowerCase(); const accountName = String(payload.account_name ?? "").trim(); const accountType = String(payload.account_type ?? "production").toLowerCase(); const secretName = String(payload.credential_secret_name ?? "").trim(); const clientId = payload.client_id === null || payload.client_id === undefined || payload.client_id === "" ? null : String(payload.client_id);
+        if (auth.kind !== "user" || !auth.userId || (!auth.system && (auth.revokedPermissions?.has("integrations.manage") || auth.revokedPermissions?.has("admin.integrations.manage"))) || !hasScope(auth, "provider_accounts.manage") || !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Provider account management permission required", 403, id, headers);
+        const payload = await bodyJson(request); const provider = String(payload.provider ?? "").toLowerCase(); const accountName = String(payload.account_name ?? "").trim(); const accountType = String(payload.account_type ?? "production").toLowerCase(); const secretName = String(payload.credential_secret_name ?? "").trim(); const clientId = payload.client_id === null || payload.client_id === undefined || payload.client_id === "" ? null : String(payload.client_id).trim();
         if (!new Set(["delhivery", "ekart", "trackon", "xpressbees", "rivigo"]).has(provider) || !accountName || accountName.length > 120 || !new Set(["production", "staging"]).has(accountType) || !/^[A-Z][A-Z0-9_]{2,63}$/.test(secretName)) return error("VALIDATION_ERROR", "Invalid provider account details", 400, id, headers);
         if (!auth.system && (!clientId || !canAccessClient(auth, clientId))) return error("FORBIDDEN", "Provider account client scope is not allowed", 403, id, headers);
+        // Binding a new secret name is equivalent to assigning a server-side
+        // credential to a courier. Only the organization can provision one;
+        // scoped admins can reuse an existing dedicated credential that does
+        // not also belong to another client or a shared account.
+        if (!auth.system) {
+          const owned = await env.DB.prepare("SELECT id FROM provider_accounts WHERE provider=? AND credential_secret_name=? AND client_id=? AND NOT EXISTS (SELECT 1 FROM provider_accounts other WHERE other.credential_secret_name=? AND (other.client_id IS NOT ? OR other.provider<>?)) LIMIT 1").bind(provider, secretName, clientId, secretName, clientId, provider).first();
+          if (!owned) return error("FORBIDDEN", "A new courier credential binding must be provisioned by Super Admin", 403, id, headers);
+        }
+        // Prevent unrelated application secrets (Supabase/R2/auth keys,
+        // webhook signing secrets and URLs) from being sent to a courier.
+        const credentialNames: Record<string, RegExp> = {
+          delhivery: /^DELHIVERY_(?:API_TOKEN|TOKEN_[A-Z0-9_]+)$/,
+          ekart: /^EKART_(?:API_KEY|TOKEN_[A-Z0-9_]+|CREDENTIALS_JSON(?:_[A-Z0-9_]+)?)$/,
+          trackon: /^TRACKON_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/,
+          xpressbees: /^XPRESSBEES_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/,
+          rivigo: /^RIVIGO_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/,
+        };
+        if (!credentialNames[provider].test(secretName)) return error("VALIDATION_ERROR", "Use a courier-specific credential binding name", 400, id, headers);
+        const key = request.headers.get("Idempotency-Key"); if (!key || key.length > 128) return error("IDEMPOTENCY_KEY_REQUIRED", "A valid Idempotency-Key is required", 400, id, headers);
+        const actor = auth.userId; const requestHash = await payloadFingerprint(payload); const endpoint = "POST /v1/provider-accounts";
+        const previous = await idempotentResponse(env, key, actor, endpoint, requestHash); if (previous) return new Response(previous.response_body, { status: previous.response_status, headers: { ...headers, "content-type": "application/json" } });
         if (clientId) { const client = await supabaseGet<{ id: string; status: string }>(env, `client_accounts?id=eq.${encodeURIComponent(clientId)}&status=eq.active&select=id,status`, auth.accessToken ?? ""); if (!client.length) return error("NOT_FOUND", "Client account not found", 404, id, headers); }
-        const duplicate = await env.DB.prepare("SELECT id FROM provider_accounts WHERE provider = ? AND account_name = ? LIMIT 1").bind(provider, accountName).first<{ id: string }>(); if (duplicate) return error("CONFLICT", "Provider account name already exists", 409, id, headers);
-        const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers); const requestHash = await payloadFingerprint(payload); const endpoint = "POST /v1/provider-accounts"; const existing = await idempotentResponse(env, idempotencyKey, auth.userId ?? "system", endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
-        const accountId = crypto.randomUUID(); const capabilities = Array.isArray(payload.capabilities) ? payload.capabilities.filter((value): value is string => typeof value === "string").slice(0, 20) : []; await env.DB.prepare("INSERT INTO provider_accounts (id, provider, account_name, account_type, credential_secret_name, client_id, capabilities_json, status, activation_status, available_for_clients, booking_enabled, tracking_enabled, quotes_enabled, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 'pending_verification', 0, 0, 0, 0, ?)").bind(accountId, provider, accountName, accountType, secretName, clientId, JSON.stringify(capabilities), auth.userId ?? "system").run(); await audit(env, ctx, auth, id, "provider_account.created", "provider_account", accountId, { provider, account_name: accountName, client_id: clientId, credential_secret_name: secretName, activation_status: "pending_verification" }); const serialized = JSON.stringify({ ok: true, data: { id: accountId, provider, account_name: accountName, account_type: accountType, client_id: clientId, capabilities, status: "active", activation_status: "pending_verification", eligible_for_booking: false }, request_id: id }); await saveIdempotent(env, idempotencyKey, auth.userId ?? "system", endpoint, 201, serialized, requestHash); return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
+        const accountId = crypto.randomUUID(); const capabilities = Array.isArray(payload.capabilities) ? payload.capabilities.filter((value): value is string => typeof value === "string").slice(0, 20) : [];
+        const serialized = JSON.stringify({ ok: true, data: { id: accountId, provider, account_name: accountName, account_type: accountType, client_id: clientId, capabilities, status: "active", activation_status: "pending_verification", eligible_for_booking: false }, request_id: id });
+        try {
+          await env.DB.batch([
+            env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(key,actor,endpoint),
+            env.DB.prepare("INSERT INTO idempotency_keys (idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at) VALUES (?,?,?,?,201,?,datetime('now','+24 hours'))").bind(key,actor,endpoint,requestHash,serialized),
+            env.DB.prepare("INSERT INTO provider_accounts (id, provider, account_name, account_type, credential_secret_name, client_id, capabilities_json, status, activation_status, available_for_clients, booking_enabled, tracking_enabled, quotes_enabled, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 'pending_verification', 0, 0, 0, 0, ?)").bind(accountId, provider, accountName, accountType, secretName, clientId, JSON.stringify(capabilities), actor),
+          ]);
+        } catch (cause) {
+          const raced = await idempotentResponse(env,key,actor,endpoint,requestHash);
+          if (raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+          if (String(cause).includes("UNIQUE constraint failed: provider_accounts.provider, provider_accounts.account_name")) return error("CONFLICT","Provider account name already exists",409,id,headers);
+          throw cause;
+        }
+        await audit(env, ctx, auth, id, "provider_account.created", "provider_account", accountId, { provider, account_name: accountName, client_id: clientId, activation_status: "pending_verification" });
+        return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
       }
       const providerAccountMatch = route.match(/^\/provider-accounts\/([^/]+)$/);
       if (providerAccountMatch && request.method === "PATCH") {
-        if (!hasScope(auth, "provider_accounts.manage") || !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Provider account management permission required", 403, id, headers);
-        const account = await env.DB.prepare("SELECT id, client_id, credential_secret_name, provider FROM provider_accounts WHERE id = ? LIMIT 1").bind(providerAccountMatch[1]).first<{ id: string; client_id: string | null; credential_secret_name: string; provider: CourierProvider }>();
-        if (!account) return error("NOT_FOUND", "Provider account not found", 404, id, headers);
+        if (auth.kind !== "user" || !auth.userId || (!auth.system && (auth.revokedPermissions?.has("integrations.manage") || auth.revokedPermissions?.has("admin.integrations.manage"))) || !hasScope(auth, "provider_accounts.manage") || !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Provider account management permission required", 403, id, headers);
+        const account = await env.DB.prepare("SELECT id, client_id, credential_secret_name, provider, status, activation_status, available_for_clients, booking_enabled, tracking_enabled, quotes_enabled FROM provider_accounts WHERE id = ? LIMIT 1").bind(providerAccountMatch[1]).first<{ id: string; client_id: string | null; credential_secret_name: string; provider: CourierProvider; status: string; activation_status: string; available_for_clients: number; booking_enabled: number; tracking_enabled: number; quotes_enabled: number }>();
+        if (!account || (!auth.system && (!account.client_id || !canAccessClient(auth, account.client_id)))) return error("NOT_FOUND", "Provider account not found", 404, id, headers);
         const payload = await bodyJson(request);
         const activationStatus = payload.activation_status === undefined ? undefined : String(payload.activation_status);
         const status = payload.status === undefined ? undefined : String(payload.status);
@@ -6000,18 +6052,38 @@ const worker = {
         if (status !== undefined && !new Set(["active", "disabled"]).has(status)) return error("VALIDATION_ERROR", "Invalid provider account status", 400, id, headers);
         if (activationStatus !== undefined && !new Set(["pending_verification", "ready", "error", "disabled"]).has(activationStatus)) return error("VALIDATION_ERROR", "Invalid provider account activation status", 400, id, headers);
         if ([available, booking, tracking, quotes].some((value) => value === null)) return error("VALIDATION_ERROR", "Readiness flags must be booleans", 400, id, headers);
-        if (activationStatus === "ready" && !providerAccountConfigured(env, account.credential_secret_name)) return error("PROVIDER_CREDENTIAL_MISSING", "Add the matching Worker secret before marking this provider account ready", 409, id, headers);
-        if (activationStatus === "ready" && account.provider === "delhivery" && booking === 1 && available !== 1) return error("VALIDATION_ERROR", "A booking-ready account must be available to clients", 400, id, headers);
-        const key = request.headers.get("Idempotency-Key"); if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
-        const requestHash = await payloadFingerprint(payload); const endpoint = `PATCH /v1/provider-accounts/${account.id}`; const existing = await idempotentResponse(env, key, auth.userId ?? "system", endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
         const updates: Array<[string, string | number]> = []; if (status !== undefined) updates.push(["status", status]); if (activationStatus !== undefined) updates.push(["activation_status", activationStatus]); if (available !== undefined && available !== null) updates.push(["available_for_clients", available]); if (booking !== undefined && booking !== null) updates.push(["booking_enabled", booking]); if (tracking !== undefined && tracking !== null) updates.push(["tracking_enabled", tracking]); if (quotes !== undefined && quotes !== null) updates.push(["quotes_enabled", quotes]);
-        if (updates.length) await env.DB.prepare(`UPDATE provider_accounts SET ${updates.map(([field]) => `${field} = ?`).join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).bind(...updates.map(([, value]) => value), account.id).run();
-        await audit(env, ctx, auth, id, "provider_account.updated", "provider_account", account.id, Object.fromEntries(updates));
-        const serialized = JSON.stringify({ ok: true, data: { id: account.id, ...Object.fromEntries(updates) }, request_id: id }); await saveIdempotent(env, key, auth.userId ?? "system", endpoint, 200, serialized, requestHash); return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
-      }
-      if (providerAccountMatch && request.method === "PATCH") {
-        if (!hasScope(auth, "provider_accounts.manage") || !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Provider account management permission required", 403, id, headers);
-        const account = await env.DB.prepare("SELECT id, client_id, credential_secret_name FROM provider_accounts WHERE id = ? LIMIT 1").bind(providerAccountMatch[1]).first<{ id: string; client_id: string | null; credential_secret_name: string }>(); if (!account) return error("NOT_FOUND", "Provider account not found", 404, id, headers); if (!auth.system && (!account.client_id || !canAccessClient(auth, account.client_id))) return error("NOT_FOUND", "Provider account not found", 404, id, headers); const payload = await bodyJson(request); const status = payload.status === undefined ? undefined : String(payload.status); if (status !== undefined && !new Set(["active", "disabled"]).has(status)) return error("VALIDATION_ERROR", "Invalid provider account status", 400, id, headers); if (status === "active") { const secretValue = (env as unknown as Record<string, unknown>)[account.credential_secret_name]; if (typeof secretValue !== "string" || !secretValue.trim()) return error("PROVIDER_CREDENTIAL_MISSING", "Add the matching Worker secret before activating this provider account", 409, id, headers); } const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers); const requestHash = await payloadFingerprint(payload); const endpoint = `PATCH /v1/provider-accounts/${account.id}`; const existing = await idempotentResponse(env, idempotencyKey, auth.userId ?? "system", endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } }); if (status !== undefined) await env.DB.prepare("UPDATE provider_accounts SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(status, account.id).run(); await audit(env, ctx, auth, id, "provider_account.updated", "provider_account", account.id, { status }); const serialized = JSON.stringify({ ok: true, data: { id: account.id, ...(status ? { status } : {}) }, request_id: id }); await saveIdempotent(env, idempotencyKey, auth.userId ?? "system", endpoint, 200, serialized, requestHash); return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
+        if (!updates.length || Object.keys(payload).some(field => !["status","activation_status","available_for_clients","booking_enabled","tracking_enabled","quotes_enabled"].includes(field))) return error("VALIDATION_ERROR", "Only provider account status and readiness flags can be updated",400,id,headers);
+        const key = request.headers.get("Idempotency-Key"); if (!key || key.length > 128) return error("IDEMPOTENCY_KEY_REQUIRED", "A valid Idempotency-Key is required", 400, id, headers);
+        const actor = auth.userId; const requestHash = await payloadFingerprint(payload); const endpoint = `PATCH /v1/provider-accounts/${account.id}`; const previous = await idempotentResponse(env, key, actor, endpoint, requestHash); if (previous) return new Response(previous.response_body, { status: previous.response_status, headers: { ...headers, "content-type": "application/json" } });
+        const effectiveStatus = status ?? account.status, effectiveActivation = activationStatus ?? account.activation_status;
+        const effectiveAvailable = available ?? account.available_for_clients, effectiveBooking = booking ?? account.booking_enabled;
+        const enabling = status === "active" || activationStatus === "ready" || available === 1 || booking === 1 || tracking === 1 || quotes === 1;
+        if ((activationStatus === "ready" || (effectiveStatus === "active" && effectiveActivation === "ready" && enabling)) && !providerAccountConfigured(env, account.credential_secret_name)) return error("PROVIDER_CREDENTIAL_MISSING", "Add the matching Worker secret before marking this provider account ready", 409, id, headers);
+        if (effectiveStatus === "active" && effectiveActivation === "ready" && account.provider === "delhivery" && effectiveBooking === 1 && effectiveAvailable !== 1 && enabling) return error("VALIDATION_ERROR", "A booking-ready account must be available to clients", 400, id, headers);
+        const serialized = JSON.stringify({ ok: true, data: { id: account.id, ...Object.fromEntries(updates) }, request_id: id });
+        try {
+          // Reserve the replay record only if the state inspected above still
+          // matches. The idempotency record and update commit together, and a
+          // competing key reuse rolls both back.
+          const results = await env.DB.batch([
+            env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(key,actor,endpoint),
+            env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at)
+              SELECT ?,?,?,?,200,?,datetime('now','+24 hours') WHERE EXISTS (SELECT 1 FROM provider_accounts WHERE id=? AND client_id IS ? AND credential_secret_name=? AND status=? AND activation_status=? AND available_for_clients=? AND booking_enabled=? AND tracking_enabled=? AND quotes_enabled=?)`).bind(key,actor,endpoint,requestHash,serialized, account.id, account.client_id, account.credential_secret_name, account.status, account.activation_status, account.available_for_clients,account.booking_enabled,account.tracking_enabled,account.quotes_enabled),
+            env.DB.prepare(`UPDATE provider_accounts SET ${updates.map(([field]) => `${field} = ?`).join(", ")}, updated_at=CURRENT_TIMESTAMP WHERE id=? AND client_id IS ? AND EXISTS (SELECT 1 FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND response_body=?)`).bind(...updates.map(([,value])=>value),account.id,account.client_id,key,actor,endpoint,serialized),
+          ]);
+          if (Number(results[1]?.meta?.changes ?? 0) !== 1) {
+            const raced = await idempotentResponse(env,key,actor,endpoint,requestHash);
+            if (raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+            return error("CONFLICT","Provider account changed; refresh before updating readiness",409,id,headers);
+          }
+        } catch (cause) {
+          const raced = await idempotentResponse(env,key,actor,endpoint,requestHash);
+          if (raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+          throw cause;
+        }
+        await audit(env, ctx, auth, id, "provider_account.updated", "provider_account", account.id, { ...Object.fromEntries(updates),client_id:account.client_id });
+        return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
       }
       if (route === "/integration-requests" && request.method === "GET") {
         if (!hasScope(auth, "integrations.read")) return error("FORBIDDEN", "Integration visibility permission required", 403, id, headers);
