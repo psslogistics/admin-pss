@@ -16,7 +16,7 @@ This candidate implements persisted employee-owned shipment CSV schedules, not a
 
 ## Deployment prerequisites (all **pending**, no changes applied)
 
-1. Review and apply additive D1 migration `worker/migrations/202612220003_report_email_schedules.sql` (two tables and indexes). D1 deployment workflow applies migrations before Worker publish. The separate `supabase/migrations/20261222161500_report_delivery_authorization.sql` must be tracked in the canonical Supabase repository and applied by an authorized database owner. Verify service-role RPC grants; do not grant authenticated/anon execution.
+1. Review and apply additive D1 migration `worker/migrations/202612220003_report_email_schedules.sql` (two tables and indexes). D1 deployment workflow applies migrations before Worker publish. The separate `supabase/migrations/20261222163121_report_delivery_authorization.sql` was applied to PSS Supabase on 22 December 2026 with migration version 20261222163121. Verified SECURITY INVOKER and service_role-only execution; authenticated/anon denied. No user permissions were granted.
 2. Confirm PSS ownership of a sending DNS zone and onboard approved sender through Cloudflare Email Service (or separately approve a compatible provider). Confirm the specific destination addresses are **Cloudflare verified destinations** in the same account, and each client has authorized its recipient. An allowlist alone is not proof of Cloudflare verification.
 3. Add a Worker email binding **only after** sender/destination ownership is verified. Restrict both sender and destination addresses at the binding level. Example schematic, not a live config:
 
@@ -39,3 +39,4 @@ All schedule endpoints require authenticated staff and an exact `client_id`. `GE
 - `node --experimental-strip-types --test worker/tools/scheduled-job-status.test.mjs worker/tools/ticket-sla-sweep.test.mjs` — verifies all three cron sweeps remain independently observable. Successful dispatch sweep does not imply email delivery.
 - `PGLITE_MODULE_PATH=<isolated-installed-module> node worker/tools/report-email-auth-rpc-acceptance.mjs` — the actual Supabase SQL in isolated Postgres with anon, authenticated, service-role authorization checks. No production dependency was added.
 - `npm run test:report-schedule-preview`; TypeScript and exact Next build; `npx wrangler deploy --config worker/wrangler.jsonc --dry-run` (no production change).
+
