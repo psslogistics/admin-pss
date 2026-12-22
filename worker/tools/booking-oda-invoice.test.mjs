@@ -15,13 +15,24 @@ authenticate = async (request, env) => request.headers.get("Authorization") === 
   ? { kind: "user", userId: "synthetic-panel", clientIds: new Set(["mock"]), roles: new Set(["client"]), system: false, audience: "client", scopes: new Set(), permissions: new Set(["quotes.create","shipments.create","shipments.read","billing.read"]) }
   : request.headers.get("Authorization") === "Bearer synthetic-employee-user"
     ? { kind: "user", userId: "synthetic-employee", clientIds: new Set(["mock"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.booking.create","admin.shipments.view"]) }
-    : realAuthenticate(request, env);
+    : request.headers.get("Authorization") === "Bearer synthetic-master-user"
+      ? { kind: "user", userId: "synthetic-master", clientIds: new Set(["mock"]), roles: new Set(["super_admin"]), system: true, audience: "system", scopes: new Set(), permissions: new Set() }
+      : realAuthenticate(request, env);
 resolveDelhiveryProviderAccountId = async (_env, _client, requested) => requested ?? "fixture-account";
 bookingProviderAccountDiagnostics = async (env, _client, requested) => ({ eligible: [await env.DB.prepare("SELECT id, account_name FROM provider_accounts WHERE id = ?").bind(requested ?? "fixture-account").first()].filter(Boolean), accounts: [] });
 verifyDelhiveryServiceability = async (_env, _from, to) => ({ ok: true, provenance: "live_provider", origin: {}, destination: { oda: to === "000001" } });
 let providerShipmentCalls = 0;
 const getProviderShipmentCalls = () => providerShipmentCalls;
-safeProviderRequest = async (_env, _provider, action, payload) => { if (action === "shipments") providerShipmentCalls++; return providerTestDouble(action, payload); };
+safeProviderRequest = async (env, _provider, action, payload) => {
+  if (action === "shipments") providerShipmentCalls++;
+  const result=providerTestDouble(action,payload);
+  if (action==="shipments" && result?.status==="accepted" && result.lr_number && payload.shipment_id) {
+    const current=await env.DB.prepare("SELECT status FROM shipments WHERE id=?").bind(payload.shipment_id).first();
+    // The manual retry endpoint relies on safeProviderRequest's persistence.
+    if(current?.status==="exception") await env.DB.prepare("UPDATE shipments SET lr_number=?, master_awb=?, tracking_number=?, provider_reference=?, provider_sync_status='confirmed' WHERE id=?").bind(result.lr_number,result.master_awb,result.tracking_number,result.providerReference,payload.shipment_id).run();
+  }
+  return result;
+};
 loadBookingKyc = async () => ({ available: true, profile: { status: "approved", gst_number: "MOCK-GSTIN", pan_number: "MOCK-PAN", aadhaar_number: "MOCK-AADHAAR" } });
 `;
 const bundled = await build({
@@ -99,7 +110,7 @@ sql.exec(`
 CREATE TABLE tracking_events(id,shipment_id,status,description,created_by_user_id,event_time,created_at);
 CREATE TABLE provider_accounts(id,provider,account_name);
 INSERT INTO provider_accounts VALUES ('fixture-account','delhivery',''),('fixture-six','delhivery','PSSCHANDIGARHCARGO6 B2BC'),('fixture-ten','delhivery','PSSLOGISTICS10 B2BC'),('fixture-custom','delhivery','PSS CUSTOM B2BC'),('fixture-inherited','delhivery','PSS GENERIC B2BC'),('fixture-books','delhivery','PSSBOOKSCFT10 B2BC');
-CREATE TABLE shipment_documents(id,shipment_id,client_id,object_key,original_filename,content_type,file_size_bytes,uploaded_by_user_id);
+CREATE TABLE shipment_documents(id,shipment_id,client_id,object_key,original_filename,content_type,file_size_bytes,uploaded_by_user_id,created_at DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE idempotency_keys(idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at,PRIMARY KEY(idempotency_key,client_id,endpoint));
 CREATE TABLE activity_events(id,actor_user_id,client_id,shipment_id,action,entity_type,entity_id,details_json,created_at);
 CREATE TABLE pricing_provider_costs(id,shipment_id,client_id,provider,provider_account_id,provider_amount,provider_status);
@@ -133,13 +144,13 @@ sql.exec("INSERT INTO api_key_scopes VALUES ('fixture','billing.read'),('fixture
 const operatorKey = crypto.randomUUID();
 sql.prepare("INSERT INTO api_keys VALUES ('operator','mock',?,'active',NULL,NULL)").run(createHash("sha256").update(operatorKey).digest("hex"));
 sql.exec("INSERT INTO api_key_scopes VALUES ('operator','weight.manage'),('operator','weight_dispute.resolve')");
-async function request(path, body, authorized = true, credential = key) {
+async function request(path, body, authorized = true, credential = key, method = body ? "POST" : "GET") {
   const pending = [];
   const response = await worker.fetch(new Request("https://local.invalid/v1/" + path, {
-    method: body ? "POST" : "GET",
-    headers: { ...(authorized ? { Authorization: credential === "panel-fixture" ? "Bearer synthetic-panel-user" : credential === "employee-fixture" ? "Bearer synthetic-employee-user" : "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": body?.order_id ?? "mock" },
+    method,
+    headers: { ...(authorized ? { Authorization: credential === "panel-fixture" ? "Bearer synthetic-panel-user" : credential === "employee-fixture" ? "Bearer synthetic-employee-user" : credential === "master-fixture" ? "Bearer synthetic-master-user" : "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": body?.order_id ?? "mock" },
     body: body ? JSON.stringify(body) : undefined,
-  }), { DB, FILES: { put: async (k,v) => objects.set(k,v), delete: async k => objects.delete(k) } }, { waitUntil: promise => pending.push(promise) });
+  }), { DB, FILES: { put: async (k,v) => objects.set(k,v), delete: async k => objects.delete(k), get: async k => objects.has(k)?{arrayBuffer:async()=>new Uint8Array(objects.get(k)).buffer}:null } }, { waitUntil: promise => pending.push(promise) });
   await Promise.all(pending);
   return { status: response.status, body: await response.json() };
 }
@@ -546,7 +557,21 @@ console.log("Verified signed-in B2B rate/booking parity across named, scoped, an
   assert.equal(missingDoc.body.error.code,"INVOICE_DOCUMENT_REQUIRED");
   assert.equal((await employeeRequest("pricing/quotes",{...buildEmployeeQuotePayload("mock",input),client_id:"unassigned-client"})).status,403);
   assert.equal((await employeeRequest("shipments",{...payload,client_id:"unassigned-client"})).status,403);
+  // Empty out only the synthetic test wallet. No provider call is allowed
+  // for a client/API request, even if it asks to book on credit.
+  const creditBalance=()=>Number(sql.prepare("SELECT COALESCE(SUM(CASE WHEN type='debit' THEN -ABS(amount) ELSE ABS(amount) END),0) AS balance FROM wallet_transactions WHERE client_id='mock' AND status IN ('posted','approved')").get().balance.toFixed(2));
+  const openingBalance=creditBalance();
+  sql.prepare("INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('synthetic-credit-drain','mock','debit',?,'posted')").run(openingBalance);
+  assert.ok(Math.abs(creditBalance())<0.001);
+  const ledgerCount=()=>sql.prepare("SELECT COUNT(*) AS n FROM wallet_transactions").get().n;
+  const ledgerBefore=ledgerCount();
   const callsBefore=getProviderShipmentCalls();
+  const forged={...payload,pricing_quote_id:undefined,order_id:"CLIENT-CREDIT-FORGE",invoice_reference:"CLIENT-CREDIT-FORGE",billing_settlement_mode:"credit",is_credit:true};
+  for (const credential of ["panel-fixture",key]) {
+    const denied=await request("shipments",forged,true,credential);
+    assert.equal(denied.status,409,JSON.stringify(denied.body));assert.equal(denied.body.error.code,"INSUFFICIENT_WALLET_BALANCE");
+  }
+  assert.equal(getProviderShipmentCalls(),callsBefore);
   const booked=await employeeRequest("shipments",payload);
   assert.equal(booked.status,201,JSON.stringify(booked.body));
   assert.equal(sql.prepare("SELECT COUNT(*) AS count FROM shipment_documents WHERE shipment_id=?").get(booked.body.data.id).count,1);
@@ -556,10 +581,81 @@ console.log("Verified signed-in B2B rate/booking parity across named, scoped, an
   const highQuote=await employeeRequest("pricing/quotes",buildEmployeeQuotePayload("mock",high));
   assert.equal(highQuote.status,200,JSON.stringify(highQuote.body));
   const highPayload=await buildEmployeeBookingPayload("mock",{...high,quote:highQuote.body.data,attemptId:"test-employee-high"});
-  const highBooked=await employeeRequest("shipments",highPayload);
+  const highBooked=await request("shipments",highPayload,true,"master-fixture");
   assert.equal(highBooked.status,201,JSON.stringify(highBooked.body));
   assert.equal(sql.prepare("SELECT COUNT(*) AS count FROM shipment_documents WHERE shipment_id=?").get(highBooked.body.data.id).count,2);
-  console.log("Employee form payload: quote scope, invoice-before-provider, mixed dimensions, E-Way Bill, and replay passed.");
+  const invoiceFor=(shipment)=>sql.prepare("SELECT * FROM billing_records WHERE shipment_id=?").get(shipment);
+  const sumItems=(shipment)=>Number(sql.prepare("SELECT COALESCE(SUM(amount),0) AS total FROM billing_line_items WHERE shipment_id=?").get(shipment).total.toFixed(2));
+  for(const result of [booked,highBooked]){
+    const ship=result.body.data.id;
+    assert.equal(result.body.data.billing_settlement_mode,"credit");
+    const invoice=invoiceFor(ship);
+    assert.equal(invoice.status,"pending");assert.equal(invoice.paid_at,null);assert.ok(invoice.amount>0);
+    assert.equal(sumItems(ship),invoice.amount);
+    const saved=sql.prepare("SELECT original_client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id=?").get(ship);
+    assert.equal(JSON.parse(saved.original_client_breakdown_json).billing_settlement_mode,"credit");
+    assert.equal((await completeShipmentBilling({DB},"mock",ship)).alreadyCompleted,true);
+  }
+  assert.equal(ledgerCount(),ledgerBefore);assert.ok(Math.abs(creditBalance())<0.001);
+  const ship=booked.body.data.id;
+  const recon=sql.prepare("SELECT * FROM weight_reconciliations WHERE shipment_id=?").get(ship);
+  const oldAmount=invoiceFor(ship).amount;
+  const reweigh=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:400, reason:"Synthetic credit reweigh"},true,operatorKey);
+  assert.equal(reweigh.status,200,JSON.stringify(reweigh.body));assert.ok(invoiceFor(ship).amount>oldAmount);assert.equal(sumItems(ship),invoiceFor(ship).amount);
+  assert.equal(ledgerCount(),ledgerBefore);assert.ok(Math.abs(creditBalance())<0.001);
+  sql.prepare("INSERT INTO weight_reconciliation_tickets(id,reconciliation_id,shipment_id,client_id,status) VALUES ('synthetic-credit-invoice-ticket',?,?,'mock','open')").run(recon.id,ship);
+  const increased=invoiceFor(ship).amount;
+  const credited=await request("weight-reconciliation/"+recon.id+"/resolve",{measured_weight_kg:400,client_credit_amount:50,reason:"Synthetic invoice credit"},true,operatorKey);
+  assert.equal(credited.status,200,JSON.stringify(credited.body));assert.equal(invoiceFor(ship).amount,Number((increased-50).toFixed(2)));assert.equal(sumItems(ship),invoiceFor(ship).amount);
+  assert.equal(ledgerCount(),ledgerBefore);assert.ok(Math.abs(creditBalance())<0.001);
+  // Existing billing route exposes real pending invoices, not fabricated paid receipts.
+  const visible=await request("billing",undefined,true,"panel-fixture");
+  assert.equal(visible.status,200,JSON.stringify(visible.body));
+  const visibleCredit=visible.body.data.find(row=>row.shipment_id===ship);
+  assert.ok(visibleCredit);assert.equal(visibleCredit.status,"pending");
+  const masterShipment=highBooked.body.data.id;
+  const snapshot=JSON.parse(sql.prepare("SELECT client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id=?").get(masterShipment).client_breakdown_json);
+  const previousFreight=snapshot.lines.find(row=>row.code==="freight").amount;
+  const previousTotal=invoiceFor(masterShipment).amount;
+  const override=await request("pricing/overrides",{shipment_id:masterShipment,component_code:"freight",new_amount:previousFreight+25,reason:"Synthetic credit invoice override",order_id:"credit-override-1"},true,"master-fixture");
+  assert.equal(override.status,200,JSON.stringify(override.body));assert.ok(invoiceFor(masterShipment).amount>previousTotal,JSON.stringify({previousTotal,previousFreight,subtotal:snapshot.subtotal,gst:snapshot.gst,newAmount:invoiceFor(masterShipment).amount,result:override.body}));
+  assert.equal(sumItems(masterShipment),invoiceFor(masterShipment).amount);assert.equal(ledgerCount(),ledgerBefore);
+  const voided=await request("billing/"+invoiceFor(masterShipment).id,{status:"void"},true,"master-fixture","PATCH");
+  assert.equal(voided.status,200,JSON.stringify(voided.body));
+  const voidAmount=invoiceFor(masterShipment).amount;
+  const disallowed=await request("pricing/overrides",{shipment_id:masterShipment,component_code:"freight",new_amount:previousFreight+10,reason:"Synthetic override after void",order_id:"credit-override-void"},true,"master-fixture");
+  assert.equal(disallowed.status,409,JSON.stringify(disallowed.body));assert.equal(invoiceFor(masterShipment).amount,voidAmount);assert.equal(ledgerCount(),ledgerBefore);
+  // Simulate an invoice line write failure after carrier confirmation. The
+  // credit invoice and lines roll back together; scheduled recovery is exactly once.
+  const deferredId="synthetic-credit-billing-deferred";
+  const deferredJson=JSON.stringify({...snapshot,billing_settlement_mode:"credit"});
+  sql.prepare("INSERT INTO shipments(id,client_id,lr_number,provider_sync_status,provider) VALUES (?,'mock',?,'confirmed','delhivery')").run(deferredId,deferredId);
+  sql.prepare("INSERT INTO pricing_shipment_snapshots(shipment_id,client_id,client_breakdown_json,original_client_breakdown_json) VALUES (?,'mock',?,?)").run(deferredId,deferredJson,deferredJson);
+  sql.exec("CREATE TRIGGER fail_credit_line BEFORE INSERT ON billing_line_items WHEN NEW.shipment_id='synthetic-credit-billing-deferred' BEGIN SELECT RAISE(ABORT,'synthetic credit invoice line failure'); END");
+  await assert.rejects(completeShipmentBilling({DB},"mock",deferredId),/synthetic credit invoice line failure/);
+  assert.equal(invoiceFor(deferredId),undefined);assert.equal(ledgerCount(),ledgerBefore);
+  sql.exec("DROP TRIGGER fail_credit_line");
+  await reconcileDeferredShipmentBilling({DB},"synthetic-credit");await reconcileDeferredShipmentBilling({DB},"synthetic-credit");
+  assert.equal(invoiceFor(deferredId).status,"pending");assert.equal(sumItems(deferredId),invoiceFor(deferredId).amount);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM billing_records WHERE shipment_id=?").get(deferredId).n,1);
+  assert.equal(ledgerCount(),ledgerBefore);assert.ok(Math.abs(creditBalance())<0.001);
+  // A rejected carrier booking has neither an invoice nor a wallet debit.
+  const rejectInput={...payload,pricing_quote_id:undefined,order_id:"CREDIT-RETRY-01",invoice_reference:"CREDIT-RETRY-01",test_scenario:"rejected"};
+  const failed=await employeeRequest("shipments",rejectInput);
+  assert.equal(failed.status,502,JSON.stringify(failed.body));
+  const failedId=failed.body.data.id;assert.equal(invoiceFor(failedId),undefined);
+  assert.equal((await request("shipments/"+failedId+"/retry-booking",{order_id:"credit-retry-key"},true,"panel-fixture")).status,403);
+  const beforeRetry=getProviderShipmentCalls();
+  const retried=await employeeRequest("shipments/"+failedId+"/retry-booking",{order_id:"credit-retry-key"});
+  assert.equal(retried.status,200,JSON.stringify(retried.body));assert.equal(invoiceFor(failedId).status,"pending");
+  assert.equal((await employeeRequest("shipments/"+failedId+"/retry-booking",{order_id:"credit-retry-key"})).status,200);
+  assert.equal(getProviderShipmentCalls(),beforeRetry+1);assert.equal(ledgerCount(),ledgerBefore);
+  // Local cancellation does not invent a wallet refund; the financial record
+  // remains traceable until Finance confirms carrier cancellation charges.
+  const cancelled=await request("shipments/"+ship,{status:"cancelled"},true,"panel-fixture","PATCH");
+  assert.equal(cancelled.status,200,JSON.stringify(cancelled.body));assert.equal(ledgerCount(),ledgerBefore);assert.equal(invoiceFor(ship).status,"pending");
+  sql.prepare("INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('synthetic-credit-restore','mock','credit',?,'posted')").run(openingBalance);
+  console.log("Employee and Master zero-wallet credit booking, forgery rejection, credit adjustments, retry, cancellation and replay passed.");
 }
 
 {
