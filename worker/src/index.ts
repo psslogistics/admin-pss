@@ -32,6 +32,7 @@ type DelhiveryTokenCache = {
 
 export interface Env extends Omit<Cloudflare.Env, "SUPABASE_PUBLISHABLE_KEY" | "SUPABASE_SERVICE_ROLE_KEY" | "API_KEY_PEPPER" | "DELHIVERY_API_TOKEN" | "DELHIVERY_B2B_API_BASE_URL" | "DELHIVERY_WEBHOOK_SECRET" | "DELHIVERY_TOKEN_CACHE" | "EKART_API_KEY" | "EKART_API_SECRET" | "EKART_WEBHOOK_SECRET" | "EKART_ENABLE_PROVIDER_CALLS" | "TRACKON_API_BASE_URL" | "TRACKON_CREDENTIALS_JSON" | "TRACKON_WEBHOOK_SECRET" | "TRACKON_BOOKING_URL" | "TRACKON_TRACKING_URL" | "TRACKON_LABEL_URL" | "TRACKON_ENABLE_SHIPMENT_CREATION" | "TRACKON_ENABLE_PICKUP_CREATION" | "XPRESSBEES_API_BASE_URL" | "XPRESSBEES_CREDENTIALS_JSON" | "XPRESSBEES_ENABLE_SHIPMENT_CREATION" | "XPRESSBEES_ENABLE_PICKUP_CREATION" | "RIVIGO_API_BASE_URL" | "RIVIGO_AUTH_URL" | "RIVIGO_TRACKING_URL" | "RIVIGO_CREDENTIALS_JSON" | "RIVIGO_ENABLE_PROVIDER_CALLS" | "CLOUDFLARE_ACCOUNT_ID" | "CLOUDFLARE_API_TOKEN" | "CLOUDFLARE_D1_DATABASE_ID"> {
   FUJIYAMA_ENABLE_DELIVERY_CHALLAN?: string;
+  CREDIT_RECEIPT_RECONCILIATION_ENABLED?: string;
   SUPABASE_PUBLISHABLE_KEY: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
   API_KEY_PEPPER?: string;
@@ -8042,6 +8043,66 @@ const worker = {
             ? await env.DB.prepare(`SELECT c.*, s.pss_reference AS shipment_pss_reference, s.lr_number, s.master_awb, s.tracking_number FROM cod_remittances c LEFT JOIN shipments s ON s.id = c.shipment_id WHERE c.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${hidesClientTestData(auth) ? " AND COALESCE(s.is_test, 0) = 0" : ""} ORDER BY c.created_at DESC LIMIT 100`).bind(...auth.clientIds).all()
             : { results: [] };
         return json({ ok: true, data: rows.results }, 200, headers);
+      }
+      // No generic status edit or API-key scope can clear credit receivables.
+      // Finance must first approve the operator workflow and explicitly enable it.
+      const creditReceiptRoute = route.match(/^\/billing\/([^/]+)\/credit-receipt$/);
+      if (creditReceiptRoute && (request.method === "GET" || request.method === "POST")) {
+        const allowed = auth.kind === "user" && Boolean(auth.userId) &&
+          ((auth.system && auth.roles.has("super_admin")) ||
+           (auth.audience === "employee" && hasRole(auth, ["employee", "admin"]) &&
+            auth.permissions.has("admin.billing.credit_receipt.reconcile") &&
+            !auth.revokedPermissions?.has("admin.billing.credit_receipt.reconcile")));
+        if (!allowed) return error("FORBIDDEN", "Credit receipt reconciliation permission required", 403, id, headers);
+        const invoiceId = creditReceiptRoute[1];
+        const invoice = await env.DB.prepare("SELECT id, client_id, shipment_id, invoice_number, amount, status, paid_at FROM billing_records WHERE id=? LIMIT 1").bind(invoiceId).first<{ id: string; client_id: string; shipment_id: string | null; invoice_number: string; amount: number; status: string; paid_at: string | null }>();
+        if (!invoice || !canAccessClient(auth, invoice.client_id)) return error("NOT_FOUND", "Invoice not found", 404, id, headers);
+        if (!invoice.shipment_id || !(await shipmentBookedOnCredit(env, invoice.client_id, invoice.shipment_id))) return error("CREDIT_RECEIPT_INELIGIBLE", "Only staff-credit shipment invoices are eligible", 409, id, headers);
+        const enabled = env.CREDIT_RECEIPT_RECONCILIATION_ENABLED === "true";
+        if (!enabled) {
+          if (request.method === "GET") return json({ok:true,data:{enabled:false,invoice}}, 200, headers);
+          return error("CREDIT_RECEIPT_DISABLED", "Receipt settlement is awaiting Finance approval", 503, id, headers);
+        }
+        type Receipt = { id: string; billing_id: string; client_id: string; invoice_number: string; amount_paise: number; reference: string; received_on: string; evidence_locator: string; actor_user_id: string; request_hash: string; idempotency_key: string; recorded_at: string };
+        const selectReceipt = "SELECT id,billing_id,client_id,invoice_number,amount_paise,reference,received_on,evidence_locator,actor_user_id,request_hash,idempotency_key,recorded_at FROM credit_invoice_receipts";
+        const existingReceipt = await env.DB.prepare(selectReceipt + " WHERE billing_id=? AND client_id=?").bind(invoiceId,invoice.client_id).first<Receipt>();
+        const receiptData = (r: Receipt) => ({ id:r.id,billing_id:r.billing_id,client_id:r.client_id,invoice_number:r.invoice_number,amount_paise:r.amount_paise,reference:r.reference,received_on:r.received_on,evidence_locator:r.evidence_locator,actor_user_id:r.actor_user_id,recorded_at:r.recorded_at,status:"paid" });
+        if (request.method === "GET") return json({ok:true,data:{enabled:true,invoice,receipt:existingReceipt ? receiptData(existingReceipt) : null}}, 200, headers);
+        const payload = await bodyJson(request);
+        const key = request.headers.get("Idempotency-Key")?.trim();
+        const reference = typeof payload.payment_reference === "string" ? payload.payment_reference.trim().toUpperCase() : "";
+        const receivedOn = typeof payload.received_on === "string" ? payload.received_on : "";
+        const evidence = typeof payload.evidence_locator === "string" ? payload.evidence_locator.trim() : "";
+        const amount = payload.amount_paise;
+        if (!key || key.length > 128 || !/^[A-Z0-9][A-Z0-9-]{5,79}$/.test(reference) ||
+            !/^\d{4}-\d{2}-\d{2}$/.test(receivedOn) || !Number.isFinite(Date.parse(receivedOn)) ||
+            new Date(receivedOn).toISOString().slice(0,10) !== receivedOn || receivedOn > new Date().toISOString().slice(0,10) ||
+            evidence.length < 8 || evidence.length > 240 || /[\r\n]/.test(evidence) ||
+            payload.independently_verified !== true || !Number.isSafeInteger(amount) || Number(amount) <= 0 ||
+            payload.client_id !== invoice.client_id || payload.invoice_number !== invoice.invoice_number) {
+          return error("CREDIT_RECEIPT_EVIDENCE_REQUIRED", "Exact client, invoice, positive amount in paise, bank transaction reference, cleared date, statement locator and independent verification are required", 400, id, headers);
+        }
+        const hash = await payloadFingerprint({ invoiceId, clientId:invoice.client_id, invoiceNumber:invoice.invoice_number, amount, reference, receivedOn, evidence });
+        const actor = auth.userId!;
+        const replay = (r: Receipt | null) => r && r.actor_user_id === actor && r.idempotency_key === key && r.request_hash === hash;
+        if (replay(existingReceipt)) return json({ok:true,data:receiptData(existingReceipt!)},200,headers);
+        if (existingReceipt || invoice.status !== "pending" || invoice.paid_at || Math.abs(invoice.amount*100-Number(amount)) > 0.00001) return error("CREDIT_RECEIPT_CONFLICT", "Only an entirely unpaid invoice with an exactly matching cleared amount can be reconciled",409,id,headers);
+        const receiptId = crypto.randomUUID();
+        try {
+          // Trigger validates against the current invoice and clears it in the
+          // same INSERT transaction. Any duplicate reference/key rolls it back.
+          await env.DB.prepare("INSERT INTO credit_invoice_receipts(id,billing_id,client_id,invoice_number,amount_paise,reference,received_on,evidence_locator,actor_user_id,idempotency_key,request_hash,request_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").bind(receiptId,invoiceId,invoice.client_id,invoice.invoice_number,Number(amount),reference,receivedOn,evidence,actor,key,hash,id).run();
+        } catch (cause) {
+          const raced = await env.DB.prepare(selectReceipt + " WHERE billing_id=? AND client_id=?").bind(invoiceId,invoice.client_id).first<Receipt>();
+          if (replay(raced)) return json({ok:true,data:receiptData(raced!)},200,headers);
+          if (/CREDIT_RECEIPT_INVOICE_CHANGED|UNIQUE constraint failed: credit_invoice_receipts/.test(String(cause))) return error("CREDIT_RECEIPT_CONFLICT", "Invoice changed, or the receipt reference or request key was already used. Refresh and ask Finance to review.",409,id,headers);
+          throw cause;
+        }
+        const recorded = await env.DB.prepare(selectReceipt + " WHERE id=? AND client_id=?").bind(receiptId,invoice.client_id).first<Receipt>();
+        if (!recorded) return error("CREDIT_RECEIPT_RETRY", "Receipt may have been recorded. Retry using exactly the same request key and evidence.",503,id,headers);
+        // Immutable evidence is the authoritative audit; this is supplementary activity.
+        await audit(env,ctx,auth,id,"credit_receipt.reconciled","billing",invoiceId,{client_id:invoice.client_id,receipt_id:receiptId,amount_paise:amount});
+        return json({ok:true,data:receiptData(recorded)},201,headers);
       }
       const collection = collectionRoutes[route];
       // Keep the client wallet read path bounded and independent of a

@@ -17,7 +17,11 @@ authenticate = async (request, env) => request.headers.get("Authorization") === 
     ? { kind: "user", userId: "synthetic-employee", clientIds: new Set(["mock"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.booking.create","admin.shipments.view"]) }
     : request.headers.get("Authorization") === "Bearer synthetic-master-user"
       ? { kind: "user", userId: "synthetic-master", clientIds: new Set(["mock"]), roles: new Set(["super_admin"]), system: true, audience: "system", scopes: new Set(), permissions: new Set() }
-      : realAuthenticate(request, env);
+      : request.headers.get("Authorization") === "Bearer synthetic-finance-user"
+        ? { kind: "user", userId: "synthetic-finance", clientIds: new Set(["mock"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.billing.credit_receipt.reconcile"]) }
+        : request.headers.get("Authorization") === "Bearer synthetic-other-finance-user"
+          ? { kind: "user", userId: "synthetic-other-finance", clientIds: new Set(["other"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.billing.credit_receipt.reconcile"]) }
+          : realAuthenticate(request, env);
 resolveDelhiveryProviderAccountId = async (_env, _client, requested) => requested ?? "fixture-account";
 bookingProviderAccountDiagnostics = async (env, _client, requested) => ({ eligible: [await env.DB.prepare("SELECT id, account_name FROM provider_accounts WHERE id = ?").bind(requested ?? "fixture-account").first()].filter(Boolean), accounts: [] });
 verifyDelhiveryServiceability = async (_env, _from, to) => ({ ok: true, provenance: "live_provider", origin: {}, destination: { oda: to === "000001" } });
@@ -145,6 +149,8 @@ for (const field of ["weight_source","weight_override_kg","weight_updated_at","o
 for (const field of ["id","quote_id","version_id","original_client_breakdown_json","account_scope","origin_zone","destination_zone","chargeable_weight_kg"]) {
   sql.exec("ALTER TABLE pricing_shipment_snapshots ADD COLUMN " + field);
 }
+sql.exec(await readFile(new URL("../migrations/202612220003_credit_invoice_receipts.sql",import.meta.url),"utf8"));
+let receiptEnabled = false;
 const { createHash } = await import("node:crypto");
 const key = crypto.randomUUID();
 sql.prepare("INSERT INTO api_keys VALUES ('fixture','mock',?,'active',NULL,NULL)").run(createHash("sha256").update(key).digest("hex"));
@@ -156,9 +162,9 @@ async function request(path, body, authorized = true, credential = key, method =
   const pending = [];
   const response = await worker.fetch(new Request("https://local.invalid/v1/" + path, {
     method,
-    headers: { ...(authorized ? { Authorization: credential === "panel-fixture" ? "Bearer synthetic-panel-user" : credential === "employee-fixture" ? "Bearer synthetic-employee-user" : credential === "master-fixture" ? "Bearer synthetic-master-user" : "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": body?.order_id ?? "mock" },
+    headers: { ...(authorized ? { Authorization: credential === "panel-fixture" ? "Bearer synthetic-panel-user" : credential === "employee-fixture" ? "Bearer synthetic-employee-user" : credential === "master-fixture" ? "Bearer synthetic-master-user" : credential === "finance-fixture" ? "Bearer synthetic-finance-user" : credential === "other-finance-fixture" ? "Bearer synthetic-other-finance-user" : "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": body?.order_id ?? "mock" },
     body: body ? JSON.stringify(body) : undefined,
-  }), { DB, FILES: { put: async (k,v) => objects.set(k,v), delete: async k => objects.delete(k), get: async k => objects.has(k)?{arrayBuffer:async()=>new Uint8Array(objects.get(k)).buffer}:null } }, { waitUntil: promise => pending.push(promise) });
+  }), { DB, CREDIT_RECEIPT_RECONCILIATION_ENABLED: receiptEnabled ? "true" : undefined, FILES: { put: async (k,v) => objects.set(k,v), delete: async k => objects.delete(k), get: async k => objects.has(k)?{arrayBuffer:async()=>new Uint8Array(objects.get(k)).buffer}:null } }, { waitUntil: promise => pending.push(promise) });
   await Promise.all(pending);
   return { status: response.status, body: await response.json() };
 }
@@ -638,6 +644,42 @@ console.log("Verified signed-in B2B rate/booking parity across named, scoped, an
   assert.equal(blockedApproval.status,409,JSON.stringify(blockedApproval.body));
   assert.equal(invoiceFor(masterShipment).status,"pending");
   assert.equal(ledgerCount(),ledgerBefore);
+  // Cleared receipts are explicit, restricted, immutable, and not wallet funding.
+  const settlementInvoice=invoiceFor(ship);
+  const settlePath="billing/"+settlementInvoice.id+"/credit-receipt";
+  const receipt={client_id:"mock",invoice_number:settlementInvoice.invoice_number,amount_paise:Math.round(settlementInvoice.amount*100),payment_reference:"QA-SYNTHETIC-112233",received_on:"2025-01-01",evidence_locator:"QA bank statement line 1",independently_verified:true,order_id:"settle-fixture-1"};
+  assert.equal((await request(settlePath,receipt,true,"finance-fixture")).status,503);
+  assert.equal((await request(settlePath,undefined,true,"finance-fixture")).body.data.enabled,false);
+  receiptEnabled=true;
+  for(const actor of ["panel-fixture","employee-fixture",operatorKey]) assert.equal((await request(settlePath,receipt,true,actor)).status,403);
+  assert.equal((await request(settlePath,receipt,true,"other-finance-fixture")).status,404);
+  assert.equal((await request(settlePath,{...receipt,client_id:"other"},true,"finance-fixture")).status,400);
+  assert.equal((await request(settlePath,{...receipt,invoice_number:"WRONG"},true,"finance-fixture")).status,400);
+  assert.equal((await request(settlePath,{...receipt,independently_verified:false},true,"finance-fixture")).status,400);
+  for(const amount of [receipt.amount_paise-1,receipt.amount_paise+1]) assert.equal((await request(settlePath,{...receipt,amount_paise:amount},true,"finance-fixture")).status,409);
+  assert.equal((await request("billing/"+settlementInvoice.id,{status:"paid"},true,"master-fixture","PATCH")).status,409);
+  const clears=await Promise.all([request(settlePath,receipt,true,"finance-fixture"),request(settlePath,receipt,true,"finance-fixture")]);
+  assert.deepEqual(clears.map(x=>x.status).sort(),[200,201],JSON.stringify(clears));
+  assert.equal(clears[0].body.data.id,clears[1].body.data.id);
+  assert.equal(invoiceFor(ship).status,"paid");
+  assert.equal(invoiceFor(ship).paid_at,receipt.received_on);
+  assert.equal((await request(settlePath,undefined,true,"finance-fixture")).body.data.receipt.reference,receipt.payment_reference);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM credit_invoice_receipts").get().count,1);
+  assert.equal((await request(settlePath,{...receipt,evidence_locator:"changed statement"},true,"finance-fixture")).status,409);
+  const dupTarget=invoiceFor(masterShipment);
+  const dup=await request("billing/"+dupTarget.id+"/credit-receipt",{...receipt,invoice_number:dupTarget.invoice_number,amount_paise:Math.round(dupTarget.amount*100),order_id:"settle-fixture-2"},true,"finance-fixture");
+  assert.equal(dup.status,409,JSON.stringify(dup.body));assert.equal(invoiceFor(masterShipment).status,"pending");
+  assert.throws(()=>sql.prepare("UPDATE credit_invoice_receipts SET reference='TAMPERED'").run(),/CREDIT_RECEIPT_IMMUTABLE/);
+  assert.throws(()=>sql.prepare("DELETE FROM credit_invoice_receipts").run(),/CREDIT_RECEIPT_IMMUTABLE/);
+  assert.throws(()=>sql.prepare("UPDATE billing_records SET amount=amount+1 WHERE id=?").run(settlementInvoice.id),/CREDIT_RECEIPT_FINANCE_REVIEW_REQUIRED/);
+  assert.equal((await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:450,reason:"Synthetic settled reweigh"},true,operatorKey)).status,409);
+  const paidOverride=await request("pricing/overrides",{shipment_id:ship,component_code:"freight",new_amount:300,reason:"Synthetic settled override",order_id:"settled-credit-override"},true,"master-fixture");
+  assert.equal(paidOverride.status,409,JSON.stringify(paidOverride.body));
+  assert.equal(ledgerCount(),ledgerBefore);
+  assert.ok(Math.abs(creditBalance())<0.001);
+  receiptEnabled=false;
+  console.log("Credit receipt evidence, permission, disabled gate, replay race, duplicate reference, immutable and no-wallet checks passed.");
+
   // A pre-existing historical void record still must not be repriced.
   sql.prepare("UPDATE billing_records SET status='void' WHERE id=?").run(invoiceFor(masterShipment).id);
   const voidAmount=invoiceFor(masterShipment).amount;
@@ -671,7 +713,9 @@ console.log("Verified signed-in B2B rate/booking parity across named, scoped, an
   // Local cancellation does not invent a wallet refund; the financial record
   // remains traceable until Finance confirms carrier cancellation charges.
   const cancelled=await request("shipments/"+ship,{status:"cancelled"},true,"panel-fixture","PATCH");
-  assert.equal(cancelled.status,200,JSON.stringify(cancelled.body));assert.equal(ledgerCount(),ledgerBefore);assert.equal(invoiceFor(ship).status,"pending");
+  assert.equal(cancelled.status,200,JSON.stringify(cancelled.body));assert.equal(ledgerCount(),ledgerBefore);assert.equal(invoiceFor(ship).status,"paid");
+  const unpaidCancellation=await request("shipments/"+failedId,{status:"cancelled"},true,"panel-fixture","PATCH");
+  assert.equal(unpaidCancellation.status,200,JSON.stringify(unpaidCancellation.body));assert.equal(invoiceFor(failedId).status,"pending");assert.equal(ledgerCount(),ledgerBefore);
   sql.prepare("INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('synthetic-credit-restore','mock','credit',?,'posted')").run(openingBalance);
   console.log("Employee and Master zero-wallet credit booking, forgery rejection, credit adjustments, retry, cancellation and replay passed.");
 }
