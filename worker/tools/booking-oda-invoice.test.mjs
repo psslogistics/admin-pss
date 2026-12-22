@@ -16,15 +16,17 @@ authenticate = async (request, env) => request.headers.get("Authorization") === 
 resolveDelhiveryProviderAccountId = async () => "fixture-account";
 bookingProviderAccountDiagnostics = async (env, _client, requested) => ({ eligible: [await env.DB.prepare("SELECT id, account_name FROM provider_accounts WHERE id = ?").bind(requested ?? "fixture-account").first()].filter(Boolean), accounts: [] });
 verifyDelhiveryServiceability = async (_env, _from, to) => ({ ok: true, provenance: "live_provider", origin: {}, destination: { oda: to === "000001" } });
-safeProviderRequest = async (_env, _provider, action, payload) => providerTestDouble(action, payload);
+let providerShipmentCalls = 0;
+const getProviderShipmentCalls = () => providerShipmentCalls;
+safeProviderRequest = async (_env, _provider, action, payload) => { if (action === "shipments") providerShipmentCalls++; return providerTestDouble(action, payload); };
 loadBookingKyc = async () => ({ available: true, profile: { status: "approved", gst_number: "MOCK-GSTIN", pan_number: "MOCK-PAN", aadhaar_number: "MOCK-AADHAAR" } });
 `;
 const bundled = await build({
-  stdin: { contents: await readFile(source, "utf8") + adapters + "\nexport { createShipmentPricingQuote, completeShipmentBilling };",
+  stdin: { contents: await readFile(source, "utf8") + adapters + "\nexport { createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls };",
     resolveDir: fileURLToPath(new URL(".", source)), loader: "ts" },
   write: false, bundle: true, platform: "node", format: "esm",
 });
-const { default: worker, createShipmentPricingQuote, completeShipmentBilling } = await import(
+const { default: worker, createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls } = await import(
   "data:text/javascript;base64," + Buffer.from(bundled.outputFiles[0].contents).toString("base64")
 );
 // Render the Client billing PDF from exactly the record returned by the HTTP route.
@@ -84,7 +86,7 @@ const DB = {
   prepare(query) {
     preparedQueries.push(query);
     const statement = sql.prepare(query);
-    return { first: () => statement.get(), run: () => statement.run(), bind(...args) {
+    return { all: () => ({ results: statement.all() }), first: () => statement.get(), run: () => statement.run(), bind(...args) {
       return { first: () => statement.get(...args), all: () => ({ results: statement.all(...args) }), run: () => statement.run(...args) };
     } };
   },
@@ -526,3 +528,45 @@ console.log("Verified signed-in B2B rate/booking parity across named, scoped, an
   assert.equal((await find({ billing_search: "x".repeat(129) })).status, 400);
   console.log("Employee billing search reaches older invoices and preserves scoped pagination.");
 }
+const walletBalance = () => sql.prepare("SELECT SUM(CASE WHEN type = 'debit' THEN -ABS(amount) ELSE ABS(amount) END) AS balance FROM wallet_transactions WHERE client_id='mock' AND status IN ('posted','approved')").get().balance;
+{
+  const shipment = "atomic-billing-fixture";
+  const before = walletBalance();
+  sql.prepare("INSERT INTO shipments(id,client_id,lr_number,provider_sync_status,provider) VALUES (?,'mock',?,'confirmed','delhivery')").run(shipment,shipment);
+  sql.prepare("INSERT INTO pricing_shipment_snapshots(shipment_id,client_id,client_breakdown_json) VALUES (?,'mock',?)").run(shipment, JSON.stringify({total:125}));
+  sql.exec("CREATE TRIGGER fail_balance BEFORE UPDATE OF balance_after ON wallet_transactions BEGIN SELECT RAISE(ABORT, 'synthetic balance failure'); END");
+  await assert.rejects(completeShipmentBilling({ DB }, "mock", shipment), /synthetic balance failure/);
+  sql.exec("DROP TRIGGER fail_balance");
+  assert.equal(walletBalance(),before);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM billing_records WHERE shipment_id=?").get(shipment).n,0);
+  assert.match(sql.prepare("SELECT provider_last_error FROM shipments WHERE id=?").get(shipment).provider_last_error,/^Shipment billing deferred:/);
+  await reconcileDeferredShipmentBilling({ DB },"synthetic");
+  await reconcileDeferredShipmentBilling({ DB },"synthetic");
+  assert.equal(walletBalance(),before-125);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM billing_records WHERE shipment_id=?").get(shipment).n,1);
+}
+{
+  const order = "concurrent-wallet-fixture";
+  const before = walletBalance();
+  const providerCalls = getProviderShipmentCalls();
+  // Model a concurrent wallet spend after the carrier call has committed.
+  sql.exec(`CREATE TRIGGER concurrent_spend AFTER UPDATE OF provider_last_error ON shipments WHEN NEW.order_id = '${order}' AND NEW.provider_last_error LIKE 'Shipment billing deferred:%' BEGIN
+    INSERT OR IGNORE INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('concurrent-spend','mock','debit',${before},'posted');
+  END`);
+  const input = {...coloaderBooking,warehouse_id:undefined,pricing_quote_id:undefined,order_id:order,invoice_reference:order};
+  const response = await request("shipments",input);
+  sql.exec("DROP TRIGGER concurrent_spend");
+  assert.equal(response.status,409,JSON.stringify(response.body));
+  assert.equal(response.body.error.code,"BILLING_FAILED");
+  const shipment = response.body.data.id;
+  assert.match(sql.prepare("SELECT provider_last_error FROM shipments WHERE id=?").get(shipment).provider_last_error,/^Shipment billing deferred:/);
+  await reconcileDeferredShipmentBilling({ DB },"synthetic");
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM billing_records WHERE shipment_id=?").get(shipment).n,0);
+  sql.exec("INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('concurrent-topup','mock','credit',10000,'posted')");
+  await reconcileDeferredShipmentBilling({ DB },"synthetic");
+  await reconcileDeferredShipmentBilling({ DB },"synthetic");
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM billing_records WHERE shipment_id=?").get(shipment).n,1);
+  assert.equal((await request("shipments",input)).status,409);
+  assert.equal(getProviderShipmentCalls(),providerCalls+1);
+}
+console.log("Atomic wallet rollback and deferred booking recovery passed.");

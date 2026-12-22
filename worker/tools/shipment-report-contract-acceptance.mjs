@@ -11,8 +11,8 @@ const checks = [
   ["projection includes shipment/client/provider references", /SELECT id, client_id, pss_reference, lr_number, master_awb, provider_reference, tracking_number, provider/],
   ["projection includes route, status, package, declared value, dates, and delay", /origin, destination, status, total_weight_kg, pieces, declared_value, created_at, edd, delivered_at,[\s\S]*?AS delay_days/],
   ["report applies classified test-data visibility", /const reportShipmentVisibility = testDataVisibilityClause\(auth\)/],
-  ["system admins receive organization-wide summary and detail rows", /auth\.system[\s\S]*?summarySql[\s\S]*?GROUP BY status[\s\S]*?auth\.system[\s\S]*?detailSql[\s\S]*?ORDER BY created_at DESC/],
-  ["non-system users are constrained to authorized client IDs", /client_id IN \(\$\{\[\.\.\.auth\.clientIds\]\.map\(\(\) => "\?"\)\.join\(","\)\}\)/],
+  ["system admins receive organization-wide summary and detail rows", /restricted = Boolean\(requestedClient\) \|\| !auth\.system[\s\S]*?GROUP BY status[\s\S]*?ORDER BY created_at DESC/],
+  ["non-system users are constrained to authorized client IDs", /reportClientIds = requestedClient \? \[requestedClient\] : \[\.\.\.auth\.clientIds\][\s\S]*?client_id IN/],
   ["response includes complete detail collection", /details: details\.results/],
 ];
 

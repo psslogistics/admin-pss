@@ -35,6 +35,8 @@ jobs:
           npm run test:label-permissions
       - name: Verify Fujiyama docket and document refresh
         run: node --experimental-strip-types --test worker/tools/fujiyama-same-poll.test.mjs
+      - name: Verify report scope and delay parity
+        run: node --experimental-strip-types --test worker/tools/employee-report-filter.test.mjs worker/tools/report-delay-parity.test.mjs
       - name: Verify Delhivery margin cost references
         run: npm run test:margin-sync
       - name: Repair known invoice-reference migration drift

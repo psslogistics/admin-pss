@@ -12,7 +12,7 @@ const checks = [
   ["worker gates CSV export", /exportRequested[\s\S]*Report export permission required/],
   ["worker scopes exported detail rows", /details\.results\.map[\s\S]*columns\.map/],
   ["UI gates export control", /can\("admin\.reports\.export"\)/],
-  ["UI downloads server-generated CSV", /format=csv[\s\S]*createObjectURL[\s\S]*download/],
+  ["UI downloads server-generated CSV", /format:\s*"csv"[\s\S]*createObjectURL[\s\S]*download/],
 ];
 
 for (const [label, pattern] of checks) assert.match(`${permissions}\n${worker}\n${ui}`, pattern, label);

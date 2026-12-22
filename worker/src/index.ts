@@ -16,6 +16,11 @@ import { effectiveShipmentWeightKg, findProviderWeight, type ProviderWeightSnaps
 import { providerTestDouble } from "./provider-test-double";
 import { readCloudflareD1Usage } from "./cloudflare-usage";
 
+// Reports use the existing Employee report's UTC calendar-date convention.
+// One expression serves summary, CSV and client preview/PDF, preventing
+// elapsed-hour and date-boundary calculations from disagreeing.
+const SHIPMENT_REPORT_DELAY_SQL = "COALESCE(MAX(0, CAST(julianday(date(COALESCE(delivered_at, CURRENT_TIMESTAMP))) - julianday(date(edd)) AS INTEGER)), 0)";
+
 type DelhiveryTokenCache = {
   get<T>(key: string, type: "json"): Promise<T | null>;
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
@@ -787,6 +792,7 @@ async function completeShipmentBilling(env: Env, clientId: string, shipmentId: s
       env.DB.prepare("INSERT INTO wallet_transactions (id, client_id, type, amount, reference, status, balance_after) SELECT ?, ?, 'debit', ?, ?, 'posted', 0 WHERE EXISTS (SELECT 1 FROM billing_records WHERE id = ? AND client_id = ? AND status = 'paid')").bind(`wallet-${shipmentId}`, clientId, amount, `SHIPMENT-${shipmentId}`, billingId, clientId),
       walletShipmentLinkStatement(env, `wallet-${shipmentId}`, clientId, shipmentId),
       ...billingLineItemStatements(env, billingId, shipmentId, clientId, snapshot.client_breakdown_json),
+      walletBalanceUpdate(env, clientId),
     ]);
     const completed = await env.DB.prepare("SELECT br.status AS billing_status, wt.status AS wallet_status FROM billing_records br LEFT JOIN wallet_transactions wt ON wt.id = ? AND wt.client_id = br.client_id WHERE br.id = ? AND br.client_id = ? LIMIT 1").bind(`wallet-${shipmentId}`, billingId, clientId).first<{ billing_status: string; wallet_status: string | null }>();
     if (!completed) return markDeferred("The client wallet balance changed before the booking charge could be committed");
@@ -803,7 +809,6 @@ async function completeShipmentBilling(env: Env, clientId: string, shipmentId: s
     }
     throw caught;
   }
-  await recalculateWalletBalances(env, clientId);
   await env.DB.prepare("UPDATE shipments SET provider_last_error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND provider_last_error LIKE 'Shipment billing deferred:%'").bind(shipmentId, clientId).run();
   return { ok: true as const, alreadyCompleted: false as const, amount };
 }
@@ -6505,7 +6510,7 @@ const worker = {
           const completedBilling = await completeShipmentBilling(env, clientId, shipmentId);
           if (!completedBilling.ok) {
             const billingFailure = "The LR was received, but the PSS wallet transaction could not be completed safely. Contact support before retrying.";
-            await env.DB.prepare("UPDATE shipments SET status = 'exception', provider_last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(completedBilling.error, shipmentId, clientId).run();
+            await env.DB.prepare("UPDATE shipments SET status = 'exception', provider_last_error = CASE WHEN provider_last_error LIKE 'Shipment billing deferred:%' THEN provider_last_error ELSE ? END, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(completedBilling.error, shipmentId, clientId).run();
             const failedBillingResponse = JSON.stringify({ ok: false, error: { code: "BILLING_FAILED", category: "request", message: billingFailure, user_safe_message: billingFailure, technical_message: completedBilling.error, request_id: id, retryable: false, stale_data: false }, data: { id: shipmentId, client_id: clientId, status: "exception", provider, lr_number: providerLr || null, master_awb: providerAwb || null }, request_id: id });
             await saveBookingResponse(409, failedBillingResponse);
             await audit(env, ctx, auth, id, "shipment.billing_failed", "shipment", shipmentId, { client_id: clientId, provider, reason: completedBilling.error });
@@ -7540,26 +7545,30 @@ const worker = {
         if (!hasScope(auth, "reports.read")) return error("FORBIDDEN", "Report read scope required", 403, id, headers);
         const exportRequested = url.searchParams.get("format") === "csv";
         if (exportRequested && !hasScope(auth, "reports.export")) return error("FORBIDDEN", "Report export permission required", 403, id, headers);
+        const requestedClient = url.searchParams.get("client_id")?.trim() || null;
+        if (requestedClient && !canAccessClient(auth, requestedClient)) return error("FORBIDDEN", "Client report access denied", 403, id, headers);
         const reportShipmentVisibility = testDataVisibilityClause(auth);
-        const summarySql = `SELECT status, COUNT(*) AS shipments, SUM(CASE WHEN edd IS NOT NULL AND date(COALESCE(delivered_at, CURRENT_TIMESTAMP)) > date(edd) THEN 1 ELSE 0 END) AS delayed FROM shipments${reportShipmentVisibility ? ` WHERE ${reportShipmentVisibility}` : ""}`;
-        const detailSql = `SELECT id, client_id, pss_reference, lr_number, master_awb, provider_reference, tracking_number, provider, origin, destination, status, total_weight_kg, pieces, declared_value, created_at, edd, delivered_at, CASE WHEN edd IS NULL THEN 0 ELSE MAX(0, CAST(julianday(date(COALESCE(delivered_at, CURRENT_TIMESTAMP))) - julianday(date(edd)) AS INTEGER)) END AS delay_days FROM shipments${reportShipmentVisibility ? ` WHERE ${reportShipmentVisibility}` : ""}`;
-        const summary = auth.system
-          ? await env.DB.prepare(`${summarySql} GROUP BY status ORDER BY status`).all()
-          : auth.clientIds.size
-            ? await env.DB.prepare(`${summarySql}${reportShipmentVisibility ? " AND" : " WHERE"} client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) GROUP BY status ORDER BY status`).bind(...auth.clientIds).all()
-            : { results: [] };
-        const details = auth.system
-          ? await env.DB.prepare(`${detailSql} ORDER BY created_at DESC`).all()
-          : auth.clientIds.size
-            ? await env.DB.prepare(`${detailSql}${reportShipmentVisibility ? " AND" : " WHERE"} client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) ORDER BY created_at DESC`).bind(...auth.clientIds).all()
-            : { results: [] };
+        const summaryOnly = !exportRequested && url.searchParams.get("summary_only") === "1";
+        const reportClientIds = requestedClient ? [requestedClient] : [...auth.clientIds];
+        const restricted = Boolean(requestedClient) || !auth.system;
+        const clauses = [
+          reportShipmentVisibility,
+          restricted ? (reportClientIds.length ? `client_id IN (${reportClientIds.map(() => "?").join(",")})` : "0 = 1") : "",
+        ].filter(Boolean);
+        const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
+        const params = restricted ? reportClientIds : [];
+        const summarySql = `SELECT status, COUNT(*) AS shipments, SUM(CASE WHEN ${SHIPMENT_REPORT_DELAY_SQL} > 0 THEN 1 ELSE 0 END) AS delayed FROM shipments${where} GROUP BY status ORDER BY status`;
+        const detailSql = `SELECT id, client_id, pss_reference, lr_number, master_awb, provider_reference, tracking_number, provider, origin, destination, status, total_weight_kg, pieces, declared_value, created_at, edd, delivered_at, ${SHIPMENT_REPORT_DELAY_SQL} AS delay_days FROM shipments${where} ORDER BY created_at DESC`;
+        const prepareReport = (sql: string) => params.length ? env.DB.prepare(sql).bind(...params) : env.DB.prepare(sql);
+        const summary = await prepareReport(summarySql).all();
+        const details = summaryOnly ? { results: [] } : await prepareReport(detailSql).all();
         if (exportRequested) {
           const columns = ["id", "client_id", "pss_reference", "lr_number", "master_awb", "provider_reference", "tracking_number", "provider", "origin", "destination", "status", "total_weight_kg", "pieces", "declared_value", "created_at", "edd", "delivered_at", "delay_days"];
           const escapeCsv = (value: unknown) => `"${String(value ?? "").replaceAll('"', '""')}"`;
           const csv = [columns.join(","), ...details.results.map((row) => columns.map((column) => escapeCsv((row as Record<string, unknown>)[column])).join(","))].join("\n");
-          return json({ ok: true, data: summary.results, details: details.results, csv, filename: `shipment-report-${new Date().toISOString().slice(0, 10)}.csv` }, 200, headers);
+          return json({ ok: true, data: summary.results, details: details.results, applied_client_id: requestedClient, csv, filename: `shipment-report-${new Date().toISOString().slice(0, 10)}.csv` }, 200, headers);
         }
-        return json({ ok: true, data: summary.results, details: details.results }, 200, headers);
+        return json({ ok: true, data: summary.results, details: details.results, applied_client_id: requestedClient }, 200, headers);
       }
 
       // Serve the client report through one authenticated D1 batch. The
@@ -7579,6 +7588,7 @@ const worker = {
           weight_reconciliations: "id, client_id, shipment_id, measured_weight_kg, billable_weight_kg, status, updated_at, created_at",
         };
         const selectFor = (table: string) => {
+          if (table === "shipments") return `${columnsByTable.shipments}, ${SHIPMENT_REPORT_DELAY_SQL} AS report_delay_days`;
           if (table === "ndr_cases") return "c.id, c.client_id, c.shipment_id, c.reason, c.attempt, c.deadline, c.status, c.notes, c.created_at, s.pss_reference AS shipment_pss_reference, s.lr_number, s.master_awb, s.tracking_number";
           if (table === "exception_cases") return "c.id, c.client_id, c.shipment_id, c.category, c.severity, c.title, c.details, c.status, c.created_at, s.pss_reference AS shipment_pss_reference, s.lr_number, s.master_awb, s.tracking_number";
           if (table === "weight_reconciliations") return "w.id, w.client_id, w.shipment_id, w.measured_weight_kg, w.billable_weight_kg, w.status, w.updated_at, w.created_at, s.pss_reference AS shipment_pss_reference, s.lr_number, s.master_awb, s.tracking_number";
@@ -7617,13 +7627,12 @@ const worker = {
           const index = entries.findIndex((entry) => entry.key === key);
           return index < 0 ? [] : (results[index]?.results ?? []) as Record<string, unknown>[];
         };
-        const shipments = rowsFor("shipments");
-        const details = shipments.map((row) => {
+        const shipmentRows = rowsFor("shipments");
+        const shipments = shipmentRows.map(({ report_delay_days: _reportDelayDays, ...row }) => row);
+        const details = shipmentRows.map((row) => {
           const edd = typeof row.edd === "string" ? row.edd : null;
           const deliveredAt = typeof row.delivered_at === "string" ? row.delivered_at : null;
-          const end = new Date(deliveredAt ?? new Date().toISOString()).getTime();
-          const due = edd ? new Date(edd).getTime() : NaN;
-          const delayDays = Number.isFinite(due) && Number.isFinite(end) ? Math.max(0, Math.floor((end - due) / 86400000)) : 0;
+          const delayDays = Number(row.report_delay_days ?? 0);
           return { id: row.id, client_id: row.client_id, tracking_number: row.tracking_number ?? null, status: row.status ?? null, edd, delivered_at: deliveredAt, delay_days: delayDays };
         });
         return json({ ok: true, data: { shipments, pickups: rowsFor("pickups"), billing: rowsFor("billing"), ndr: rowsFor("ndr"), exceptions: rowsFor("exceptions"), weights: rowsFor("weights"), shipment_report: { details } }, request_id: id }, 200, headers);
