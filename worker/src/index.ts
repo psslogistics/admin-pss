@@ -319,7 +319,7 @@ function hasScope(auth: Auth, scope: string) {
     "documents.read": ["documents.read", "admin.documents.pod.view", "admin.documents.pod.download"], "documents.manage": ["documents.manage", "admin.booking.create"],
     "documents.label.view": ["documents.label.view", "admin.documents.label.view", "admin.documents.label.download"], "documents.label.download": ["documents.label.download", "admin.documents.label.download"],
     "reports.read": ["reports.read", "reports.view", "admin.reports.view"], "reports.export": ["reports.export", "admin.reports.export"], "audit.export": ["audit.export", "admin.audit.export"], "billing.export": ["billing.export", "admin.billing.export"], "transactions.export": ["transactions.export", "admin.transactions.export"], "tickets.read": ["tickets.read", "tickets.view", "admin.support.view", "admin.tickets.view"],
-    "tickets.create": ["tickets.create", "tickets.reply", "admin.tickets.create"], "notifications.read": ["notifications.read", "notifications.view", "admin.notifications.view"],
+    "tickets.create": ["tickets.create", "tickets.reply", "admin.tickets.create"], "tickets.reply": ["tickets.reply", "admin.tickets.reply"], "notifications.read": ["notifications.read", "notifications.view", "admin.notifications.view"],
     "cases.read": ["cases.read", "exceptions.view", "admin.exceptions.view"], "returns.read": ["returns.read", "admin.returns.view", "admin.returns.manage"], "cases.manage": ["cases.manage", "exceptions.manage", "admin.exceptions.manage", "admin.tracking.update"], "exceptions.assign": ["exceptions.assign", "admin.exceptions.assign"], "exceptions.resolve": ["exceptions.resolve", "admin.exceptions.resolve"], "returns.manage": ["returns.manage", "admin.returns.manage"],
     "addresses.read": ["addresses.read", "admin.addresses.view", "addresses.manage", "admin.booking.create"], "addresses.manage": ["addresses.manage", "admin.booking.create"], "kyc.read": ["kyc.read", "admin.clients.kyc.view"], "quotes.create": ["quotes.create", "admin.booking.create"],
     "billing.read": ["billing.read", "billing.view", "admin.billing.view"], "wallet.read": ["wallet.read", "transactions.view", "admin.wallet.view"],
@@ -5981,8 +5981,17 @@ const worker = {
         const pageSize = Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") ?? "50", 10) || 50, 1), 50);
         const offset = Math.max(Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0, 0);
         const searchTerm = String(url.searchParams.get("search") ?? "").trim().slice(0, 120);
-        const searchFilter = searchTerm ? "(s.id LIKE ? OR s.pss_reference LIKE ? OR s.tracking_number LIKE ? OR s.lr_number LIKE ? OR s.master_awb LIKE ? OR s.provider_reference LIKE ?)" : "";
-        const searchBinds = searchTerm ? Array(6).fill(`%${searchTerm}%`) : [];
+        const registerClient = shipmentView === "register" ? String(url.searchParams.get("client_id") ?? "").trim() : "";
+        if (registerClient && !canAccessClient(auth, registerClient)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
+        const searchFields = ["s.id", "s.pss_reference", "s.tracking_number", "s.lr_number", "s.master_awb", "s.provider_reference", ...(shipmentView === "register" ? ["s.origin", "s.destination", "s.consignee", "s.invoice_reference", "s.order_id"] : [])];
+        const searchFilter = searchTerm ? `(${searchFields.map(field => `${field} LIKE ?`).join(" OR ")})` : "";
+        const searchBinds = searchTerm ? searchFields.map(() => `%${searchTerm}%`) : [];
+        const registerClientPredicate = registerClient ? "s.client_id = ?" : "";
+        const filterBinds = [...searchBinds, ...(registerClient ? [registerClient] : [])];
+        const registerSorts: Record<string, string> = { reference: "COALESCE(s.lr_number,s.master_awb,s.tracking_number,s.provider_reference,s.pss_reference)", booked: "s.created_at", origin: "s.origin", destination: "s.destination", pieces: "s.pieces", weight: "COALESCE(NULLIF(s.weight_override_kg,0),s.total_weight_kg)", eta: "s.edd", status: "s.status" };
+        const sortKey = String(url.searchParams.get("sort") ?? "booked");
+        const sortField = shipmentView === "register" && Object.hasOwn(registerSorts, sortKey) ? registerSorts[sortKey] : "s.created_at";
+        const sortDirection = shipmentView === "register" && url.searchParams.get("direction") === "asc" ? "ASC" : "DESC";
         const requestedStatus = String(url.searchParams.get("status") ?? "").trim().toLowerCase().replaceAll(" ", "_");
         const statusPredicate = requestedStatus === "active"
           ? "s.status IN ('created', 'booked', 'provider_pending', 'manifested', 'picked_up', 'in_transit', 'out_for_delivery', 'delayed', 'exception')"
@@ -5994,7 +6003,8 @@ const worker = {
               ? "s.status IN ('picked_up', 'in_transit')"
               : requestedStatus === "delayed"
               ? "s.edd IS NOT NULL AND date(s.edd) < date('now') AND lower(COALESCE(s.status, '')) NOT IN ('delivered', 'cancelled', 'canceled', 'returned', 'rto')"
-              : new Set(["created", "booked", "provider_pending", "manifested", "picked_up", "in_transit", "out_for_delivery", "delivered", "exception", "cancelled", "canceled"]).has(requestedStatus)
+              : requestedStatus === "cancelled" || requestedStatus === "canceled" ? "s.status IN ('cancelled', 'canceled')"
+              : new Set(["created", "booked", "provider_pending", "manifested", "picked_up", "in_transit", "out_for_delivery", "delivered", "exception"]).has(requestedStatus)
                 ? `s.status = '${requestedStatus === "canceled" ? "cancelled" : requestedStatus}'`
                 : "";
         const shipmentColumns = compactShipmentView || shipmentView === "tracking"
@@ -6017,12 +6027,12 @@ const worker = {
         const queryLimit = pageSize + 1;
         const shipmentVisibility = testDataVisibilityClause(auth, "s");
         const shipmentVisibilityNoAlias = testDataVisibilityClause(auth);
-        const systemWhere = [statusPredicate, searchFilter, shipmentVisibility].filter(Boolean).join(" AND ");
-        const clientWhere = [`s.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})`, statusPredicate, searchFilter, shipmentVisibility].filter(Boolean).join(" AND ");
+        const systemWhere = [statusPredicate, searchFilter, registerClientPredicate, shipmentVisibility].filter(Boolean).join(" AND ");
+        const clientWhere = [`s.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})`, statusPredicate, searchFilter, registerClientPredicate, shipmentVisibility].filter(Boolean).join(" AND ");
         const rowsPromise = auth.system
-          ? env.DB.prepare(`SELECT ${selectedShipmentColumns} FROM shipments s${systemWhere ? ` WHERE ${systemWhere}` : ""} ORDER BY s.created_at DESC LIMIT ${queryLimit} OFFSET ${offset}`).bind(...searchBinds).all()
+          ? env.DB.prepare(`SELECT ${selectedShipmentColumns} FROM shipments s${systemWhere ? ` WHERE ${systemWhere}` : ""} ORDER BY ${sortField} ${sortDirection}, s.id ${sortDirection} LIMIT ${queryLimit} OFFSET ${offset}`).bind(...filterBinds).all()
           : auth.clientIds.size
-            ? env.DB.prepare(`SELECT ${selectedShipmentColumns} FROM shipments s WHERE ${clientWhere} ORDER BY s.created_at DESC LIMIT ${queryLimit} OFFSET ${offset}`).bind(...[...auth.clientIds, ...searchBinds]).all()
+            ? env.DB.prepare(`SELECT ${selectedShipmentColumns} FROM shipments s WHERE ${clientWhere} ORDER BY ${sortField} ${sortDirection}, s.id ${sortDirection} LIMIT ${queryLimit} OFFSET ${offset}`).bind(...[...auth.clientIds, ...filterBinds]).all()
             : Promise.resolve({ results: [] });
         const scopeKey = `${auth.system ? "system" : [...auth.clientIds].sort().join(",")}:${hidesClientTestData(auth) ? "client-visible" : "internal"}`;
         const cachedStatusCounts = shipmentStatusCountsCache.get(scopeKey);
@@ -6054,12 +6064,12 @@ const worker = {
         // `delayed` is a derived, due-date view and can overlap a raw status
         // such as booked. Never derive the pagination total by summing the
         // tabs, otherwise a delayed shipment is counted twice.
-        const totalWhere = [statusPredicate, shipmentVisibility].filter(Boolean).join(" AND ");
-        const totalRowPromise = requestedStatus
+        const totalWhere = systemWhere;
+        const totalRowPromise = requestedStatus || searchTerm || shipmentView === "register"
           ? auth.system
-            ? env.DB.prepare(`SELECT COUNT(*) AS count FROM shipments s${totalWhere ? ` WHERE ${totalWhere}` : ""}`).first<{ count: number }>()
+            ? env.DB.prepare(`SELECT COUNT(*) AS count FROM shipments s${totalWhere ? ` WHERE ${totalWhere}` : ""}`).bind(...filterBinds).first<{ count: number }>()
             : auth.clientIds.size
-              ? env.DB.prepare(`SELECT COUNT(*) AS count FROM shipments s WHERE s.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${totalWhere ? ` AND ${totalWhere}` : ""}`).bind(...auth.clientIds).first<{ count: number }>()
+              ? env.DB.prepare(`SELECT COUNT(*) AS count FROM shipments s WHERE s.client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${totalWhere ? ` AND ${totalWhere}` : ""}`).bind(...auth.clientIds, ...filterBinds).first<{ count: number }>()
               : Promise.resolve({ count: 0 })
           : statusCountsPromise.then((counts) => ({
             count: Object.entries(counts).reduce((total, [status, count]) => status === "delayed" ? total : total + Number(count ?? 0), 0),
@@ -6094,9 +6104,9 @@ const worker = {
             eventsByShipment.set(shipmentId, current);
           }
           const data = shipments.map((shipment) => ({ ...shipment, tracking_events: eventsByShipment.get(String(shipment.id)) ?? [] }));
-          return json({ ok: true, data, pagination }, 200, headers);
+          return json({ ok: true, data, pagination, ...(shipmentView === "register" ? { applied_register_filters: true } : {}) }, 200, headers);
         }
-        return json({ ok: true, data: namedPageResults, pagination }, 200, headers);
+        return json({ ok: true, data: namedPageResults, pagination, ...(shipmentView === "register" ? { applied_register_filters: true } : {}) }, 200, headers);
       }
 
       if (route === "/shipments/documents/stage" && request.method === "POST") {
@@ -7445,7 +7455,7 @@ const worker = {
           const stats = hasScope(auth, "shipments.read") ? await env.DB.batch<Record<string, unknown>>([
             env.DB.prepare(`SELECT COUNT(*) AS total FROM shipments${shipmentScope}`).bind(...shipmentParams),
             env.DB.prepare(`SELECT status, COUNT(*) AS count FROM shipments${shipmentScope} GROUP BY status`).bind(...shipmentParams),
-            env.DB.prepare(`SELECT COUNT(*) AS count FROM shipments${shipmentScope}${shipmentScope ? " AND" : " WHERE"} edd IS NOT NULL AND date(edd) < date('now') AND lower(COALESCE(status, '')) NOT IN ('delivered', 'cancelled')`).bind(...shipmentParams),
+            env.DB.prepare(`SELECT COUNT(*) AS count FROM shipments${shipmentScope}${shipmentScope ? " AND" : " WHERE"} edd IS NOT NULL AND date(edd) < date('now') AND lower(COALESCE(status, '')) NOT IN ('delivered', 'cancelled', 'canceled', 'returned', 'rto')`).bind(...shipmentParams),
             env.DB.prepare(`SELECT COALESCE(provider, 'unknown') AS provider, COUNT(*) AS count FROM shipments${shipmentScope} GROUP BY provider`).bind(...shipmentParams),
           ]) : [];
           const shipmentStats = { total: Number(stats[0]?.results?.[0]?.total ?? 0), delayed: Number(stats[2]?.results?.[0]?.count ?? 0), statuses: {} as Record<string, number>, providers: {} as Record<string, number> };
@@ -7520,8 +7530,9 @@ const worker = {
         }
         if (includeCollection("tasks") && hasScope(auth, "tasks.read")) {
           if (auth.system) entries.push({ key: "tasks", statement: env.DB.prepare("SELECT id, client_id, shipment_id, title, description, priority, status, assigned_to_user_id, due_at, created_at, updated_at FROM tasks ORDER BY due_at ASC LIMIT 100") });
-          else if (auth.clientIds.size) entries.push({ key: "tasks", statement: env.DB.prepare(`SELECT id, client_id, shipment_id, title, description, priority, status, assigned_to_user_id, due_at, created_at, updated_at FROM tasks WHERE client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) OR assigned_to_user_id = ? ORDER BY due_at ASC LIMIT 100`).bind(...auth.clientIds, auth.userId ?? "") });
+          else if (auth.clientIds.size) entries.push({ key: "tasks", statement: env.DB.prepare(`SELECT id, client_id, shipment_id, title, description, priority, status, assigned_to_user_id, due_at, created_at, updated_at FROM tasks WHERE client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) OR (client_id IS NULL AND assigned_to_user_id = ?) ORDER BY due_at ASC LIMIT 100`).bind(...auth.clientIds, auth.userId ?? "") });
         }
+        if (includeCollection("tasks") && hasScope(auth, "tasks.read") && !auth.system && !auth.clientIds.size && auth.userId) entries.push({ key: "tasks", statement: env.DB.prepare("SELECT id, client_id, shipment_id, title, description, priority, status, assigned_to_user_id, due_at, created_at, updated_at FROM tasks WHERE client_id IS NULL AND assigned_to_user_id = ? ORDER BY due_at ASC LIMIT 100").bind(auth.userId) });
         if (includeCollection("preferences") && auth.userId) entries.push({ key: "preferences", statement: env.DB.prepare("SELECT email_notifications, task_reminders, compact_layout FROM employee_preferences WHERE user_id = ? LIMIT 1").bind(auth.userId) });
         const batchResults = entries.length ? await env.DB.batch<Record<string, unknown>>(entries.map(({ statement }) => statement)) : [];
         const rowsFor = (key: string) => {
@@ -7541,7 +7552,7 @@ const worker = {
         const tasks = rowsFor("tasks");
         const preferences = rowsFor("preferences")[0] ?? null;
         const shipmentStats = { total: 0, delayed: 0, statuses: {} as Record<string, number>, providers: {} as Record<string, number> };
-        if (hasScope(auth, "shipments.read")) {
+        if (includeCollection("shipments") && hasScope(auth, "shipments.read")) {
           const shipmentVisibilityNoAlias = testDataVisibilityClause(auth);
           const shipmentScope = auth.system ? "" : auth.clientIds.size ? ` WHERE client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${shipmentVisibilityNoAlias ? ` AND ${shipmentVisibilityNoAlias}` : ""}` : " WHERE 1 = 0";
           const shipmentParams = auth.system ? [] : [...auth.clientIds];
@@ -8377,7 +8388,7 @@ const worker = {
           const isAdmin = hasRole(auth, ["admin", "super_admin"]);
           const requiredPermission = ticketUpdatePermissions(payload).find((permission) => !isAdmin && (permission === "admin" || !hasScope(auth, permission)));
           if (requiredPermission) {
-            const messages = { "tickets.reassign": "Ticket reassignment permission required", "tickets.close": "Ticket resolution permission required", "tickets.escalate": "Ticket escalation permission required", admin: "Only administrators may change ticket priority" };
+            const messages = { "tickets.reassign": "Ticket reassignment permission required", "tickets.reply": "Ticket reply permission required", "tickets.close": "Ticket resolution permission required", "tickets.escalate": "Ticket escalation permission required", admin: "Only administrators may change ticket priority" };
             return error("FORBIDDEN", messages[requiredPermission], 403, id, headers);
           }
         }
@@ -9371,7 +9382,7 @@ const worker = {
       }
       if (route === "/tasks" && request.method === "GET") {
         if (!hasScope(auth, "tasks.read")) return error("FORBIDDEN", "Task read scope required", 403, id, headers);
-        const rows = auth.system ? await env.DB.prepare("SELECT * FROM tasks ORDER BY due_at ASC LIMIT 100").all() : auth.clientIds.size ? await env.DB.prepare(`SELECT * FROM tasks WHERE client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) OR assigned_to_user_id = ? ORDER BY due_at ASC LIMIT 100`).bind(...auth.clientIds, auth.userId ?? "").all() : { results: [] };
+        const rows = auth.system ? await env.DB.prepare("SELECT * FROM tasks ORDER BY due_at ASC LIMIT 100").all() : auth.clientIds.size ? await env.DB.prepare(`SELECT * FROM tasks WHERE client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) OR (client_id IS NULL AND assigned_to_user_id = ?) ORDER BY due_at ASC LIMIT 100`).bind(...auth.clientIds, auth.userId ?? "").all() : auth.userId ? await env.DB.prepare("SELECT * FROM tasks WHERE client_id IS NULL AND assigned_to_user_id = ? ORDER BY due_at ASC LIMIT 100").bind(auth.userId).all() : { results: [] };
         return json({ ok: true, data: rows.results }, 200, headers);
       }
       if (route === "/tasks" && request.method === "POST") {
@@ -9390,6 +9401,7 @@ const worker = {
         if (payload.due_at !== undefined && payload.due_at !== null && (typeof payload.due_at !== "string" || Number.isNaN(Date.parse(payload.due_at)))) return error("VALIDATION_ERROR", "Task due_at must be a valid date", 400, id, headers);
         const key = request.headers.get("Idempotency-Key"); if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
         const scopeKey = clientId ?? auth.userId ?? "system"; const existing = await idempotentResponse(env, key, scopeKey, "POST /v1/tasks", requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
+        if (payload.assigned_to_user_id !== undefined && payload.assigned_to_user_id !== auth.userId && !hasAnyScope(auth, ["tasks.assign", "tasks.manage"])) return error("FORBIDDEN", "Task assignment permission required", 403, id, headers);
         if (!(await employeeCanBeAssigned(env, auth, payload.assigned_to_user_id, clientId ?? "system"))) return error("FORBIDDEN", "Assigned employee is inactive, classified as a test identity, or outside the client scope", 403, id, headers);
         const taskId = crypto.randomUUID(); await env.DB.prepare("INSERT INTO tasks (id, client_id, shipment_id, title, description, priority, status, assigned_to_user_id, due_at, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)").bind(taskId, clientId, typeof payload.shipment_id === "string" ? payload.shipment_id : null, payload.title.trim(), String(payload.description ?? ""), priority, typeof payload.assigned_to_user_id === "string" ? payload.assigned_to_user_id : auth.userId, typeof payload.due_at === "string" ? payload.due_at : null, auth.userId ?? `api:${clientId ?? "system"}`).run();
         const serialized = JSON.stringify({ ok: true, data: { id: taskId }, request_id: id }); await saveIdempotent(env, key, scopeKey, "POST /v1/tasks", 201, serialized, requestHash);
@@ -9397,19 +9409,24 @@ const worker = {
       }
       const taskMatch = route.match(/^\/tasks\/([^/]+)$/);
       if (taskMatch && request.method === "PATCH") {
-        const task = await env.DB.prepare("SELECT client_id, status, priority, due_at, assigned_to_user_id, title FROM tasks WHERE id = ? LIMIT 1").bind(taskMatch[1]).first<{ client_id: string | null; status: string; priority: string; due_at: string | null; assigned_to_user_id: string | null; title: string }>(); if (!task || (task.client_id && !canAccessClient(auth, task.client_id))) return error("NOT_FOUND", "Task not found", 404, id, headers);
+        const task = await env.DB.prepare("SELECT client_id, shipment_id, status, priority, due_at, assigned_to_user_id, title FROM tasks WHERE id = ? LIMIT 1").bind(taskMatch[1]).first<{ client_id: string | null; shipment_id: string | null; status: string; priority: string; due_at: string | null; assigned_to_user_id: string | null; title: string }>(); if (!task || (!auth.system && (task.client_id ? !canAccessClient(auth, task.client_id) : !auth.userId || task.assigned_to_user_id !== auth.userId))) return error("NOT_FOUND", "Task not found", 404, id, headers);
         const payload = await bodyJson(request);
         const requestHash = await payloadFingerprint(payload);
         const targetClientId = payload.client_id === undefined ? task.client_id : typeof payload.client_id === "string" ? payload.client_id.trim() : undefined;
         if (targetClientId === undefined || (targetClientId !== null && (!targetClientId || !canAccessClient(auth, targetClientId)))) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
-        const taskUpdates: Array<{ field: string; value: string }> = [];
+        if (targetClientId !== task.client_id) {
+          if (task.shipment_id) return error("VALIDATION_ERROR", "Shipment-linked tasks cannot be moved to another client", 400, id, headers);
+          if (!hasAnyScope(auth, ["tasks.assign", "tasks.manage"])) return error("FORBIDDEN", "Task assignment permission required to move client", 403, id, headers);
+          if (payload.assigned_to_user_id === undefined && task.assigned_to_user_id && !(await employeeCanBeAssigned(env, auth, task.assigned_to_user_id, targetClientId ?? "system"))) return error("FORBIDDEN", "The assigned employee is outside the new client scope", 403, id, headers);
+        }
+        const taskUpdates: Array<{ field: string; value: string | null }> = [];
         if (payload.client_id !== undefined) taskUpdates.push({ field: "client_id", value: targetClientId ?? "" });
         if (payload.status !== undefined) {
           if (typeof payload.status !== "string" || !taskStatuses.has(payload.status.trim().toLowerCase())) return error("VALIDATION_ERROR", "Task status must be pending, in_progress, completed, or cancelled", 400, id, headers);
           taskUpdates.push({ field: "status", value: payload.status.trim().toLowerCase() });
         }
         if (payload.title !== undefined) {
-          if (typeof payload.title !== "string" || !payload.title.trim() || payload.title.trim().length > 240) return error("VALIDATION_ERROR", "Task title is required and must be at most 240 characters", 400, id, headers);
+          if (typeof payload.title !== "string" || !payload.title.trim() || payload.title.trim().length > 200) return error("VALIDATION_ERROR", "Task title is required and must be at most 200 characters", 400, id, headers);
           taskUpdates.push({ field: "title", value: payload.title.trim() });
         }
         if (payload.description !== undefined) {
@@ -9423,13 +9440,13 @@ const worker = {
         if (payload.due_at !== undefined) {
           const dueAt = payload.due_at;
           if (dueAt !== null && (typeof dueAt !== "string" || Number.isNaN(Date.parse(dueAt)))) return error("VALIDATION_ERROR", "Task due_at must be a valid date", 400, id, headers);
-          taskUpdates.push({ field: "due_at", value: dueAt === null ? "" : String(dueAt) });
+          taskUpdates.push({ field: "due_at", value: dueAt === null ? null : String(dueAt) });
         }
         if (payload.assigned_to_user_id !== undefined) {
           const assignedToUserId = payload.assigned_to_user_id;
           if (assignedToUserId !== null && typeof assignedToUserId !== "string") return error("VALIDATION_ERROR", "Assigned employee must be a valid user", 400, id, headers);
           if (assignedToUserId !== null && !(await employeeCanBeAssigned(env, auth, assignedToUserId, targetClientId ?? "system"))) return error("FORBIDDEN", "Assigned employee is inactive, classified as a test identity, or outside the client scope", 403, id, headers);
-          taskUpdates.push({ field: "assigned_to_user_id", value: assignedToUserId === null ? "" : String(assignedToUserId) });
+          taskUpdates.push({ field: "assigned_to_user_id", value: assignedToUserId === null ? null : String(assignedToUserId) });
         }
         if (!taskUpdates.length) return error("VALIDATION_ERROR", "A supported task update is required", 400, id, headers);
         const editFields = new Set(["client_id", "title", "description", "priority", "due_at"]);
@@ -9441,7 +9458,8 @@ const worker = {
         if (needsAssignment && !hasAnyScope(auth, ["tasks.assign", "tasks.manage"])) return error("FORBIDDEN", "Task assignment permission required", 403, id, headers);
         const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
         const scopeKey = task.client_id ?? auth.clientId ?? auth.userId ?? "system"; const endpoint = `PATCH /v1/tasks/${taskMatch[1]}`; const existing = await idempotentResponse(env, idempotencyKey, scopeKey, endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
-        await env.DB.prepare(`UPDATE tasks SET ${taskUpdates.map((update) => `${update.field} = ?`).join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).bind(...taskUpdates.map((update) => update.value), taskMatch[1]).run();
+        const appliedTask = await env.DB.prepare(`UPDATE tasks SET ${taskUpdates.map((update) => `${update.field} = ?`).join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id IS ? AND shipment_id IS ? AND assigned_to_user_id IS ?`).bind(...taskUpdates.map((update) => update.value), taskMatch[1], task.client_id, task.shipment_id, task.assigned_to_user_id).run();
+        if (!appliedTask.meta.changes) return error("TASK_CHANGED", "Task assignment changed. Refresh and retry.", 409, id, headers);
         const changed = Object.fromEntries(taskUpdates.map((update) => [update.field, update.value || null]));
         await audit(env, ctx, auth, id, "task.updated", "task", taskMatch[1], { client_id: task.client_id, fields: taskUpdates.map((update) => update.field), ...activitySnapshotPair(task as unknown as Record<string, unknown>, taskUpdates) });
         const serialized = JSON.stringify({ ok: true, data: { id: taskMatch[1], ...changed }, request_id: id }); await saveIdempotent(env, idempotencyKey, scopeKey, endpoint, 200, serialized, requestHash); return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });

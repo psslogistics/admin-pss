@@ -12,8 +12,8 @@ test("resolution and escalation have separate permission requirements", () => {
   assert.deepEqual(ticketUpdatePermissions({ status: "escalated" }), ["tickets.escalate"]);
 });
 
-test("ordinary status updates need no elevated transition permission", () => {
-  assert.deepEqual(ticketUpdatePermissions({ status: "in_progress" }), []);
+test("ordinary status updates require reply permission", () => {
+  assert.deepEqual(ticketUpdatePermissions({ status: "in_progress" }), ["tickets.reply"]);
 });
 
 test("ticket priority changes remain administrator-only", () => {

@@ -1,8 +1,8 @@
 export type PermissionKey = import("@/lib/admin-permissions").PermissionKey;
 
-export type TaskStatus = "In progress" | "Pending" | "Completed";
-export type TaskPriority = "High" | "Medium" | "Low";
-export type TicketStatus = "Open" | "In progress" | "Waiting" | "Resolved" | "Closed";
+export type TaskStatus = "In progress" | "Pending" | "Completed" | "Cancelled";
+export type TaskPriority = "High" | "Medium" | "Low" | "Urgent";
+export type TicketStatus = "Open" | "In progress" | "Waiting" | "Resolved" | "Closed" | "Escalated";
 export type TicketSlaState = "Healthy" | "Due soon" | "Escalated";
 
 export type DemoEmployee = { id: string; name: string; initials: string; role: string; email: string; phone?: string; companyName?: string; employeeId: string; workspace: string; assignedClientIds: string[]; permissions: PermissionKey[]; panelRole: "admin" };

@@ -1,31 +1,23 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { usePathname } from "next/navigation";
+import { summaryCollectionsForPath, ticketStatus, ticketPriority, ticketSla, dueDateInput } from "@/lib/employee-workspace-state";
 import { createClient } from "@/lib/supabase/client";
 import { isAdminPermission, type PermissionKey } from "@/lib/admin-permissions";
-import { getSlaState, initialSettings, type AssignedClient, type DemoEmployee, type DemoNotification, type DemoShipment, type DemoTicket, type EmployeeActivity, type EmployeeSettings, type EmployeeTask, type TaskPriority, type TaskStatus, type TicketStatus } from "@/lib/employee-data";
+import { initialSettings, type AssignedClient, type DemoEmployee, type DemoNotification, type DemoShipment, type DemoTicket, type EmployeeActivity, type EmployeeSettings, type EmployeeTask, type TaskPriority, type TaskStatus, type TicketStatus } from "@/lib/employee-data";
 import { getPssErrorDetails, pssApi } from "@/lib/pss-api";
 
 type EmployeeState = { employeeId: string; profile: DemoEmployee; tasks: EmployeeTask[]; tickets: DemoTicket[]; notifications: DemoNotification[]; activity: EmployeeActivity[]; settings: EmployeeSettings; shipments: DemoShipment[] };
 type InitialIdentity = { id: string; name: string; email: string; employeeId: string; workspace: string; role: string; assignedClientIds?: string[]; assignedClients?: AssignedClient[] };
-type EmployeeContextValue = EmployeeState & { hydrated: boolean; bootstrapError: string; ticketMessagesError: string; employees: DemoEmployee[]; clients: AssignedClient[]; can: (permission: PermissionKey) => boolean; saveTask: (task: EmployeeTask) => Promise<{ error?: string }>; updateTask: (id: string, patch: Partial<EmployeeTask>) => Promise<{ error?: string }>; saveTicket: (ticket: DemoTicket, idempotencyKey: string) => Promise<{ error?: string }>; updateTicket: (id: string, patch: Partial<DemoTicket>) => Promise<{ error?: string }>; replyToTicket: (id: string, body: string) => Promise<{ error?: string }>; markNotificationRead: (id: string) => Promise<{ error?: string }>; markAllNotificationsRead: () => Promise<{ error?: string }>; addActivity: (title: string, detail: string, tone?: EmployeeActivity["tone"]) => Promise<{ error?: string }>; updateSettings: (patch: Partial<EmployeeSettings>) => Promise<{ error?: string }>; updateProfile: (patch: Partial<Pick<DemoEmployee, "name" | "phone">>) => Promise<{ error?: string }>; getVisibleClients: () => AssignedClient[]; getVisibleTickets: () => DemoTicket[] };
+type EmployeeContextValue = EmployeeState & { hydrated: boolean; bootstrapError: string; ticketMessagesError: string; employees: DemoEmployee[]; clients: AssignedClient[]; can: (permission: PermissionKey) => boolean; loadTicketMessages: (id: string) => Promise<{ error?: string }>; saveTask: (task: EmployeeTask) => Promise<{ error?: string }>; updateTask: (id: string, patch: Partial<EmployeeTask>) => Promise<{ error?: string }>; saveTicket: (ticket: DemoTicket, idempotencyKey: string) => Promise<{ error?: string }>; updateTicket: (id: string, patch: Partial<DemoTicket>) => Promise<{ error?: string }>; replyToTicket: (id: string, body: string) => Promise<{ error?: string }>; markNotificationRead: (id: string) => Promise<{ error?: string }>; markAllNotificationsRead: () => Promise<{ error?: string }>; addActivity: (title: string, detail: string, tone?: EmployeeActivity["tone"]) => Promise<{ error?: string }>; updateSettings: (patch: Partial<EmployeeSettings>) => Promise<{ error?: string }>; updateProfile: (patch: Partial<Pick<DemoEmployee, "name" | "phone">>) => Promise<{ error?: string }>; getVisibleClients: () => AssignedClient[]; getVisibleTickets: () => DemoTicket[] };
 const emptyProfile: DemoEmployee = { id: "authenticated", name: "Authenticated employee", initials: "AE", role: "Employee", email: "", employeeId: "", workspace: "", assignedClientIds: [], permissions: [], panelRole: "admin" };
 const actionError = (error: unknown, fallback: string) => getPssErrorDetails(error, fallback).message;
 const defaultState = (): EmployeeState => ({ employeeId: emptyProfile.id, profile: emptyProfile, tasks: [], tickets: [], notifications: [], activity: [], settings: initialSettings, shipments: [] });
 const EmployeeContext = createContext<EmployeeContextValue | null>(null);
-let liveSlaNow: number | undefined;
 function initials(name: string) { return name.split(" ").filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "AE"; }
 function permissionSet(rows: Array<{ permission_key?: string }>, allowed: Set<string>) {
   return [...new Set(rows.map((row) => row.permission_key).filter((key): key is PermissionKey => Boolean(key && allowed.has(key) && isAdminPermission(key))))];
-}
-function summaryCollectionsForPath(pathname: string) {
-  if (pathname === "/dashboard") return "shipments,tickets,notifications,tasks,activity,preferences";
-  if (pathname.startsWith("/dashboard/shipments") || pathname.startsWith("/dashboard/tracking") || pathname.startsWith("/dashboard/myClients")) return "shipments,notifications";
-  if (pathname.startsWith("/dashboard/support")) return "tickets,notifications";
-  if (pathname.startsWith("/dashboard/myTasks")) return "tasks,notifications";
-  if (pathname.startsWith("/dashboard/myActivity")) return "activity,notifications";
-  if (pathname.startsWith("/dashboard/notifications")) return "notifications";
-  return "notifications";
 }
 
 export function EmployeeProvider({ children, initialIdentity, initialPermissions = [] }: { children: React.ReactNode; initialIdentity?: InitialIdentity; initialPermissions?: string[] }) {
@@ -35,7 +27,10 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
   }, [initialIdentity, initialPermissions]);
   const [state, setState] = useState<EmployeeState>(initialState);
   const [clients, setClients] = useState<AssignedClient[]>([]);
-  const [hydrated, setHydrated] = useState(false);
+  const pathname = usePathname();
+  const summaryCollections = summaryCollectionsForPath(pathname);
+  const [loadedCollections, setLoadedCollections] = useState("");
+  const hydrated = loadedCollections === summaryCollections;
   const [bootstrapError, setBootstrapError] = useState("");
   const [ticketMessagesError, setTicketMessagesError] = useState("");
   useEffect(() => {
@@ -49,7 +44,7 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
       const user = initialIdentity?.id
         ? { id: initialIdentity.id, email: initialIdentity.email, user_metadata: { full_name: initialIdentity.name } }
         : (await supabase.auth.getSession()).data.session?.user;
-      if (!user) { if (!cancelled) { setBootstrapError("Your authenticated employee session could not be loaded. Sign in again to load production workspace data."); setHydrated(true); } return; }
+      if (!user) { if (!cancelled) { setBootstrapError("Your authenticated employee session could not be loaded. Sign in again to load production workspace data."); setLoadedCollections(summaryCollections); } return; }
       // These reads are independent after the authenticated user is known.
       // Start them together so the employee workspace is not serialized behind
       // unrelated operational panels.
@@ -57,13 +52,7 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
       // one authenticated D1 batch. Ticket messages are only needed after a
       // ticket is opened, so start them in parallel but do not hold the first
       // dashboard paint on the full message table.
-      let summaryLoadError = ""; const summaryCollections = summaryCollectionsForPath(window.location.pathname); const summaryPromise = pssApi<{ data: { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }>(`/v1/dashboard/summary?collections=${encodeURIComponent(summaryCollections)}`).catch((error) => { summaryLoadError = getPssErrorDetails(error, "The Admin dashboard summary is temporarily unavailable.").message; return { data: {} as { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }; });
-      // Ticket messages are secondary detail data. Defer them so the first
-      // dashboard paint is not competing with a potentially large message
-      // table; the ticket list itself is already in the summary response.
-      const ticketMessagesPromise = new Promise<{ data: Array<Record<string, unknown>> }>((resolve, reject) => {
-        window.setTimeout(() => { void pssApi<{ data: Array<Record<string, unknown>> }>("/v1/tickets/messages").then(resolve, reject); }, 1200);
-      });
+      let summaryLoadError = ""; const summaryPromise = pssApi<{ data: { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }>(`/v1/dashboard/summary?collections=${encodeURIComponent(summaryCollections)}`).catch((error) => { summaryLoadError = getPssErrorDetails(error, "The Admin dashboard summary is temporarily unavailable.").message; return { data: {} as { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }; });
       const [{ data: profile }, { data: employee }, { data: userRoles }, { data: assignments }, { data: catalogue }] = await Promise.all([
         supabase.from("profiles").select("id,email,display_name,phone,company_name").eq("id", user.id).maybeSingle(),
         supabase.from("employee_profiles").select("employee_code,workspace_slug,employment_status").eq("user_id", user.id).maybeSingle(),
@@ -88,20 +77,22 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
       // direct role query cannot expose a navigation item whose route/API is
       // denied by the authoritative RBAC function.
       const effectivePermissions = new Set<PermissionKey>(
-        initialPermissions.length
-          ? initialPermissions.filter((permission): permission is PermissionKey => isAdminPermission(permission))
+        apiPermissions !== null
+          ? apiPermissions.filter((permission): permission is PermissionKey => isAdminPermission(permission))
+          : initialIdentity
+            ? initialPermissions.filter((permission): permission is PermissionKey => isAdminPermission(permission))
           : roleIds.length > 0 && !rolePermissionsError
             ? roleBasedPermissions
             : [],
       );
       // Keep the Worker response as a fallback for deployments where both the
       // role query and the server snapshot are unavailable.
-      if (!effectivePermissions.size && apiPermissions?.length) {
+      if (!initialIdentity && !effectivePermissions.size && apiPermissions?.length) {
         for (const permission of apiPermissions) {
           if (allowed.has(permission) && isAdminPermission(permission)) effectivePermissions.add(permission);
         }
       }
-      for (const override of (overrides ?? []) as Array<{ permission_key?: string; mode?: string }>) {
+      for (const override of (apiPermissions !== null || initialIdentity ? [] : overrides ?? []) as Array<{ permission_key?: string; mode?: string }>) {
         if (!override.permission_key || !allowed.has(override.permission_key) || !isAdminPermission(override.permission_key)) continue;
         if (override.mode === "grant") effectivePermissions.add(override.permission_key);
         if (override.mode === "revoke") effectivePermissions.delete(override.permission_key);
@@ -110,12 +101,12 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
       // The server layout has already resolved the same authenticated scope
       // through get_auth_context. Keep that authoritative snapshot when a
       // browser-side RLS read is briefly empty during session restoration.
-      const assignedClientIds = initialIdentity?.assignedClientIds?.length ? initialIdentity.assignedClientIds : queriedAssignedClientIds;
+      const assignedClientIds = initialIdentity ? initialIdentity.assignedClientIds ?? [] : queriedAssignedClientIds;
       const queriedClients: AssignedClient[] = (assignments ?? []).flatMap((item) => { const client = Array.isArray(item.client_accounts) ? item.client_accounts[0] : item.client_accounts; return client ? [{ id: client.id, name: client.legal_name, contact: "", location: "", shipments: 0, status: client.status === "active" ? "Active" : client.status, lastActivity: "Live assignment activity" }] : []; });
       // A transient browser-side RLS read can return no assignment rows while
       // the trusted server layout has already resolved the employee scope.
       // Keep the client cards/count aligned with that server snapshot too.
-      const loadedClients = queriedClients.length ? queriedClients : (initialIdentity?.assignedClients ?? []);
+      const loadedClients = (queriedClients.length ? queriedClients : (initialIdentity?.assignedClients ?? [])).filter(client => assignedClientIds.includes(client.id));
       let liveTickets: DemoTicket[] = []; let liveNotifications: DemoNotification[] = []; let liveShipments: DemoShipment[] = []; let liveTasks: EmployeeTask[] = []; let liveActivity: EmployeeActivity[] = [];
       let liveSettings: EmployeeSettings = initialSettings;
       try {
@@ -125,10 +116,10 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
         const shipmentRows = summary.shipments ?? [];
         const taskRows = summary.tasks ?? [];
         const activityRows = summary.activity ?? [];
-        liveTickets = ticketRows.map((row) => ({ id: String(row.id), clientId: String(row.client_id), title: String(row.title ?? "Support ticket"), description: String(row.description ?? ""), status: String(row.status ?? "Open") as TicketStatus, priority: String(row.priority ?? "Normal") as DemoTicket["priority"], createdAt: String(row.created_at ?? new Date().toISOString()), messages: [] }));
+        liveTickets = ticketRows.map((row) => ({ id: String(row.id), clientId: String(row.client_id), title: String(row.title ?? "Support ticket"), description: String(row.description ?? ""), status: ticketStatus(row.status), priority: ticketPriority(row.priority), createdAt: String(row.created_at ?? new Date().toISOString()), messages: [] }));
         liveNotifications = notificationRows.map((row) => ({ id: String(row.id), title: String(row.title ?? "Notification"), detail: String(row.message ?? ""), tone: row.type === "warning" ? "warning" : "info", read: Boolean(row.is_read) } as DemoNotification));
         liveShipments = shipmentRows.map((row) => ({ id: String(row.id), route: `${String(row.origin ?? "")} → ${String(row.destination ?? "")}`, status: String(row.status ?? "Booked"), eta: String(row.edd ?? "Pending"), clientId: String(row.client_id) }));
-        liveTasks = taskRows.map((row) => ({ id: String(row.id), title: String(row.title ?? "Task"), context: String(row.description ?? ""), due: row.due_at ? new Date(String(row.due_at)).toLocaleDateString() : "No due date", dueAt: row.due_at ? String(row.due_at) : undefined, status: String(row.status ?? "pending").toLowerCase() === "completed" ? "Completed" : String(row.status ?? "pending").toLowerCase() === "in_progress" ? "In progress" : "Pending", priority: String(row.priority ?? "medium").toLowerCase() === "high" ? "High" : String(row.priority ?? "medium").toLowerCase() === "low" ? "Low" : "Medium", clientId: row.client_id ? String(row.client_id) : undefined }));
+        liveTasks = taskRows.map((row) => ({ id: String(row.id), title: String(row.title ?? "Task"), context: String(row.description ?? ""), due: dueDateInput(row.due_at ? String(row.due_at) : undefined) || "No due date", dueAt: row.due_at ? String(row.due_at) : undefined, status: String(row.status ?? "pending").toLowerCase() === "cancelled" ? "Cancelled" : String(row.status ?? "pending").toLowerCase() === "completed" ? "Completed" : String(row.status ?? "pending").toLowerCase() === "in_progress" ? "In progress" : "Pending", priority: String(row.priority ?? "medium").toLowerCase() === "urgent" ? "Urgent" : String(row.priority ?? "medium").toLowerCase() === "high" ? "High" : String(row.priority ?? "medium").toLowerCase() === "low" ? "Low" : "Medium", clientId: row.client_id ? String(row.client_id) : undefined }));
         liveActivity = activityRows.map((row) => ({ id: String(row.id), title: String(row.action ?? "Activity"), detail: String(row.entity_type ?? "") + (row.entity_id ? ` · ${String(row.entity_id)}` : ""), time: row.created_at ? new Date(String(row.created_at)).toLocaleString() : "", tone: "blue" }));
         const preferences = summary.preferences;
         if (preferences) liveSettings = { emailNotifications: Boolean(preferences.email_notifications ?? true), taskReminders: Boolean(preferences.task_reminders ?? true), compactLayout: Boolean(preferences.compact_layout ?? false) };
@@ -137,31 +128,29 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
         setBootstrapError(summaryLoadError);
         const name = profile?.display_name || user.user_metadata?.full_name || user.email?.split("@")[0] || emptyProfile.name;
         setState((current) => ({ ...current, employeeId: user.id, profile: { id: user.id, name, initials: initials(name), role: roleNames.join(" · ") || "Employee", email: profile?.email || user.email || "", employeeId: employee?.employee_code || "", workspace: employee?.workspace_slug || "", assignedClientIds, permissions: [...effectivePermissions], panelRole: "admin", phone: profile?.phone || "", companyName: profile?.company_name || "" }, tickets: liveTickets, notifications: liveNotifications, shipments: liveShipments, tasks: liveTasks, activity: liveActivity, settings: liveSettings }));
-        setClients(loadedClients.map((client) => ({ ...client, shipments: liveShipments.filter((shipment) => shipment.clientId === client.id).length }))); setHydrated(true);
-        void ticketMessagesPromise.then(({ data }) => {
-          if (cancelled) return;
-          setTicketMessagesError("");
-          const messagesByTicket = new Map<string, DemoTicket["messages"]>();
-          for (const message of data) {
-            const ticketId = String(message.ticket_id ?? "");
-            const messages = messagesByTicket.get(ticketId) ?? [];
-            messages.push({ id: String(message.id), author: String(message.author_user_id ?? "Production user"), body: String(message.message ?? ""), time: message.created_at ? new Date(String(message.created_at)).toLocaleString() : "" });
-            messagesByTicket.set(ticketId, messages);
-          }
-          setState((current) => ({ ...current, tickets: current.tickets.map((ticket) => ({ ...ticket, messages: messagesByTicket.get(ticket.id) ?? ticket.messages })) }));
-        }).catch((error) => { if (!cancelled) setTicketMessagesError(getPssErrorDetails(error, "Ticket conversation history could not be loaded.").message); });
+        setClients(loadedClients.map((client) => ({ ...client, shipments: liveShipments.filter((shipment) => shipment.clientId === client.id).length }))); setLoadedCollections(summaryCollections);
+
       }
     }
-    void loadEmployee().catch((error) => { if (!cancelled) { const details = getPssErrorDetails(error, "The production workspace is temporarily unavailable."); setBootstrapError(`Production workspace could not be loaded: ${details.message}`); setHydrated(true); } });
+    void loadEmployee().catch((error) => { if (!cancelled) { const details = getPssErrorDetails(error, "The production workspace is temporarily unavailable."); setBootstrapError(`Production workspace could not be loaded: ${details.message}`); setLoadedCollections(summaryCollections); } });
     return () => { cancelled = true; };
-  }, [initialIdentity, initialPermissions]);
+  }, [initialIdentity, initialPermissions, summaryCollections]);
   const commit = useCallback((change: (current: EmployeeState) => EmployeeState) => setState((current) => change(current)), []);
+  const loadTicketMessages = useCallback(async (id: string) => {
+    setTicketMessagesError("");
+    try {
+      const { data } = await pssApi<{ data: Array<Record<string, unknown>> }>(`/v1/tickets/${encodeURIComponent(id)}/messages`);
+      const messages = data.map(message => ({ id: String(message.id), author: String(message.author_user_id ?? "Production user"), body: String(message.message ?? ""), time: message.created_at ? new Date(String(message.created_at)).toLocaleString() : "" }));
+      commit(current => ({ ...current, tickets: current.tickets.map(ticket => ticket.id === id ? { ...ticket, messages: [...messages, ...ticket.messages.filter(message => !messages.some(server => server.id === message.id))] } : ticket) }));
+      return {};
+    } catch (error) { return { error: actionError(error, "Ticket conversation history could not be loaded.") }; }
+  }, [commit]);
   const addActivity = useCallback(async (_title: string, _detail: string, _tone: EmployeeActivity["tone"] = "blue") => { try { await pssApi("/v1/activity", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ action: _title, entity_type: "employee_workspace", details: { detail: _detail, tone: _tone } }) }); const result = await pssApi<{ data: Array<Record<string, unknown>> }>("/v1/activity"); commit((current) => ({ ...current, activity: result.data.map((row) => ({ id: String(row.id), title: String(row.action ?? "Activity"), detail: String(row.entity_type ?? "") + (row.entity_id ? ` · ${String(row.entity_id)}` : ""), time: row.created_at ? new Date(String(row.created_at)).toLocaleString() : "", tone: "blue" as EmployeeActivity["tone"] })) })); return {}; } catch (error) { return { error: actionError(error, "Activity could not be saved.") }; } }, [commit]);
-  const saveTask = useCallback(async (task: EmployeeTask) => { try { const result = await pssApi<{ data: { id: string } }>("/v1/tasks", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ title: task.title, description: task.context, client_id: task.clientId, due_at: task.dueAt ?? task.due, priority: task.priority.toLowerCase() }) }); commit((current) => ({ ...current, tasks: [{ ...task, id: result.data.id }, ...current.tasks] })); return {}; } catch (error) { return { error: actionError(error, "Task could not be saved.") }; } }, [commit]);
-  const updateTask = useCallback(async (id: string, patch: Partial<EmployeeTask>) => { try { const body = { ...(patch.status !== undefined ? { status: patch.status.toLowerCase().replaceAll(" ", "_") } : {}), ...(patch.title !== undefined ? { title: patch.title } : {}), ...(patch.context !== undefined ? { description: patch.context } : {}), ...((patch.dueAt ?? patch.due) !== undefined ? { due_at: patch.dueAt ?? patch.due } : {}), ...(patch.priority !== undefined ? { priority: patch.priority.toLowerCase() } : {}), ...(patch.clientId !== undefined ? { client_id: patch.clientId } : {}) }; await pssApi(`/v1/tasks/${id}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify(body) }); commit((current) => ({ ...current, tasks: current.tasks.map((task) => task.id === id ? { ...task, ...patch } : task) })); return {}; } catch (error) { return { error: actionError(error, "Task could not be updated.") }; } }, [commit]);
+  const saveTask = useCallback(async (task: EmployeeTask) => { try { const result = await pssApi<{ data: { id: string } }>("/v1/tasks", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ title: task.title, description: task.context, client_id: task.clientId, due_at: task.dueAt || null, priority: task.priority.toLowerCase() }) }); commit((current) => ({ ...current, tasks: [{ ...task, id: result.data.id }, ...current.tasks] })); return {}; } catch (error) { return { error: actionError(error, "Task could not be saved.") }; } }, [commit]);
+  const updateTask = useCallback(async (id: string, patch: Partial<EmployeeTask>) => { try { const body = { ...(patch.status !== undefined ? { status: patch.status.toLowerCase().replaceAll(" ", "_") } : {}), ...(patch.title !== undefined ? { title: patch.title } : {}), ...(patch.context !== undefined ? { description: patch.context } : {}), ...(patch.dueAt !== undefined ? { due_at: patch.dueAt || null } : {}), ...(patch.priority !== undefined ? { priority: patch.priority.toLowerCase() } : {}), ...(patch.clientId !== undefined ? { client_id: patch.clientId } : {}) }; await pssApi(`/v1/tasks/${id}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify(body) }); commit((current) => ({ ...current, tasks: current.tasks.map((task) => task.id === id ? { ...task, ...patch } : task) })); return {}; } catch (error) { return { error: actionError(error, "Task could not be updated.") }; } }, [commit]);
   const saveTicket = useCallback(async (ticket: DemoTicket, idempotencyKey: string) => { try { const result = await pssApi<{ data: { id: string } }>("/v1/tickets", { method: "POST", headers: { "Idempotency-Key": idempotencyKey }, body: JSON.stringify({ title: ticket.title, description: ticket.description, client_id: ticket.clientId, priority: ticket.priority.toLowerCase() }) }); commit((current) => ({ ...current, tickets: current.tickets.some((existing) => existing.id === result.data.id) ? current.tickets : [{ ...ticket, id: result.data.id }, ...current.tickets] })); return {}; } catch (error) { return { error: actionError(error, "Ticket could not be saved.") }; } }, [commit]);
-  const updateTicket = useCallback(async (id: string, patch: Partial<DemoTicket>) => { try { await pssApi(`/v1/tickets/${id}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ status: patch.status?.toLowerCase().replaceAll(" ", "_") }) }); commit((current) => ({ ...current, tickets: current.tickets.map((ticket) => ticket.id === id ? { ...ticket, ...patch } : ticket) })); return {}; } catch (error) { return { error: actionError(error, "Ticket could not be updated.") }; } }, [commit]);
-  const replyToTicket = useCallback(async (id: string, body: string) => { try { const result = await pssApi<{ data: { id: string } }>(`/v1/tickets/${id}/messages`, { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ message: body }) }); commit((current) => ({ ...current, tickets: current.tickets.map((ticket) => ticket.id === id ? { ...ticket, status: "In progress", messages: [...ticket.messages, { id: result.data.id, author: current.profile.name, body, time: "Just now" }] } : ticket) })); return {}; } catch (error) { return { error: actionError(error, "Reply could not be sent.") }; } }, [commit]);
+  const updateTicket = useCallback(async (id: string, patch: Partial<DemoTicket>) => { try { await pssApi(`/v1/tickets/${id}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ status: patch.status === "Waiting" ? "waiting_for_client" : patch.status?.toLowerCase().replaceAll(" ", "_") }) }); commit((current) => ({ ...current, tickets: current.tickets.map((ticket) => ticket.id === id ? { ...ticket, ...patch } : ticket) })); return {}; } catch (error) { return { error: actionError(error, "Ticket could not be updated.") }; } }, [commit]);
+  const replyToTicket = useCallback(async (id: string, body: string) => { try { const result = await pssApi<{ data: { id: string } }>(`/v1/tickets/${id}/messages`, { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ message: body }) }); commit((current) => ({ ...current, tickets: current.tickets.map((ticket) => ticket.id === id ? { ...ticket, messages: [...ticket.messages, { id: result.data.id, author: current.profile.name, body, time: "Just now" }] } : ticket) })); return {}; } catch (error) { return { error: actionError(error, "Reply could not be sent.") }; } }, [commit]);
   const markNotificationRead = useCallback(async (id: string) => { try { await pssApi(`/v1/notifications/${id}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ is_read: true }) }); commit((current) => ({ ...current, notifications: current.notifications.map((item) => item.id === id ? { ...item, read: true } : item) })); return {}; } catch (error) { return { error: actionError(error, "Notification status could not be updated.") }; } }, [commit]);
   const markAllNotificationsRead = useCallback(async () => { try { await Promise.all(state.notifications.filter((item) => !item.read).map((item) => pssApi(`/v1/notifications/${item.id}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ is_read: true }) }))); commit((current) => ({ ...current, notifications: current.notifications.map((item) => ({ ...item, read: true })) })); return {}; } catch (error) { return { error: actionError(error, "Notification statuses could not be updated.") }; } }, [commit, state.notifications]);
   const updateSettings = useCallback(async (patch: Partial<EmployeeSettings>) => {
@@ -186,9 +175,9 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
     commit((current) => ({ ...current, profile: { ...current.profile, ...patch, initials: initials(patch.name ?? current.profile.name) } }));
     return {};
   }, [commit]);
-  const value = useMemo<EmployeeContextValue>(() => ({ ...state, hydrated, bootstrapError, ticketMessagesError, employees: [], clients, can: (permission) => state.profile.permissions.includes(permission), saveTask, updateTask, saveTicket, updateTicket, replyToTicket, markNotificationRead, markAllNotificationsRead, addActivity, updateSettings, updateProfile, getVisibleClients: () => clients, getVisibleTickets: () => state.tickets.filter((ticket) => state.profile.assignedClientIds.includes(ticket.clientId)) }), [state, hydrated, bootstrapError, ticketMessagesError, clients, saveTask, updateTask, saveTicket, updateTicket, replyToTicket, markNotificationRead, markAllNotificationsRead, addActivity, updateSettings, updateProfile]);
+  const value = useMemo<EmployeeContextValue>(() => ({ ...state, hydrated, bootstrapError, ticketMessagesError, employees: [], clients, can: (permission) => state.profile.permissions.includes(permission), loadTicketMessages, saveTask, updateTask, saveTicket, updateTicket, replyToTicket, markNotificationRead, markAllNotificationsRead, addActivity, updateSettings, updateProfile, getVisibleClients: () => clients, getVisibleTickets: () => state.tickets.filter((ticket) => state.profile.assignedClientIds.includes(ticket.clientId)) }), [state, hydrated, bootstrapError, ticketMessagesError, clients, loadTicketMessages, saveTask, updateTask, saveTicket, updateTicket, replyToTicket, markNotificationRead, markAllNotificationsRead, addActivity, updateSettings, updateProfile]);
   return <EmployeeContext.Provider value={value}>{children}</EmployeeContext.Provider>;
 }
 export function useEmployee() { const value = useContext(EmployeeContext); if (!value) throw new Error("useEmployee must be used inside EmployeeProvider"); return value; }
-export function formatSla(ticket: DemoTicket, now = liveSlaNow ?? new Date(ticket.createdAt).getTime()) { const age = now - new Date(ticket.createdAt).getTime(); const remaining = Math.max(0, 24 * 60 * 60 * 1000 - age); const hours = Math.floor(remaining / 3600000); const minutes = Math.floor((remaining % 3600000) / 60000); const state = getSlaState(ticket, now); return { state, label: state === "Escalated" ? "Escalated to Super Admin" : `${hours}h ${minutes}m remaining` }; }
+export const formatSla = ticketSla;
 export type { AssignedClient, DemoEmployee, DemoNotification, DemoShipment, DemoTicket, EmployeeActivity, EmployeeSettings, EmployeeTask, PermissionKey, TaskPriority, TaskStatus, TicketStatus };

@@ -10,7 +10,7 @@ const checks = [
   ["server preserves explicit permission revokes", /override\.mode === 'revoke'/],
   ["server unions trusted client scope sources", /context\.active_client_ids[\s\S]*employeeAssignments/],
   ["server synthesizes a safe client card when details are unavailable", /name: 'Assigned client'/],
-  ["browser prefers server-rendered permissions", /initialPermissions\.length[\s\S]*roleIds\.length > 0/],
+  ["browser uses authoritative Worker or server permissions including empty denial", /apiPermissions !== null[\s\S]*initialIdentity[\s\S]*roleIds\.length > 0/],
   ["browser does not let a direct role query widen a server deny", /direct role query cannot expose a navigation item/],
 ];
 
