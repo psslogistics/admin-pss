@@ -40,7 +40,7 @@ jobs:
       - name: Verify Delhivery margin cost references
         run: npm run test:margin-sync
       - name: Verify job telemetry and Master record isolation
-        run: node --experimental-strip-types --test worker/tools/scheduled-job-status.test.mjs worker/tools/ticket-sla-sweep.test.mjs worker/tools/employee-workspace-completion.test.mjs worker/tools/employee-task-pagination.test.mjs worker/tools/email-only-report-schedule.test.mjs
+        run: node --experimental-strip-types --test worker/tools/scheduled-job-status.test.mjs worker/tools/ticket-sla-sweep.test.mjs worker/tools/employee-workspace-completion.test.mjs worker/tools/employee-task-pagination.test.mjs worker/tools/email-only-report-schedule.test.mjs worker/tools/internal-pickup-workflow.test.mjs
       - name: Repair known invoice-reference migration drift
         run: >-
           npx wrangler d1 execute psslogisticsdatabase --remote

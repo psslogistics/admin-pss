@@ -2223,6 +2223,12 @@ function delhiveryCreatePayload(env: Env, payload: Record<string, unknown>) {
   return { shipments: [shipment] };
 }
 
+function uncertainPickupProviderResult(result: {providerStatus?: string|number|null;error_code?:string|null;error?:string;reason?:string}) {
+  const code = String(result.error_code ?? "");
+  const status = Number(result.providerStatus);
+  return status === 0 || status === 408 || status === 429 || status >= 500 || /timeout|network|unknown|invalid_json|transport|exception|fetch failed|http_5\d\d|http_429/i.test(code+" "+String(result.error ?? result.reason ?? "")) || (!Number.isFinite(status) && !code);
+}
+
 function normalizePickupAwbNumbers(value: unknown) {
   if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean);
   const text = String(value ?? "").trim();
@@ -3512,7 +3518,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   let response: Response | null = null; let lastError = "provider_request_failed";
    const readOnlyProviderCall = operation === "tracking" || operation === "serviceability" || operation === "serviceability_route" || operation === "pickup_status" || operation === "pickup_slots";
   const singleManifestCall = provider === "delhivery" && operation === "shipments";
-  const maxAttempts = singleManifestCall || operation === "labels" ? 1 : readOnlyProviderCall ? (provider === "delhivery" && useDelhiveryB2b ? 2 : 1) : 3;
+  const maxAttempts = singleManifestCall || operation === "labels" ? 1 : operation === "pickups" ? 2 : readOnlyProviderCall ? (provider === "delhivery" && useDelhiveryB2b ? 2 : 1) : 3;
   // Courier tracking/serviceability are read-only, but provider APIs can take
   // longer than a browser request under normal network load. Keep a bounded
   // timeout so public tracking does not hang indefinitely while avoiding false
@@ -3587,6 +3593,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
       }
       lastError = `provider_http_${response.status}`;
     } catch (caught) { lastError = caught instanceof Error ? caught.name === "AbortError" ? "provider_timeout" : caught.message : "provider_request_failed"; }
+    if (operation === "pickups") break; // Never repeat an ambiguous carrier-side create.
     const retryAfter = response?.headers.get("retry-after");
     const retryDelay = retryAfter && /^\d+$/.test(retryAfter) ? Math.min(Number(retryAfter) * 1000, 5000) : 200 * (attempt + 1);
     await new Promise((resolve) => setTimeout(resolve, retryDelay));
@@ -5830,7 +5837,7 @@ const worker = {
           const safeRow = { ...record };
           delete safeRow.credential_secret_name;
           const eligibility = providerAccountEligibility(env, record);
-          return { ...safeRow, capabilities: (() => { try { return JSON.parse(String(record.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
+          return { ...safeRow, capabilities: (() => { try { return JSON.parse(String(record.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, eligible_for_pickup: String(record.status) === "active" && (String(record.client_id ?? "") === clientId || Boolean(Number(record.policy_enabled))) && isConfigured && String(record.activation_status) === "ready" && String(record.health_status) !== "error", explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
         });
         return json({ ok: true, data: shapeProviderAccountsForPickup(providerAccounts, pickupOnly) }, 200, headers);
       }
@@ -7048,7 +7055,7 @@ const worker = {
       }
 
       if (route === "/pickup-slots" && request.method === "GET") {
-        if (!hasScope(auth, "pickups.read")) return error("FORBIDDEN", "Pickup read scope required", 403, id, headers);
+        if (!hasScope(auth, "pickups.read") && !hasScope(auth, "pickups.create")) return error("FORBIDDEN", "Pickup read scope required", 403, id, headers);
         const query = new URL(request.url).searchParams;
         const requestedProvider = String(query.get("provider") ?? "delhivery").trim().toLowerCase();
         const requestedAccountId = String(query.get("provider_account_id") ?? "").trim();
@@ -7059,6 +7066,12 @@ const worker = {
         if (!requestedClient || !canAccessClient(auth, requestedClient)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
         const account = await env.DB.prepare("SELECT pa.id FROM provider_accounts pa LEFT JOIN provider_account_client_policies p ON p.provider_account_id = pa.id AND p.client_id = ? WHERE pa.id = ? AND pa.provider = ? AND pa.status = 'active' AND (pa.client_id = ? OR (p.client_id = ? AND p.enabled = 1)) LIMIT 1").bind(requestedClient, requestedAccountId, requestedProvider, requestedClient, requestedClient).first<{ id: string }>();
         if (!account) return error("PROVIDER_ACCOUNT_UNAVAILABLE", "The selected courier account is not active for this client", 409, id, headers);
+        const slotWarehouseId = query.get("warehouse_id")?.trim();
+        if (slotWarehouseId) {
+          const slotWarehouse = await env.DB.prepare("SELECT pincode, provider, provider_account_id FROM warehouses WHERE id = ? AND client_id = ? LIMIT 1").bind(slotWarehouseId, requestedClient).first<{pincode:string|null; provider:string|null; provider_account_id:string|null}>();
+          if (!slotWarehouse) return error("WAREHOUSE_NOT_FOUND", "The selected pickup warehouse is not saved for this client", 404, id, headers);
+          if (slotWarehouse.pincode !== requestedPincode || (slotWarehouse.provider && slotWarehouse.provider !== requestedProvider) || (slotWarehouse.provider_account_id && slotWarehouse.provider_account_id !== requestedAccountId)) return error("PICKUP_LOCATION_MISMATCH", "Pickup PIN code and courier account must match the warehouse", 409, id, headers);
+        }
         const liveServiceability = await verifyDelhiveryServiceability(env, requestedPincode, requestedPincode, account.id, id, requestedClient);
         if (!liveServiceability.ok) return error("PROVIDER_SERVICEABILITY_FAILED", liveServiceability.reason ?? "Delhivery could not verify this pickup pincode", 409, id, headers, JSON.stringify({ provenance: liveServiceability.provenance, origin: liveServiceability.origin }));
          // Delhivery does not publish a first-mile slot-availability route for
@@ -7076,11 +7089,11 @@ const worker = {
         const pickupVisibility = hidesClientTestData(auth)
           ? "COALESCE(pickup_requests.is_test, 0) = 0 AND NOT EXISTS (SELECT 1 FROM shipments test_shipment WHERE test_shipment.id = pickup_requests.shipment_id AND COALESCE(test_shipment.is_test, 0) = 1)"
           : "";
-        const rows = auth.system
-          ? await env.DB.prepare(`SELECT ${pickupColumns} FROM pickup_requests${pickupVisibility ? ` WHERE ${pickupVisibility}` : ""} ORDER BY created_at DESC, id DESC LIMIT 200`).all()
-          : auth.clientIds.size
-            ? await env.DB.prepare(`SELECT ${pickupColumns} FROM pickup_requests WHERE client_id IN (${[...auth.clientIds].map(() => "?").join(",")})${pickupVisibility ? ` AND ${pickupVisibility}` : ""} ORDER BY created_at DESC, id DESC LIMIT 200`).bind(...auth.clientIds).all()
-            : { results: [] };
+        const requestedPickupClient = url.searchParams.get("client_id")?.trim();
+        if (requestedPickupClient && !canAccessClient(auth, requestedPickupClient)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
+        const pickupScope = requestedPickupClient ? "client_id = ?" : auth.system ? "1=1" : auth.clientIds.size ? `client_id IN (${[...auth.clientIds].map(() => "?").join(",")})` : "1=0";
+        const pickupBinds = requestedPickupClient ? [requestedPickupClient] : auth.system ? [] : [...auth.clientIds];
+        const rows = await env.DB.prepare(`SELECT ${pickupColumns} FROM pickup_requests WHERE ${pickupScope}${pickupVisibility ? ` AND ${pickupVisibility}` : ""} ORDER BY created_at DESC, id DESC LIMIT 200`).bind(...pickupBinds).all();
         return json({ ok: true, data: rows.results }, 200, headers);
       }
 
@@ -7096,6 +7109,8 @@ const worker = {
         const pickupCity = String(url.searchParams.get("city") ?? "").trim();
         const pickupState = String(url.searchParams.get("state") ?? "").trim();
         if (!provider || !providerAccountId) return error("VALIDATION_ERROR", "Provider and provider account are required", 400, id, headers);
+        const candidateAccount = await env.DB.prepare("SELECT pa.id FROM provider_accounts pa LEFT JOIN provider_account_client_policies p ON p.provider_account_id = pa.id AND p.client_id = ? WHERE pa.id = ? AND pa.provider = ? AND pa.status = 'active' AND (pa.client_id = ? OR (p.client_id = ? AND p.enabled = 1)) LIMIT 1").bind(clientId, providerAccountId, provider, clientId, clientId).first<{id:string}>();
+        if (!candidateAccount) return error("PROVIDER_ACCOUNT_UNAVAILABLE", "The selected courier account is not active for this client", 409, id, headers);
         const selectedWarehouse = warehouseId
           ? await env.DB.prepare("SELECT id, address, city, state, pincode, provider, provider_account_id FROM warehouses WHERE id = ? AND client_id = ? LIMIT 1")
             .bind(warehouseId, clientId)
@@ -7106,15 +7121,17 @@ const worker = {
         if (selectedWarehouse?.provider_account_id && selectedWarehouse.provider_account_id !== providerAccountId) return error("PROVIDER_ACCOUNT_MISMATCH", "The selected pickup warehouse belongs to a different courier account", 409, id, headers);
         const requestedLocation = selectedWarehouse ?? (pickupLine || pickupCity || pickupState || pincode ? { line: pickupLine, city: pickupCity, state: pickupState, pincode } : null);
         if (!requestedLocation) return error("PICKUP_LOCATION_REQUIRED", "Select a pickup warehouse before choosing manifested shipments", 400, id, headers);
-        const conditions = ["s.client_id = ?", "s.status = 'booked'", "s.provider = ?", "s.provider_account_id = ?", "NOT EXISTS (SELECT 1 FROM pickup_request_shipments prs JOIN pickup_requests pr ON pr.id = prs.pickup_id WHERE prs.shipment_id = s.id AND pr.status NOT IN ('cancelled', 'completed', 'failed'))"];
+        const conditions = ["s.client_id = ?", "s.status = 'booked'", "s.provider = ?", "s.provider_account_id = ?", "NOT EXISTS (SELECT 1 FROM pickup_request_shipments prs JOIN pickup_requests pr ON pr.id = prs.pickup_id WHERE prs.shipment_id = s.id AND pr.status NOT IN ('cancelled', 'completed', 'failed'))", "NOT EXISTS (SELECT 1 FROM pickup_requests pr WHERE pr.client_id=s.client_id AND pr.shipment_id=s.id AND pr.status NOT IN ('cancelled', 'completed', 'failed'))"];
         const binds: unknown[] = [clientId, provider, providerAccountId];
-        if (pincode) { conditions.push("json_extract(s.origin_address_json, '$.pincode') = ?"); binds.push(pincode); }
+        if (hidesClientTestData(auth)) conditions.push("COALESCE(s.is_test,0)=0");
+        if (pincode) { conditions.push("CASE WHEN json_valid(s.origin_address_json) THEN json_extract(s.origin_address_json, '$.pincode') ELSE NULL END = ?"); binds.push(pincode); }
         const rows = await env.DB.prepare(`SELECT s.id, s.pss_reference, s.order_id, s.tracking_number, s.lr_number, s.master_awb, s.provider_reference, s.origin_address_json, s.origin, s.total_weight_kg, s.pieces, s.created_at FROM shipments s WHERE ${conditions.join(" AND ")} ORDER BY s.created_at ASC LIMIT 200`).bind(...binds).all<Record<string, unknown>>();
         const candidates = rows.results.flatMap((row) => {
           let origin: Record<string, unknown> = {};
           try { origin = JSON.parse(String(row.origin_address_json ?? "{}")) as Record<string, unknown>; } catch { origin = {}; }
           if (!pickupLocationsMatch(origin, requestedLocation)) return [];
-          return [{ ...row, origin_address: origin, awb: row.master_awb ?? row.tracking_number ?? row.provider_reference ?? row.lr_number ?? null }];
+          if (!normalizePickupAwbNumbers(row.master_awb || row.tracking_number || row.provider_reference || row.lr_number).length) return [];
+          return [{ ...row, origin_address: origin, awb: row.master_awb || row.tracking_number || row.provider_reference || row.lr_number || null }];
         });
         return json({ ok: true, data: candidates }, 200, headers);
       }
@@ -7141,6 +7158,7 @@ const worker = {
         if (typeof payload.pincode !== "string" || !/^\d{6}$/.test(payload.pincode.trim())) return error("VALIDATION_ERROR", "A valid six-digit pickup PIN code is required", 400, id, headers);
          if (typeof requestedWindowInput !== "string" || !requestedWindowInput.trim()) return error("VALIDATION_ERROR", "Pickup time window is required", 400, id, headers);
          const normalizedScheduledDate = providerSafePickupDate(requestedDateInput);
+        if (auth.kind === "user" && (auth.system || auth.audience === "employee") && normalizedScheduledDate !== requestedDateInput.trim()) return error("VALIDATION_ERROR", "Choose a pickup date today or later", 400, id, headers);
         const shipment = typeof payload.shipment_id === "string" ? await env.DB.prepare("SELECT provider, provider_account_id, tracking_number, provider_reference FROM shipments WHERE id = ? AND client_id = ? LIMIT 1").bind(payload.shipment_id, clientId).first<{ provider: string | null; provider_account_id: string | null; tracking_number: string | null; provider_reference: string | null }>() : null;
         if (payload.shipment_id !== undefined && !shipment) return error("NOT_FOUND", "Shipment not found", 404, id, headers);
         if (shipment?.provider && shipment.provider !== provider) return error("VALIDATION_ERROR", "The pickup courier must match the shipment courier", 409, id, headers);
@@ -7150,10 +7168,13 @@ const worker = {
         // for a blind/standalone pickup. Reject it before persistence so the
         // client does not create a misleading failed pickup record. Other
         // courier flows retain their existing standalone behavior.
+        const staffPickup = auth.kind === "user" && (auth.system || auth.audience === "employee");
+        if (staffPickup && provider === "delhivery" && !isManifestSelection && !shipment) return error("MANIFEST_SELECTION_REQUIRED", "Select booked shipments from the assigned client and warehouse before aligning pickup", 400, id, headers);
         const isDelhiveryStandalone = provider === "delhivery" && !isManifestSelection;
         if (isDelhiveryStandalone && !pickupAwbNumbers.length) return error("PROVIDER_REFERENCE_REQUIRED", "Select at least one manifested shipment or enter a Delhivery AWB before scheduling this pickup", 409, id, headers);
         const providerAccountId = typeof payload.provider_account_id === "string" && payload.provider_account_id.trim() ? payload.provider_account_id.trim() : shipment?.provider_account_id ?? null;
         if (!providerAccountId) return error("VALIDATION_ERROR", "Select an active courier account before scheduling the pickup", 400, id, headers);
+        if (shipment?.provider_account_id && shipment.provider_account_id !== providerAccountId) return error("PROVIDER_ACCOUNT_MISMATCH", "The pickup courier account must match the shipment", 409, id, headers);
         const providerAccount = await env.DB.prepare(`SELECT pa.id FROM provider_accounts pa LEFT JOIN provider_account_client_policies p ON p.provider_account_id = pa.id AND p.client_id = ? WHERE pa.id = ? AND pa.provider = ? AND pa.status = 'active' AND (pa.client_id = ? OR (p.client_id = ? AND p.enabled = 1)) LIMIT 1`).bind(clientId, providerAccountId, provider, clientId, clientId).first<{ id: string }>();
         if (!providerAccount) return error("PROVIDER_ACCOUNT_UNAVAILABLE", "The selected courier account is not active for this client", 409, id, headers);
         if (provider === "delhivery") {
@@ -7183,11 +7204,13 @@ const worker = {
         const manifestShipmentIds = payload.selection_mode === "manifested" || Array.isArray(payload.shipment_ids)
           ? Array.from(new Set((Array.isArray(payload.shipment_ids) ? payload.shipment_ids : []).filter((value): value is string => typeof value === "string" && Boolean(value.trim())).map((value) => value.trim())))
           : [];
-        if (payload.selection_mode === "manifested" && !manifestShipmentIds.length) return error("VALIDATION_ERROR", "Select at least one manifested shipment for this pickup", 400, id, headers);
+        if (isManifestSelection && !manifestShipmentIds.length) return error("VALIDATION_ERROR", "Select at least one manifested shipment for this pickup", 400, id, headers);
+        if (isManifestSelection && (!Array.isArray(payload.shipment_ids) || payload.shipment_ids.some(value => typeof value !== "string" || !value.trim()) || payload.shipment_ids.length !== manifestShipmentIds.length)) return error("VALIDATION_ERROR", "Shipment selection must contain unique valid shipment IDs", 400, id, headers);
         if (manifestShipmentIds.length > 100) return error("VALIDATION_ERROR", "A pickup request can include at most 100 shipments", 400, id, headers);
         if (manifestShipmentIds.length) {
-          const placeholders = manifestShipmentIds.map(() => "?").join(",");
-          const selectedRows = await env.DB.prepare(`SELECT id, provider, provider_account_id, status, tracking_number, lr_number, master_awb, provider_reference, origin_address_json, total_weight_kg, pieces FROM shipments WHERE client_id = ? AND id IN (${placeholders})`).bind(clientId, ...manifestShipmentIds).all<Record<string, unknown>>();
+          const placeholders = "SELECT value FROM json_each(?)";
+          const manifestIdsJson = JSON.stringify(manifestShipmentIds);
+          const selectedRows = await env.DB.prepare(`SELECT id, provider, provider_account_id, status, tracking_number, lr_number, master_awb, provider_reference, origin_address_json, total_weight_kg, pieces FROM shipments WHERE client_id = ? AND id IN (${placeholders})${hidesClientTestData(auth) ? " AND COALESCE(is_test,0)=0" : ""}`).bind(clientId, manifestIdsJson).all<Record<string, unknown>>();
           if (selectedRows.results.length !== manifestShipmentIds.length) return error("NOT_FOUND", "One or more selected shipments do not belong to this client", 404, id, headers);
           if (selectedRows.results.some((row) => row.status !== "booked")) return error("SHIPMENT_NOT_READY", "Only booked shipments that are not already on an active pickup can be selected", 409, id, headers);
           if (selectedRows.results.some((row) => String(row.provider ?? "") !== provider || String(row.provider_account_id ?? "") !== providerAccountId)) return error("VALIDATION_ERROR", "All selected shipments must use the selected courier account", 409, id, headers);
@@ -7199,21 +7222,31 @@ const worker = {
             } catch { return true; }
           });
           if (mismatchedLocation) return error("PICKUP_LOCATION_MISMATCH", "Selected shipments must come from the pickup location and PIN code shown in this request", 409, id, headers);
-          const active = await env.DB.prepare(`SELECT prs.shipment_id FROM pickup_request_shipments prs JOIN pickup_requests pr ON pr.id = prs.pickup_id WHERE prs.client_id = ? AND prs.shipment_id IN (${placeholders}) AND pr.status NOT IN ('cancelled', 'completed', 'failed') LIMIT 1`).bind(clientId, ...manifestShipmentIds).first<{ shipment_id: string }>();
+          const active = await env.DB.prepare(`SELECT pr.id FROM pickup_requests pr WHERE pr.client_id = ? AND pr.status NOT IN ('cancelled', 'completed', 'failed') AND (pr.shipment_id IN (${placeholders}) OR EXISTS (SELECT 1 FROM pickup_request_shipments prs WHERE prs.pickup_id=pr.id AND prs.client_id=pr.client_id AND prs.shipment_id IN (${placeholders}))) LIMIT 1`).bind(clientId, manifestIdsJson, manifestIdsJson).first<{ id: string }>();
           if (active) return error("SHIPMENT_ALREADY_ASSIGNED", "One or more selected shipments already belong to an active pickup request", 409, id, headers);
-          const awbs = Array.from(new Set(selectedRows.results.flatMap((row) => normalizePickupAwbNumbers(row.master_awb ?? row.tracking_number ?? row.provider_reference ?? row.lr_number))));
+          const referenceGroups = selectedRows.results.map(row => normalizePickupAwbNumbers(row.master_awb || row.tracking_number || row.provider_reference || row.lr_number));
+          if (provider === "delhivery" && referenceGroups.some(group => !group.length)) return error("PROVIDER_REFERENCE_UNAVAILABLE", "Every selected shipment must have a Delhivery AWB before scheduling", 409, id, headers);
+          const awbs = Array.from(new Set(referenceGroups.flat()));
           if (provider === "delhivery" && !awbs.length) return error("PROVIDER_REFERENCE_UNAVAILABLE", "Selected shipments do not have a Delhivery AWB yet", 409, id, headers);
           const selectedPieces = selectedRows.results.reduce((sum, row) => sum + Math.max(1, Number(row.pieces ?? 1)), 0);
           const selectedWeight = selectedRows.results.reduce((sum, row) => sum + Math.max(0, Number(row.total_weight_kg ?? 0)), 0);
           const pickupId = crypto.randomUUID();
-          await env.DB.prepare("INSERT INTO pickup_requests (id, shipment_id, client_id, created_by_user_id, requested_date, requested_time_slot, pickup_address, contact_name, contact_phone, contact_email, city, state, pincode, country, pieces, total_weight_kg, status, provider, provider_account_id, warehouse_id, provider_status, provider_slot_id, provider_awb_numbers_json, idempotency_key, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, 'pending', ?, ?, ?, ?)").bind(pickupId, manifestShipmentIds[0], clientId, auth.userId ?? `api:${clientId}`, normalizedScheduledDate, String(requestedWindowInput), String(pickupAddressInput).trim(), String(payload.contact_name).trim(), normalizedContactPhone, typeof payload.contact_email === "string" ? payload.contact_email.trim() : null, String(payload.city).trim(), String(payload.state).trim(), payload.pincode.trim(), String(payload.country).trim(), selectedPieces, selectedWeight, provider, providerAccountId, warehouseId, typeof payload.provider_slot_id === "string" ? payload.provider_slot_id.trim() : null, JSON.stringify(awbs), key, typeof payload.notes === "string" ? payload.notes.trim().slice(0, 2000) : "Manifested shipments pickup").run();
-          for (const shipmentId of manifestShipmentIds) await env.DB.prepare("INSERT INTO pickup_request_shipments (pickup_id, shipment_id, client_id) VALUES (?, ?, ?)").bind(pickupId, shipmentId, clientId).run();
+          const reservePickup = env.DB.prepare(`INSERT INTO pickup_requests (id, shipment_id, client_id, created_by_user_id, requested_date, requested_time_slot, pickup_address, contact_name, contact_phone, contact_email, city, state, pincode, country, pieces, total_weight_kg, status, provider, provider_account_id, warehouse_id, provider_status, provider_slot_id, provider_awb_numbers_json, idempotency_key, notes) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, 'pending', ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM pickup_requests pr WHERE pr.client_id = ? AND pr.status NOT IN ('cancelled','completed','failed') AND (pr.shipment_id IN (${placeholders}) OR EXISTS (SELECT 1 FROM pickup_request_shipments prs WHERE prs.pickup_id=pr.id AND prs.client_id=pr.client_id AND prs.shipment_id IN (${placeholders})))) AND NOT EXISTS (SELECT 1 FROM pickup_requests pr WHERE pr.client_id = ? AND pr.idempotency_key = ?) AND (SELECT COUNT(*) FROM shipments s WHERE s.client_id=? AND s.status='booked' AND s.provider=? AND s.provider_account_id=? AND s.id IN (${placeholders})) = ?`).bind(pickupId, manifestShipmentIds[0], clientId, auth.userId ?? `api:${clientId}`, normalizedScheduledDate, String(requestedWindowInput), String(pickupAddressInput).trim(), String(payload.contact_name).trim(), normalizedContactPhone, typeof payload.contact_email === "string" ? payload.contact_email.trim() : null, String(payload.city).trim(), String(payload.state).trim(), payload.pincode.trim(), String(payload.country).trim(), selectedPieces, selectedWeight, provider, providerAccountId, warehouseId, typeof payload.provider_slot_id === "string" ? payload.provider_slot_id.trim() : null, JSON.stringify(awbs), key, typeof payload.notes === "string" ? payload.notes.trim().slice(0, 2000) : "Manifested shipments pickup", clientId, manifestIdsJson, manifestIdsJson, clientId, key, clientId, provider, providerAccountId, manifestIdsJson, manifestShipmentIds.length);
+          const reserveLinks = env.DB.prepare("INSERT INTO pickup_request_shipments (pickup_id, shipment_id, client_id) SELECT ?, selected.value, ? FROM json_each(?) selected WHERE EXISTS (SELECT 1 FROM pickup_requests WHERE id=? AND client_id=?)").bind(pickupId, clientId, manifestIdsJson, pickupId, clientId);
+          const reservation = await env.DB.batch([reservePickup, reserveLinks]);
+          if (reservation[0]?.meta?.changes !== 1) return error("SHIPMENT_ALREADY_ASSIGNED", "A selected shipment or pickup request changed while you were booking. Refresh pickup selection before attempting again.", 409, id, headers);
           const providerResult = await safeProviderRequest(env, provider, "pickups", { ...providerPayload, pickup_id: pickupId, shipment_ids: manifestShipmentIds, awb_number: awbs, pieces: selectedPieces, weight: selectedWeight, provider_managed: true }, id, clientId, key);
           const providerReference = (providerResult as { providerReference?: string | null }).providerReference ?? null;
           const providerStatus = (providerResult as { providerStatus?: string | number | null }).providerStatus ?? providerResult.status;
           const providerErrorMessage = (providerResult as { error?: string; reason?: string }).error ?? (providerResult as { reason?: string }).reason ?? null;
           const providerErrorCode = (providerResult as { error_code?: string | null }).error_code ?? (providerResult.status === "accepted" ? null : providerResult.status);
           await recordPickupAttempt(env, { pickupId, clientId, provider, providerAccountId, requestId: id, idempotencyKey: key, requestedDate: normalizedScheduledDate, requestedWindow: String(requestedWindowInput), status: providerResult.status, providerStatus, providerReference, providerErrorCode, errorMessage: providerErrorMessage }).catch(() => undefined);
+          if (staffPickup && providerResult.status !== "accepted" && uncertainPickupProviderResult(providerResult)) {
+            await env.DB.prepare("UPDATE pickup_requests SET status='provider_pending', provider_status=?, provider_request_id=?, provider_error_code='PICKUP_OUTCOME_UNCERTAIN', failure_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND client_id=?").bind(String(providerStatus), id, "Carrier response could not be confirmed. Verify the original pickup before any new request.", pickupId, clientId).run();
+            const uncertain = JSON.stringify({ok:true,data:{id:pickupId,client_id:clientId,status:"provider_pending",provider,provider_account_id:providerAccountId,provider_reference:null,shipment_ids:manifestShipmentIds,requested_date:normalizedScheduledDate,requested_time_slot:String(requestedWindowInput)},message:"Carrier acknowledgement uncertain; check the original pickup, do not submit again.",request_id:id});
+            await saveIdempotent(env,key,clientId,"POST /v1/pickups",202,uncertain,requestHash);
+            return new Response(uncertain,{status:202,headers:{...headers,"content-type":"application/json"}});
+          }
           if (providerResult.status !== "accepted") {
             const failureReason = String(providerErrorMessage ?? `The ${provider} pickup was not accepted`).slice(0, 500);
             await env.DB.prepare("UPDATE pickup_requests SET status = 'failed', provider_status = ?, provider_request_id = ?, provider_error_code = ?, failure_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(String(providerStatus), id, String(providerErrorCode ?? "provider_request_failed"), failureReason, pickupId, clientId).run();
@@ -7225,7 +7258,7 @@ const worker = {
           const acceptedDate = (providerResult as { acceptedDate?: string | null }).acceptedDate ?? normalizedScheduledDate;
           const acceptedWindow = (providerResult as { acceptedWindow?: string | null }).acceptedWindow ?? String(requestedWindowInput);
           await env.DB.prepare("UPDATE pickup_requests SET status = ?, provider_status = ?, provider_request_id = ?, provider_reference = COALESCE(?, provider_reference), requested_date = ?, requested_time_slot = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(pickupStatus, String(providerStatus), id, providerReference, acceptedDate, acceptedWindow, pickupId, clientId).run();
-          if (providerReference) await env.DB.prepare(`UPDATE shipments SET provider_pickup_id = ?, updated_at = CURRENT_TIMESTAMP WHERE client_id = ? AND id IN (${placeholders})`).bind(providerReference, clientId, ...manifestShipmentIds).run();
+          if (providerReference) await env.DB.prepare(`UPDATE shipments SET provider_pickup_id = ?, updated_at = CURRENT_TIMESTAMP WHERE client_id = ? AND id IN (${placeholders})`).bind(providerReference, clientId, manifestIdsJson).run();
           const serialized = JSON.stringify({ ok: true, data: { id: pickupId, client_id: clientId, status: pickupStatus, provider, provider_account_id: providerAccountId, provider_reference: providerReference, shipment_ids: manifestShipmentIds, shipment_count: manifestShipmentIds.length, requested_date: acceptedDate, requested_time_slot: acceptedWindow }, request_id: id });
           await saveIdempotent(env, key, clientId, "POST /v1/pickups", 201, serialized, requestHash); await audit(env, ctx, auth, id, "pickup.created", "pickup", pickupId, { client_id: clientId, provider, shipment_count: manifestShipmentIds.length });
           return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
@@ -7274,7 +7307,7 @@ const worker = {
          return json({ ok: true, data: { ...pickup, attempts: attempts.results } }, 200, headers);
       }
       if (pickupMatch && request.method === "PATCH") {
-        const pickup = await env.DB.prepare("SELECT client_id, shipment_id, requested_date, requested_time_slot, pickup_address, contact_name, contact_phone, contact_email, city, state, pincode, country, pieces, total_weight_kg, warehouse_id, provider_awb_numbers_json, assigned_to_user_id, failure_reason, provider, provider_account_id, provider_reference FROM pickup_requests WHERE id = ? LIMIT 1").bind(pickupMatch[1]).first<{ client_id: string; shipment_id?: string | null; requested_date: string; requested_time_slot?: string | null; pickup_address: string; contact_name: string; contact_phone: string; contact_email?: string | null; city?: string | null; state?: string | null; pincode?: string | null; country?: string | null; pieces?: number | null; total_weight_kg?: number | null; warehouse_id?: string | null; provider_awb_numbers_json?: string | null; assigned_to_user_id?: string | null; failure_reason?: string | null; provider?: string | null; provider_account_id?: string | null; provider_reference?: string | null }>();
+        const pickup = await env.DB.prepare("SELECT client_id, shipment_id, status, provider_status, provider_error_code, requested_date, requested_time_slot, pickup_address, contact_name, contact_phone, contact_email, city, state, pincode, country, pieces, total_weight_kg, warehouse_id, provider_awb_numbers_json, assigned_to_user_id, failure_reason, provider, provider_account_id, provider_reference FROM pickup_requests WHERE id = ? LIMIT 1").bind(pickupMatch[1]).first<{ client_id: string; shipment_id?: string | null; status:string; provider_status?:string|null; provider_error_code?:string|null; requested_date: string; requested_time_slot?: string | null; pickup_address: string; contact_name: string; contact_phone: string; contact_email?: string | null; city?: string | null; state?: string | null; pincode?: string | null; country?: string | null; pieces?: number | null; total_weight_kg?: number | null; warehouse_id?: string | null; provider_awb_numbers_json?: string | null; assigned_to_user_id?: string | null; failure_reason?: string | null; provider?: string | null; provider_account_id?: string | null; provider_reference?: string | null }>();
         if (!pickup || !canAccessClient(auth, pickup.client_id)) return error("NOT_FOUND", "Pickup not found", 404, id, headers);
         const staffUpdate = hasRole(auth, ["employee", "admin", "super_admin"]);
         const payload = await bodyJson(request);
@@ -7285,8 +7318,8 @@ const worker = {
         if (payload.status !== undefined && (typeof payload.status !== "string" || !allowedStatuses.has(payload.status))) return error("VALIDATION_ERROR", "Unsupported pickup status", 400, id, headers);
         const clientCancel = !staffUpdate && payload.status === "cancelled" && Object.keys(payload).every((key) => key === "status") && hasScope(auth, "pickups.read");
         const clientReschedule = !staffUpdate && (payload.retry === true || payload.requested_date !== undefined || payload.requested_time_slot !== undefined) && hasScope(auth, "pickups.manage");
-        if (staffUpdate && payload.status === "cancelled" && !hasAnyScope(auth, ["pickups.cancel", "pickups.manage"]) && !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Pickup cancellation permission required", 403, id, headers);
-        if (staffUpdate && payload.status !== undefined && payload.status !== "cancelled" && !hasAnyScope(auth, ["pickups.update_status", "pickups.manage"]) && !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Pickup status permission required", 403, id, headers);
+        if (staffUpdate && payload.status === "cancelled" && !hasScope(auth, "pickups.cancel")) return error("FORBIDDEN", "Pickup cancellation permission required", 403, id, headers);
+        if (staffUpdate && payload.status !== undefined && payload.status !== "cancelled" && !hasScope(auth, "pickups.update_status")) return error("FORBIDDEN", "Pickup status permission required", 403, id, headers);
         if (!staffUpdate && !hasScope(auth, "pickups.manage") && !clientCancel) return error("FORBIDDEN", "Pickup update permission required", 403, id, headers);
         if (!staffUpdate && !clientCancel && !clientReschedule) return error("FORBIDDEN", "Client users may only cancel or reschedule their own pickup", 403, id, headers);
         const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
@@ -7297,6 +7330,17 @@ const worker = {
           updates.push("status = ?"); values.push(normalizedStatus);
         }
         const wantsProviderRetry = payload.retry === true || payload.requested_date !== undefined || payload.requested_time_slot !== undefined;
+        if (staffUpdate) {
+          if (payload.assigned_to_user_id !== undefined && !hasScope(auth,"pickups.manage")) return error("FORBIDDEN", "Pickup assignment permission required", 403,id,headers);
+          if (payload.failure_reason !== undefined && !hasScope(auth,"pickups.update_status")) return error("FORBIDDEN","Pickup status permission required",403,id,headers);
+          if (payload.provider_reference !== undefined) return error("VALIDATION_ERROR","Courier pickup references are recorded from carrier responses, not manual edits",400,id,headers);
+          if (payload.status !== undefined && pickup.status === "provider_pending" && !pickup.provider_reference) return error("PICKUP_CARRIER_ACTION_REQUIRED","An unconfirmed carrier pickup must be reconciled before a manual status update.",409,id,headers);
+          if (payload.status === "cancelled" && (pickup.provider_reference || !["draft","failed","not_picked"].includes(pickup.status))) return error("PICKUP_CARRIER_ACTION_REQUIRED","This pickup may already exist with the courier. Confirm carrier cancellation before changing its status.",409,id,headers);
+          if (payload.status !== undefined && payload.status !== "cancelled" && ["cancelled","completed"].includes(pickup.status)) return error("PICKUP_STATUS_CONFLICT","A closed pickup cannot be reopened by a manual status update",409,id,headers);
+          if (payload.status !== undefined && pickup.provider_reference && ["draft","requested","provider_pending","failed"].includes(String(payload.status))) return error("PICKUP_STATUS_CONFLICT","A carrier-confirmed pickup cannot be reset to an unconfirmed state",409,id,headers);
+          if (wantsProviderRetry && !hasScope(auth,"pickups.create")) return error("FORBIDDEN","Pickup creation permission required for retry",403,id,headers);
+          if (wantsProviderRetry && (pickup.provider_reference || pickup.status !== "failed" || /timeout|network|unknown|invalid_json|transport/i.test(String(pickup.provider_error_code ?? "")+" "+String(pickup.failure_reason ?? "")))) return error("PICKUP_CARRIER_ACTION_REQUIRED","Retry only after confirming the courier rejected the original pickup and no pickup reference was issued.",409,id,headers);
+        }
         if (wantsProviderRetry) {
           if (!pickup.provider || !pickup.provider_account_id) return error("PROVIDER_ACCOUNT_UNAVAILABLE", "This pickup has no active provider account and cannot be retried", 409, id, headers);
           const retryAccount = await env.DB.prepare("SELECT pa.id FROM provider_accounts pa LEFT JOIN provider_account_client_policies p ON p.provider_account_id = pa.id AND p.client_id = ? WHERE pa.id = ? AND pa.provider = ? AND pa.status = 'active' AND (pa.client_id = ? OR (p.client_id = ? AND p.enabled = 1)) LIMIT 1").bind(pickup.client_id, pickup.provider_account_id, pickup.provider, pickup.client_id, pickup.client_id).first<{ id: string }>();
@@ -7309,7 +7353,16 @@ const worker = {
           if (payload.requested_date !== undefined && (typeof payload.requested_date !== "string" || !validPickupDate(payload.requested_date.trim()))) return error("VALIDATION_ERROR", "Pickup date must use a valid YYYY-MM-DD date", 400, id, headers);
           const requestedDate = typeof payload.requested_date === "string" && payload.requested_date.trim() ? providerSafePickupDate(payload.requested_date.trim()) : pickup.requested_date;
           const requestedWindow = typeof payload.requested_time_slot === "string" && payload.requested_time_slot.trim() ? payload.requested_time_slot.trim() : pickup.requested_time_slot ?? "";
-           const manifestManaged = Boolean(pickup.shipment_id && pickup.provider === "delhivery");
+           const manifestManaged = Boolean(!staffUpdate && pickup.shipment_id && pickup.provider === "delhivery");
+           if (staffUpdate && pickup.provider === "delhivery") {
+             let refs: string[] = [];
+             try { refs = normalizePickupAwbNumbers(JSON.parse(pickup.provider_awb_numbers_json ?? "[]")); } catch { /* reject malformed refs */ }
+             if(!refs.length) return error("PROVIDER_REFERENCE_REQUIRED","This failed pickup has no saved shipment references; review the original booking.",409,id,headers);
+           }
+           if (staffUpdate) {
+             const retryClaim = await env.DB.prepare("UPDATE pickup_requests SET status='requested', updated_at=CURRENT_TIMESTAMP WHERE id=? AND client_id=? AND status='failed' AND COALESCE(provider_reference,'')=''").bind(pickupMatch[1],pickup.client_id).run();
+             if(retryClaim.meta?.changes!==1) return error("PICKUP_STATUS_CONFLICT","Another request is already processing this pickup",409,id,headers);
+           }
            const providerResult = manifestManaged
              ? { enabled: true, status: "accepted" as const, providerStatus: "manifest_managed", providerPending: true, providerReference: pickup.provider_reference ?? null }
            : await safeProviderRequest(env, pickup.provider as CourierProvider, "pickups", { pickup_id: pickupMatch[1], shipment_id: pickup.shipment_id, provider_account_id: pickup.provider_account_id, provider_reference: pickup.provider_reference, awb_number: (() => { try { return JSON.parse(pickup.provider_awb_numbers_json ?? "[]"); } catch { return []; } })(), scheduled_date: requestedDate, window: requestedWindow, location: pickup.pickup_address, contact_name: pickup.contact_name, contact_phone: pickup.contact_phone, contact_email: pickup.contact_email, city: pickup.city, state: pickup.state, pincode: pickup.pincode, country: pickup.country, pieces: pickup.pieces, weight: pickup.total_weight_kg }, id, pickup.client_id, request.headers.get("Idempotency-Key") ?? undefined);
@@ -7319,6 +7372,12 @@ const worker = {
           const retryErrorCode = (providerResult as { error_code?: string | null }).error_code ?? (providerResult.status === "accepted" ? null : providerResult.status);
           const retryErrorMessage = (providerResult as { error?: string; reason?: string }).error ?? (providerResult as { reason?: string }).reason ?? null;
           await recordPickupAttempt(env, { pickupId: pickupMatch[1], clientId: pickup.client_id, provider: pickup.provider, providerAccountId: pickup.provider_account_id, requestId: id, idempotencyKey: idempotencyKey, requestedDate, requestedWindow, status: providerResult.status, providerStatus: retryProviderStatus, providerReference: retryProviderReference, providerErrorCode: retryErrorCode, errorMessage: retryErrorMessage }).catch(() => undefined);
+          if (staffUpdate && providerResult.status !== "accepted" && uncertainPickupProviderResult(providerResult)) {
+            await env.DB.prepare("UPDATE pickup_requests SET status='provider_pending',provider_status=?,provider_request_id=?,provider_error_code='PICKUP_OUTCOME_UNCERTAIN',failure_reason=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND client_id=?").bind(String(retryProviderStatus),id,"Carrier retry outcome uncertain; verify the original pickup before repeating.",pickupMatch[1],pickup.client_id).run();
+            const uncertain = JSON.stringify({ok:true,data:{id:pickupMatch[1],status:"provider_pending"},message:"Carrier acknowledgement uncertain; check the existing pickup.",request_id:id});
+            await saveIdempotent(env,idempotencyKey,pickup.client_id,endpoint,202,uncertain,requestHash);
+            return new Response(uncertain,{status:202,headers:{...headers,"content-type":"application/json"}});
+          }
           if (providerResult.status !== "accepted") {
             const retryFailure = String(retryErrorMessage ?? "The provider did not accept the pickup retry").slice(0, 500);
             await env.DB.prepare("UPDATE pickup_requests SET status = 'failed', provider_status = ?, provider_error_code = ?, failure_reason = ?, provider_request_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(String(retryProviderStatus), String(retryErrorCode ?? "provider_request_failed"), retryFailure, id, pickupMatch[1], pickup.client_id).run();
@@ -7716,18 +7775,21 @@ const worker = {
         "/weight-reconciliation": { table: "weight_reconciliations", scope: "weight.read", order: "updated_at DESC" },
       };
       if (route === "/warehouses" && request.method === "GET") {
-        if (!hasScope(auth, "addresses.manage")) return error("FORBIDDEN", "Permission required", 403, id, headers);
+        const warehouseManager = hasScope(auth, "addresses.manage");
+        if (!warehouseManager && !hasScope(auth, "pickups.create")) return error("FORBIDDEN", "Permission required", 403, id, headers);
+        const requestedWarehouseClient = url.searchParams.get("client_id")?.trim();
+        if (requestedWarehouseClient && !canAccessClient(auth, requestedWarehouseClient)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
+        if (!warehouseManager && !requestedWarehouseClient) return error("VALIDATION_ERROR", "Choose an assigned client before loading pickup warehouses", 400, id, headers);
         const search = String(url.searchParams.get("search") ?? "").trim().slice(0, 120);
         const limit = Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") ?? "100", 10) || 100, 1), 200);
         const offset = Math.max(Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0, 0);
         const searchClause = search ? " AND (name LIKE ? OR address LIKE ? OR city LIKE ? OR state LIKE ? OR pincode LIKE ? OR contact_name LIKE ?)" : "";
         const searchBinds = search ? Array(6).fill(`%${search}%`) : [];
-        const clientClause = auth.system ? "" : auth.clientIds.size ? `client_id IN (${[...auth.clientIds].map(() => "?").join(",")})` : "0 = 1";
-        const clientBinds = auth.system ? [] : [...auth.clientIds];
+        const clientClause = requestedWarehouseClient ? "client_id = ?" : auth.system ? "1=1" : auth.clientIds.size ? `client_id IN (${[...auth.clientIds].map(() => "?").join(",")})` : "0 = 1";
+        const clientBinds = requestedWarehouseClient ? [requestedWarehouseClient] : auth.system ? [] : [...auth.clientIds];
         const warehouseVisibility = testDataVisibilityClause(auth);
-        const rows = auth.system
-          ? await env.DB.prepare(`SELECT * FROM warehouses WHERE 1 = 1${searchClause}${warehouseVisibility ? ` AND ${warehouseVisibility}` : ""} ORDER BY updated_at DESC LIMIT ${limit + 1} OFFSET ${offset}`).bind(...searchBinds).all<Record<string, unknown>>()
-          : await env.DB.prepare(`SELECT * FROM warehouses WHERE ${clientClause}${searchClause}${warehouseVisibility ? ` AND ${warehouseVisibility}` : ""} ORDER BY updated_at DESC LIMIT ${limit + 1} OFFSET ${offset}`).bind(...clientBinds, ...searchBinds).all<Record<string, unknown>>();
+        const warehouseColumns = warehouseManager ? "*" : "id, client_id, name, address, city, state, pincode, contact, contact_name, status, provider, provider_account_id, provider_status, provider_reference, provider_name, updated_at";
+        const rows = await env.DB.prepare(`SELECT ${warehouseColumns} FROM warehouses WHERE ${clientClause}${searchClause}${warehouseVisibility ? ` AND ${warehouseVisibility}` : ""} ORDER BY updated_at DESC,id DESC LIMIT ${limit + 1} OFFSET ${offset}`).bind(...clientBinds, ...searchBinds).all<Record<string, unknown>>();
         // Multiple local warehouse rows can represent the same physical
         // address while Delhivery activation is being retried. Prefer the
         // provider-confirmed row before deduplicating; otherwise a newer
@@ -7738,7 +7800,7 @@ const worker = {
           const reference = String(row.provider_reference ?? "").trim();
           return (status === "active" ? 4 : status === "pending" ? 2 : 1) + (reference ? 1 : 0);
         };
-        const orderedRows = [...rows.results].sort((left, right) => {
+        const orderedRows = rows.results.slice(0, limit).sort((left, right) => {
           const rankDifference = readinessRank(right) - readinessRank(left);
           if (rankDifference) return rankDifference;
           return String(right.updated_at ?? "").localeCompare(String(left.updated_at ?? ""));
@@ -7754,15 +7816,17 @@ const worker = {
           seen.add(identity);
           return true;
         });
-        return json({ ok: true, data: data.slice(0, limit), pagination: { limit, offset, next_offset: offset + Math.min(data.length, limit), has_more: data.length > limit } }, 200, headers);
+        return json({ ok: true, data: data.slice(0, limit), pagination: { limit, offset, next_offset: offset + Math.min(rows.results.length, limit), has_more: rows.results.length > limit } }, 200, headers);
       }
       const warehouseGet = route.match(/^\/warehouses\/([^/]+)$/);
       if (warehouseGet && request.method === "GET") {
-        if (!hasScope(auth, "addresses.manage")) return error("FORBIDDEN", "Permission required", 403, id, headers);
+        if (!hasScope(auth, "addresses.manage") && !hasScope(auth, "pickups.create")) return error("FORBIDDEN", "Permission required", 403, id, headers);
         let warehouseId: string;
         try { warehouseId = decodeURIComponent(warehouseGet[1]); } catch { return error("NOT_FOUND", "Warehouse not found", 404, id, headers); }
-        const clientBinds = auth.system ? [] : [...auth.clientIds];
-        const clientClause = auth.system ? "" : clientBinds.length ? ` AND client_id IN (${clientBinds.map(() => "?").join(",")})` : " AND 0 = 1";
+        const requestedWarehouseClient = url.searchParams.get("client_id")?.trim();
+        if (requestedWarehouseClient && !canAccessClient(auth, requestedWarehouseClient)) return error("NOT_FOUND", "Warehouse not found", 404, id, headers);
+        const clientBinds = requestedWarehouseClient ? [requestedWarehouseClient] : auth.system ? [] : [...auth.clientIds];
+        const clientClause = requestedWarehouseClient ? " AND client_id = ?" : auth.system ? "" : clientBinds.length ? ` AND client_id IN (${clientBinds.map(() => "?").join(",")})` : " AND 0 = 1";
         const visibility = testDataVisibilityClause(auth);
         const warehouse = await env.DB.prepare(`SELECT id, client_id, name, address, city, state, pincode, contact, contact_name, status, provider, provider_account_id, provider_status, provider_reference, provider_name, provider_activated_at, provider_error, updated_at FROM warehouses WHERE id = ?${clientClause}${visibility ? ` AND ${visibility}` : ""} LIMIT 1`)
           .bind(warehouseId, ...clientBinds).first<Record<string, unknown>>();
