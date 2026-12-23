@@ -42,8 +42,13 @@ bookingProviderAccountDiagnostics = async (env, _client, requested) => ({ eligib
 verifyDelhiveryServiceability = async (_env, _from, to) => ({ ok: true, provenance: "live_provider", origin: {}, destination: { oda: to === "000001" } });
 let providerShipmentCalls = 0;
 const getProviderShipmentCalls = () => providerShipmentCalls;
+let legacyCarrierHold = null;
+const setLegacyCarrierHold = (hold)=>{legacyCarrierHold=hold;};
 safeProviderRequest = async (env, _provider, action, payload) => {
-  if (action === "shipments") providerShipmentCalls++;
+  if (action === "shipments") {
+    providerShipmentCalls++;
+    if(legacyCarrierHold){legacyCarrierHold.enter();await legacyCarrierHold.gate;}
+  }
   if (action === "shipments" && payload.test_scenario==="managed_ambiguous_carrier") throw Error("synthetic carrier outcome unknown");
   const result=providerTestDouble(action,payload);
   if (action==="shipments" && result?.status==="accepted" && result.lr_number && payload.shipment_id) {
@@ -56,11 +61,11 @@ safeProviderRequest = async (env, _provider, action, payload) => {
 // The real KYC lookup runs in the isolated bundle; only its network response is simulated.
 `;
 const bundled = await build({
-  stdin: { contents: await readFile(source, "utf8") + adapters + "\nexport { createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls, persistProviderWeight, cleanupExpiredInvoiceStages, retryPendingDelhiveryBookings };",
+  stdin: { contents: await readFile(source, "utf8") + adapters + "\nexport { createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls, setLegacyCarrierHold, persistProviderWeight, cleanupExpiredInvoiceStages, retryPendingDelhiveryBookings };",
     resolveDir: fileURLToPath(new URL(".", source)), loader: "ts" },
   write: false, bundle: true, platform: "node", format: "esm",
 });
-const { default: worker, createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls, persistProviderWeight, cleanupExpiredInvoiceStages, retryPendingDelhiveryBookings } = await import(
+const { default: worker, createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls, setLegacyCarrierHold, persistProviderWeight, cleanupExpiredInvoiceStages, retryPendingDelhiveryBookings } = await import(
   "data:text/javascript;base64," + Buffer.from(bundled.outputFiles[0].contents).toString("base64")
 );
 // Standalone Worker CI has no sibling Client checkout. Full local pilot still requires it.
@@ -176,11 +181,11 @@ sql.exec("INSERT INTO api_key_scopes VALUES ('fixture','billing.read'),('fixture
 const operatorKey = crypto.randomUUID();
 sql.prepare("INSERT INTO api_keys VALUES ('operator','mock',?,'active',NULL,NULL)").run(createHash("sha256").update(operatorKey).digest("hex"));
 sql.exec("INSERT INTO api_key_scopes VALUES ('operator','weight.manage'),('operator','weight_dispute.resolve')");
-async function request(path, body, authorized = true, credential = key, method = body ? "POST" : "GET") {
+async function request(path, body, authorized = true, credential = key, method = body ? "POST" : "GET", keyOverride = null) {
   const pending = [];
   const response = await worker.fetch(new Request("https://local.invalid/v1/" + path, {
     method,
-    headers: { ...(authorized ? { Authorization: credential === "panel-fixture" ? "Bearer synthetic-panel-user" : credential === "employee-fixture" ? "Bearer synthetic-employee-user" : credential === "master-fixture" ? "Bearer synthetic-master-user" : credential === "finance-fixture" ? "Bearer synthetic-finance-user" : credential === "other-finance-fixture" ? "Bearer synthetic-other-finance-user" : "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": body?.order_id ?? "mock" },
+    headers: { ...(authorized ? { Authorization: credential === "panel-fixture" ? "Bearer synthetic-panel-user" : credential === "employee-fixture" ? "Bearer synthetic-employee-user" : credential === "master-fixture" ? "Bearer synthetic-master-user" : credential === "finance-fixture" ? "Bearer synthetic-finance-user" : credential === "other-finance-fixture" ? "Bearer synthetic-other-finance-user" : "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": keyOverride ?? body?.order_id ?? "mock" },
     body: body ? JSON.stringify(body) : undefined,
   }), { DB, SUPABASE_URL:"https://isolated-kyc.invalid", SUPABASE_PUBLISHABLE_KEY:syntheticPublishableKey, SUPABASE_SERVICE_ROLE_KEY:syntheticServiceKey, CREDIT_RECEIPT_RECONCILIATION_ENABLED: receiptEnabled ? "true" : undefined, FILES: fixtureFiles }, { waitUntil: promise => pending.push(promise) });
   await Promise.all(pending);
@@ -249,8 +254,40 @@ for (const oda of [true, false]) {
     invoice_documents: [{ name: "fixture.pdf", content_type: "application/pdf", body_base64: "JVBERi0xLjQKJSVFT0Y=" }] };
   const stale = await request("shipments", { ...input, total_weight_kg: 75 });
   assert.equal(stale.body.error.code, "PRICING_QUOTE_STALE");
-  const booked = await request("shipments", input);
-  assert.equal(booked.status, 201, JSON.stringify(booked.body));
+  // Hold the original carrier request open: otherwise synchronous fixture
+  // adapters can finish before concurrent callers actually reach the booking gate.
+  const carrierCallsBefore=getProviderShipmentCalls();
+  const balanceBefore=sql.prepare("SELECT SUM(CASE WHEN type='debit' THEN -ABS(amount) ELSE ABS(amount) END) AS balance FROM wallet_transactions WHERE client_id='mock' AND status IN ('posted','approved')").get().balance;
+  let entered,releaseCarrier;
+  const firstEntered=new Promise(resolve=>entered=resolve), carrierGate=new Promise(resolve=>releaseCarrier=resolve);
+  setLegacyCarrierHold({enter:entered,gate:carrierGate});
+  const firstBooking=request("shipments",input);
+  let competing;
+  try {
+    await Promise.race([firstEntered,new Promise((_,reject)=>setTimeout(()=>reject(new Error("first legacy booking did not reach carrier")),3000))]);
+    assert.equal(sql.prepare("SELECT status FROM shipments WHERE order_id=?").get(input.order_id).status,"created");
+    const claim=sql.prepare("SELECT expires_at,response_status FROM idempotency_keys WHERE idempotency_key=? AND endpoint='POST /v1/shipments'").get(input.order_id);
+    assert.deepEqual({...claim},{expires_at:"9999-12-31 23:59:59",response_status:409});
+    const otherRequests=Promise.all(Array.from({length:7},()=>request("shipments",input)));
+    const changedRequest=request("shipments",{...input,description:"Changed while original carrier request is in flight"});
+    competing=await Promise.race([Promise.all([otherRequests,changedRequest]),new Promise((_,reject)=>setTimeout(()=>reject(new Error("concurrent legacy requests failed to stop at claim")),3000))]);
+    assert.ok(competing[0].every(r=>r.status===409&&r.body.error.code==="BOOKING_IN_PROGRESS"));
+    assert.equal(competing[1].status,409);
+    assert.equal(competing[1].body.error.code,"IDEMPOTENCY_KEY_REUSED");
+    assert.equal(getProviderShipmentCalls()-carrierCallsBefore,1);
+    assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM shipments WHERE order_id=?").get(input.order_id).n,1);
+  } finally {releaseCarrier();setLegacyCarrierHold(null);}
+  const booked=await firstBooking;
+  assert.equal(booked.status,201,JSON.stringify(booked.body));
+  assert.ok(competing[0].every(r=>r.body.data.id===booked.body.data.id));
+  assert.equal(getProviderShipmentCalls()-carrierCallsBefore,1);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM shipments WHERE order_id=?").get(input.order_id).n,1);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM billing_records WHERE shipment_id=?").get(booked.body.data.id).n,1);
+  const balanceAfter=sql.prepare("SELECT SUM(CASE WHEN type='debit' THEN -ABS(amount) ELSE ABS(amount) END) AS balance FROM wallet_transactions WHERE client_id='mock' AND status IN ('posted','approved')").get().balance;
+  assert.equal(Math.round((balanceBefore-balanceAfter)*100),Math.round(quote.body.data.total*100));
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM tracking_events WHERE shipment_id=? AND status='booked'").get(booked.body.data.id).n,1);
+  assert.notEqual(sql.prepare("SELECT expires_at FROM idempotency_keys WHERE idempotency_key=? AND endpoint='POST /v1/shipments'").get(input.order_id).expires_at,"9999-12-31 23:59:59");
+  console.log("Legacy delayed carrier race (",oda?"ODA":"non-ODA","): one confirmed shipment, one invoice, one carrier submission; 7 pending retries and changed payload rejected.");
   const replay = await request("shipments", input);
   assert.equal(replay.body.data.id, booked.body.data.id);
   const conflict = await request("shipments", { ...input, description: "Different payload" });
@@ -1261,6 +1298,47 @@ console.log("Atomic wallet rollback and deferred booking recovery passed.");
   assert.equal(legacyBooked.status,201,JSON.stringify(legacyBooked.body));assert.equal(objects.has(oldKey),false);
   const legacyCopy=sql.prepare("SELECT object_key FROM shipment_documents WHERE shipment_id=?").get(legacyBooked.body.data.id);
   assert.ok(legacyCopy&&objects.has(legacyCopy.object_key));
+  // A long legacy API key was historically accepted; the new claim must
+  // retain that caller's key and replay rather than silently bypass lookup.
+  const inline={...input,invoice_document_refs:undefined,invoice_documents:[doc]};
+  const longKey="legacy-".repeat(30);
+  const longBody={...inline,order_id:"legacy-long-idempotency-key"};
+  let carrierBefore=getProviderShipmentCalls();
+  const longBooked=await request("shipments",longBody,true,key,"POST",longKey);
+  assert.equal(longBooked.status,201,JSON.stringify(longBooked.body));
+  assert.equal((await request("shipments",longBody,true,key,"POST",longKey)).body.data.id,longBooked.body.data.id);
+  assert.equal(getProviderShipmentCalls(),carrierBefore+1);
+  assert.equal((await request("shipments",{...longBody,description:"Different long-key request"},true,key,"POST",longKey)).body.error.code,"IDEMPOTENCY_KEY_REUSED");
+
+  // Known pre-carrier storage failures must not leave a carrier submission
+  // or wallet debit; they are cached as a safe, explicit failure.
+  carrierBefore=getProviderShipmentCalls();let walletBefore=walletBalance();
+  const storageBody={...inline,order_id:"legacy-inline-storage-failure"};
+  failPermanent=true;
+  const storageResult=await request("shipments",storageBody);
+  assert.equal(storageResult.status,503,JSON.stringify(storageResult.body));
+  assert.equal((await request("shipments",storageBody)).status,503);
+  assert.equal(getProviderShipmentCalls(),carrierBefore);
+  assert.equal(walletBalance(),walletBefore);
+
+  // Unexpected interruption after entering the carrier adapter leaves a
+  // new durable review claim. No same-key, manual retry or scheduled fresh
+  // carrier request while its outcome remains genuinely unknown.
+  const unknown={...inline,order_id:"legacy-ambiguous-carrier",test_scenario:"managed_ambiguous_carrier"};
+  carrierBefore=getProviderShipmentCalls();walletBefore=walletBalance();
+  const unknownResult=await request("shipments",unknown);
+  assert.equal(unknownResult.status,500,JSON.stringify(unknownResult.body));
+  const unknownRow=sql.prepare("SELECT id,status,provider_retry_at FROM shipments WHERE order_id=?").get(unknown.order_id);
+  assert.equal(unknownRow.status,"created");
+  assert.equal(unknownRow.provider_retry_at,"9999-12-31 23:59:59");
+  assert.equal(sql.prepare("SELECT expires_at FROM idempotency_keys WHERE idempotency_key=? AND endpoint='POST /v1/shipments'").get(unknown.order_id).expires_at,"9999-12-31 23:59:59");
+  assert.equal((await request("shipments",unknown)).body.error.code,"BOOKING_IN_PROGRESS");
+  sql.prepare("UPDATE shipments SET status='exception',provider_sync_status='failed' WHERE id=?").run(unknownRow.id);
+  assert.equal((await request("shipments/"+unknownRow.id+"/retry-booking",{order_id:"legacy-unknown-manual-retry"})).body.error.code,"BOOKING_IN_PROGRESS");
+  await retryPendingDelhiveryBookings({DB,FILES:fixtureFiles},"synthetic-legacy-ambiguity");
+  assert.equal(getProviderShipmentCalls(),carrierBefore+1);
+  assert.equal(walletBalance(),walletBefore);
+  console.log("Legacy long keys, explicit pre-carrier failure and durable unresolved booking guards passed.");
   console.log("Staging HTTP race, ambiguous R2/D1 recovery, tenant and permanent-copy/consumption/expired object checks passed.");
 }
 

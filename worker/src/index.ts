@@ -599,7 +599,9 @@ function normalizeWarehouseIdentityPart(value: unknown) {
   return String(value ?? "").trim().toLowerCase().replace(/\s+/g, " ");
 }
 async function idempotentResponse(env: Env, key: string | null, clientId: string, endpoint: string, requestHash?: string) {
-  if (!key || key.length > 128) return null;
+  // The legacy shipment API accepted longer booking keys. Read those stored
+  // responses rather than bypassing deduplication; other routes keep their limit.
+  if (!key || (key.length > 128 && endpoint !== "POST /v1/shipments")) return null;
   const existing = await env.DB.prepare("SELECT response_status, response_body, request_hash FROM idempotency_keys WHERE idempotency_key = ? AND client_id = ? AND endpoint = ? AND expires_at > CURRENT_TIMESTAMP").bind(key, clientId, endpoint).first<{ response_status: number; response_body: string; request_hash: string | null }>();
   if (!existing) return null;
   if (requestHash && existing.request_hash?.startsWith("sha256:") && existing.request_hash !== requestHash) return { response_status: 409, response_body: JSON.stringify({ ok: false, error: { code: "IDEMPOTENCY_KEY_REUSED", message: "Idempotency-Key was already used with a different request payload" } }) };
@@ -3985,7 +3987,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
     const statusAwb = delhiveryB2bNumber(findProviderReference(parsedProviderBody, new Set(["mwn", "mwn_number", "master_awb", "master_awb_number", "masterawb", "master_waybill", "master_waybill_number", "awb", "awb_number", "waybill", "waybill_number", "waybill_no"]))) ?? responseBody.match(/(?:mwn|master[_ ]?awb|awb|waybill)[^A-Za-z0-9]{0,12}(\d{6,20})/i)?.[1] ?? null;
     const statusJobId = delhiveryManifestJobReference(parsedProviderBody, payload.provider_booking_id, requestIdValue);
     if (statusLr || statusAwb) {
-      await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), box_awbs_json = COALESCE(?, box_awbs_json), provider_sync_status = 'confirmed', status = CASE WHEN status = 'exception' THEN 'booked' ELSE status END, tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(provider_reference, ?), provider_last_error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(statusLr, statusAwb, statusAwb ? JSON.stringify([statusAwb]) : null, statusLr ?? statusAwb, statusAwb ?? statusLr, payload.shipment_id, clientId).run();
+      await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), box_awbs_json = COALESCE(?, box_awbs_json), provider_sync_status = 'confirmed', status = CASE WHEN status IN ('exception','created') THEN 'booked' ELSE status END, tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(provider_reference, ?), provider_last_error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(statusLr, statusAwb, statusAwb ? JSON.stringify([statusAwb]) : null, statusLr ?? statusAwb, statusAwb ?? statusLr, payload.shipment_id, clientId).run();
       // A provider-confirmed LR is the billing completion signal whether it
       // arrived synchronously or after the original request timed out. The
       // billing helper is shipment-idempotent, so repeated status polls cannot
@@ -4108,7 +4110,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
       await env.DB.prepare("UPDATE integration_requests SET status = 'failed', error_code = 'PROVIDER_REFERENCE_MISSING', error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(failure, integrationId).run();
       return { enabled: true, status: "failed" as const, providerStatus: response.status, error: failure };
     }
-    if (createdReference) await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), box_awbs_json = COALESCE(?, box_awbs_json), provider_booking_id = COALESCE(?, provider_booking_id), provider_sync_status = 'confirmed', tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(provider_reference, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(useDelhiveryB2b ? b2bLrReference : null, useDelhiveryB2b ? b2bAwbReference : null, useDelhiveryB2b && b2bAwbReference ? JSON.stringify([b2bAwbReference]) : null, providerBookingId, createdReference, providerReference, payload.shipment_id, clientId).run();
+    if (createdReference) await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), box_awbs_json = COALESCE(?, box_awbs_json), provider_booking_id = COALESCE(?, provider_booking_id), provider_sync_status = 'confirmed', status = CASE WHEN status='created' THEN 'booked' ELSE status END, tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(provider_reference, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(useDelhiveryB2b ? b2bLrReference : null, useDelhiveryB2b ? b2bAwbReference : null, useDelhiveryB2b && b2bAwbReference ? JSON.stringify([b2bAwbReference]) : null, providerBookingId, createdReference, providerReference, payload.shipment_id, clientId).run();
   }
   if (response.ok && provider === "trackon" && operation === "shipments" && clientId && typeof payload.shipment_id === "string") {
     const createdReference = findProviderReference(parsedProviderBody, new Set(["docketno", "docket_no", "awbno", "awb"])) ?? responseBody.match(/Docket\s*No\.\s*:\s*([A-Za-z0-9]+)/i)?.[1] ?? null;
@@ -6721,12 +6723,14 @@ const worker = {
         }
         const shipmentId = crypto.randomUUID();
         const managedStagedBooking=stagedInvoiceObjectKeys.some(key=>key.startsWith(`staged/clients/${clientId}/v2/`));
-        // The new managed upload flow reserves the booking key before copying
-        // documents as well, preventing a same-key race from using the stage twice.
-        const claimBooking = waitForHandoff || creditBooking || managedStagedBooking;
-        if (claimBooking) {
+        const bookingAwaitingCarrier=managedStagedBooking || provider === "delhivery";
+        // All booking paths, including legacy inline invoices, must claim the
+        // same client/key before creating records or calling the carrier.
+        // A new unresolved claim cannot silently expire into a second manifest.
+        // The normal 24-hour response cache starts when an outcome is stored.
+        {
           const claimed = await env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at)
-            VALUES (?, ?, 'POST /v1/shipments', ?, 409, ?, datetime('now', '+24 hours'))
+            VALUES (?, ?, 'POST /v1/shipments', ?, 409, ?, '9999-12-31 23:59:59')
             ON CONFLICT(idempotency_key, client_id, endpoint) DO UPDATE SET request_hash = excluded.request_hash,
               response_status = excluded.response_status, response_body = excluded.response_body, expires_at = excluded.expires_at
             WHERE idempotency_keys.expires_at <= CURRENT_TIMESTAMP`).bind(key, clientId, requestHash, JSON.stringify({
@@ -6740,8 +6744,7 @@ const worker = {
           }
         }
         const saveBookingResponse = async (status: number, serialized: string) => {
-          if (!claimBooking) return saveIdempotent(env, key, clientId, "POST /v1/shipments", status, serialized, requestHash);
-          await env.DB.prepare("UPDATE idempotency_keys SET response_status = ?, response_body = ? WHERE idempotency_key = ? AND client_id = ? AND endpoint = 'POST /v1/shipments' AND request_hash = ? AND (response_status <> 201 OR ? <> 202)")
+          await env.DB.prepare("UPDATE idempotency_keys SET response_status = ?, response_body = ?, expires_at = datetime('now', '+24 hours') WHERE idempotency_key = ? AND client_id = ? AND endpoint = 'POST /v1/shipments' AND request_hash = ? AND (response_status <> 201 OR ? <> 202)")
             .bind(status, serialized, key, clientId, requestHash, status).run();
         };
         const managedBookingKeyHash=managedStagedBooking ? await sha256(key) : "";
@@ -6756,23 +6759,26 @@ const worker = {
           }
         }
         const requestedProviderAccountId = typeof payload.provider_account_id === "string" && payload.provider_account_id.trim() ? payload.provider_account_id.trim() : null;
-        await env.DB.prepare("INSERT INTO shipments (id, order_id, invoice_reference, client_id, created_by_user_id, provider, provider_account_id, client_gst_number, client_pan_number, kyc_version, status, description, origin, destination, origin_address_json, destination_address_json, consignee, total_weight_kg, declared_value, pieces, edd, dimensions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(shipmentId, resolvedOrderId, invoiceReference || null, clientId, auth.userId ?? `api:${clientId}`, provider, requestedProviderAccountId, shipmentGst, shipmentPan, kyc?.kyc_version ?? null, managedStagedBooking ? "created" : "booked", description, origin, destination, JSON.stringify(originAddress), JSON.stringify(destinationAddress), String(destinationAddress.name), weight, declaredValue, pieces, typeof payload.edd === "string" ? payload.edd : null, dimensionsJson).run();
-        await env.DB.prepare("INSERT INTO tracking_events (id, shipment_id, status, description, created_by_user_id, event_time, created_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)").bind(crypto.randomUUID(), shipmentId,managedStagedBooking?"created":"booked",managedStagedBooking?"Invoice copy pending":"Shipment created", auth.userId ?? `api:${clientId}`).run();
+        await env.DB.prepare("INSERT INTO shipments (id, order_id, invoice_reference, client_id, created_by_user_id, provider, provider_account_id, client_gst_number, client_pan_number, kyc_version, status, description, origin, destination, origin_address_json, destination_address_json, consignee, total_weight_kg, declared_value, pieces, edd, dimensions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(shipmentId, resolvedOrderId, invoiceReference || null, clientId, auth.userId ?? `api:${clientId}`, provider, requestedProviderAccountId, shipmentGst, shipmentPan, kyc?.kyc_version ?? null, bookingAwaitingCarrier ? "created" : "booked", description, origin, destination, JSON.stringify(originAddress), JSON.stringify(destinationAddress), String(destinationAddress.name), weight, declaredValue, pieces, typeof payload.edd === "string" ? payload.edd : null, dimensionsJson).run();
+        await env.DB.prepare("INSERT INTO tracking_events (id, shipment_id, status, description, created_by_user_id, event_time, created_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)").bind(crypto.randomUUID(), shipmentId,bookingAwaitingCarrier?"created":"booked",managedStagedBooking?"Invoice copy pending":bookingAwaitingCarrier?"Awaiting courier booking":"Shipment created", auth.userId ?? `api:${clientId}`).run();
         const storageFailure = async () => {
           await env.DB.prepare("UPDATE shipments SET status='exception',provider_sync_status='failed',updated_at=CURRENT_TIMESTAMP WHERE id=? AND client_id=?").bind(shipmentId,clientId).run();
           const unresolved=managedStagedBooking && Boolean(await env.DB.prepare("SELECT object_key FROM staged_invoice_copy_reservations WHERE client_id=? AND shipment_id=? LIMIT 1").bind(clientId,shipmentId).first());
-          const failure=error("INVOICE_STORAGE_UNAVAILABLE",unresolved?"Invoice storage did not complete; no courier booking was submitted. A permanent copy requires review; do not retry with another booking key.":"Invoice storage did not complete; no courier booking was submitted. The temporary files remain available for a fresh booking attempt with a new booking key.",503,id,headers);
-          if(claimBooking) await saveBookingResponse(503,await failure.clone().text());
+          const advice=unresolved?"A permanent copy requires review; do not retry with another booking key."
+            :stagedInvoiceObjectKeys.length?"The temporary files remain available for a fresh booking attempt with a new booking key."
+            :"Retry with a new booking key and the original invoice once storage is available.";
+          const failure=error("INVOICE_STORAGE_UNAVAILABLE","Invoice storage did not complete; no courier booking was submitted. "+advice,503,id,headers);
+          await saveBookingResponse(503,await failure.clone().text());
           if(managedStagedBooking) await releaseManagedInvoiceClaims(env,clientId,shipmentId,managedBookingKeyHash);
           return failure;
         };
         let storedDocuments:Awaited<ReturnType<typeof persistShipmentDocuments>>;
         try {storedDocuments=await persistShipmentDocuments(env,clientId,shipmentId,payload.invoice_documents,auth.userId??`api:${clientId}`,managedStagedBooking);}
-        catch(cause) {if(!managedStagedBooking) throw cause;return storageFailure();}
+        catch {return storageFailure();}
         if (!storedDocuments.ok) {
           await env.DB.prepare("UPDATE shipments SET status = 'exception', provider_sync_status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(shipmentId, clientId).run();
           const failure = error("INVOICE_DOCUMENT_INVALID", storedDocuments.error, 400, id, headers);
-          if (claimBooking) await saveBookingResponse(400, await failure.clone().text());
+          await saveBookingResponse(400, await failure.clone().text());
           if(managedStagedBooking) await releaseManagedInvoiceClaims(env,clientId,shipmentId,managedBookingKeyHash);
           return failure;
         }
@@ -6780,11 +6786,11 @@ const worker = {
           const ewayDocument = payload.eway_document as Record<string, unknown>;
           let storedEway:Awaited<ReturnType<typeof persistShipmentDocuments>>;
           try {storedEway=await persistShipmentDocuments(env,clientId,shipmentId,[{...ewayDocument,name:String(ewayDocument.name??"eway-bill")}],auth.userId??`api:${clientId}`,managedStagedBooking);}
-          catch(cause) {if(!managedStagedBooking) throw cause;return storageFailure();}
+          catch {return storageFailure();}
           if (!storedEway.ok) {
             await env.DB.prepare("UPDATE shipments SET status = 'exception', provider_sync_status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(shipmentId, clientId).run();
             const failure = error("EWAY_DOCUMENT_INVALID", "The E-Way Bill could not be saved before the Delhivery booking request", 400, id, headers);
-            if (claimBooking) await saveBookingResponse(400, await failure.clone().text());
+            await saveBookingResponse(400, await failure.clone().text());
           if(managedStagedBooking) await releaseManagedInvoiceClaims(env,clientId,shipmentId,managedBookingKeyHash);
             return failure;
           }
@@ -6794,7 +6800,7 @@ const worker = {
         if (pricingQuote) await env.DB.prepare("INSERT INTO pricing_shipment_snapshots (id, shipment_id, client_id, quote_id, version_id, account_scope, origin_zone, destination_zone, chargeable_weight_kg, client_breakdown_json, original_client_breakdown_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), shipmentId, clientId, pricingQuote.id, pricingQuote.version_id, pricingQuote.account_scope, pricingQuote.origin_zone, pricingQuote.destination_zone, pricingQuote.chargeable_weight_kg, pricingQuote.client_breakdown_json, pricingQuote.client_breakdown_json).run();
         const retryPayload = provider === "delhivery" ? providerRetryPayload(payload) : null;
         if (retryPayload) {
-          await env.DB.prepare("UPDATE shipments SET provider_booking_payload_json = ?, provider_retry_count = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?")
+          await env.DB.prepare("UPDATE shipments SET provider_booking_payload_json = ?, provider_retry_count = 0, provider_retry_at = '9999-12-31 23:59:59', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?")
             .bind(JSON.stringify(retryPayload), shipmentId, clientId).run();
         }
         if (managedStagedBooking) {
@@ -6907,6 +6913,8 @@ const worker = {
           await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(?, provider_reference), provider_booking_id = COALESCE(?, provider_booking_id), provider_sync_status = 'confirmed', status = CASE WHEN status='created' THEN 'booked' ELSE status END, provider_retry_at = NULL, provider_booking_payload_json = NULL, provider_last_error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?")
             .bind(reconciledProviderLr || null, reconciledProviderAwb || null, reconciledProviderLr || reconciledProviderAwb || null, reconciledProviderReference || reconciledProviderAwb || reconciledProviderLr || null, providerBookingId, shipmentId, clientId)
             .run();
+          if (bookingAwaitingCarrier) await env.DB.prepare("INSERT INTO tracking_events (id, shipment_id, status, description, created_by_user_id, event_time, created_at) SELECT ?, ?, 'booked', 'Courier booking confirmed', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP WHERE NOT EXISTS (SELECT 1 FROM tracking_events WHERE shipment_id=? AND status='booked')")
+            .bind(crypto.randomUUID(),shipmentId,auth.userId??`api:${clientId}`,shipmentId).run();
         }
         // Fujiyama needs a handoff package, not only a provider reference.
         // Request the LR copy and label immediately after the LR is known. If
@@ -6971,12 +6979,13 @@ const worker = {
       const shipmentRetry = route.match(/^\/shipments\/([^/]+)\/retry-booking$/);
       if (shipmentRetry && request.method === "POST") {
         if (!hasScope(auth, "shipments.create")) return error("FORBIDDEN", "Shipment booking permission required", 403, id, headers);
-        const shipment = await env.DB.prepare("SELECT id, client_id, provider, provider_account_id, status, provider_reference, tracking_number, lr_number, master_awb, provider_booking_id, order_id, invoice_reference, description, origin, destination, origin_address_json, destination_address_json, consignee, total_weight_kg, declared_value, pieces, dimensions_json, edd, client_gst_number, client_pan_number, kyc_version, provider_booking_payload_json, provider_sync_status FROM shipments WHERE id = ? LIMIT 1").bind(shipmentRetry[1]).first<Record<string, unknown>>();
+        const shipment = await env.DB.prepare("SELECT id, client_id, provider, provider_account_id, status, provider_reference, tracking_number, lr_number, master_awb, provider_booking_id, order_id, invoice_reference, description, origin, destination, origin_address_json, destination_address_json, consignee, total_weight_kg, declared_value, pieces, dimensions_json, edd, client_gst_number, client_pan_number, kyc_version, provider_booking_payload_json, provider_sync_status, provider_retry_at FROM shipments WHERE id = ? LIMIT 1").bind(shipmentRetry[1]).first<Record<string, unknown>>();
         if (!shipment || !canAccessClient(auth, String(shipment.client_id))) return error("NOT_FOUND", "Shipment not found", 404, id, headers);
         const shipmentClientId = String(shipment.client_id);
         if(await env.DB.prepare("SELECT shipment_id FROM staged_invoice_booking_attempts WHERE shipment_id=? AND client_id=? LIMIT 1").bind(shipment.id,shipmentClientId).first()) return error("STAGED_INVOICE_BOOKING_REVIEW","This managed invoice booking must be reviewed before another carrier submission. Check the original booking and provider reference; do not retry it blindly.",409,id,headers);
         const retryCredit = await shipmentBookedOnCredit(env, shipmentClientId, String(shipment.id));
         if (retryCredit && !internalCreditBooking(auth)) return error("FORBIDDEN", "Only authorized internal staff may retry a credit booking", 403, id, headers);
+        if (shipment.provider_retry_at === "9999-12-31 23:59:59") return error("BOOKING_IN_PROGRESS", "The original courier booking outcome is not confirmed. Check its existing reference before trying again.", 409, id, headers);
 
         const key = request.headers.get("Idempotency-Key"); if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
         const requestHash = await payloadFingerprint({ shipment_id: shipment.id, retry: true });
