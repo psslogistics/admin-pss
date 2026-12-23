@@ -4,7 +4,8 @@ export const SCHEDULED_JOBS = [
   { key: "report_email_dispatch", label: "Report email dispatch sweep (not delivery confirmation)", schedule: "*/5 * * * *" },
 ] as const;
 
-type JobKey = (typeof SCHEDULED_JOBS)[number]["key"];
+const STAGED_CLEANUP_JOB={key:"staged_invoice_cleanup",label:"Temporary invoice cleanup (optional retention gate)",schedule:"*/5 * * * *"} as const;
+type JobKey = (typeof SCHEDULED_JOBS)[number]["key"] | typeof STAGED_CLEANUP_JOB.key;
 type JobRow = {
   job_key: string; last_started_at: string; last_finished_at: string | null;
   last_status: "running" | "succeeded" | "failed";
@@ -43,8 +44,9 @@ export async function observeScheduledJob(db: D1Database, key: JobKey, scheduled
 }
 
 export async function readScheduledJobs(db: D1Database) {
-  const { results } = await db.prepare("SELECT job_key,last_started_at,last_finished_at,last_status,run_count,success_count,failure_count FROM scheduled_job_status WHERE job_key IN ('support_sla','shipment_maintenance','report_email_dispatch')").all<JobRow>();
-  return SCHEDULED_JOBS.map(job => {
+  const { results } = await db.prepare("SELECT job_key,last_started_at,last_finished_at,last_status,run_count,success_count,failure_count FROM scheduled_job_status WHERE job_key IN ('support_sla','shipment_maintenance','report_email_dispatch','staged_invoice_cleanup')").all<JobRow>();
+  const jobs=results.some(row=>row.job_key===STAGED_CLEANUP_JOB.key)?[...SCHEDULED_JOBS,STAGED_CLEANUP_JOB]:SCHEDULED_JOBS;
+  return jobs.map(job => {
     const row = results.find(item => item.job_key === job.key);
     return { ...job, last_started_at: row?.last_started_at ?? null, last_finished_at: row?.last_finished_at ?? null, last_status: row?.last_status ?? null, run_count: row?.run_count ?? 0, success_count: row?.success_count ?? 0, failure_count: row?.failure_count ?? 0 };
   });

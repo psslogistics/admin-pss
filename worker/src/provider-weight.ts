@@ -1,11 +1,26 @@
 export type ProviderWeightSnapshot = { measuredKg: number | null; chargeableKg: number | null };
 
-const minimumShipmentWeightKg = 20;
+const positiveWeight = (value: unknown): number => {
+  if (typeof value !== "number" && typeof value !== "string") return 0;
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+};
 
-export function effectiveShipmentWeightKg(declaredKg: number, providerKg: number | null) {
-  const declared = Number.isFinite(declaredKg) && declaredKg > 0 ? declaredKg : 0;
-  const provider = providerKg !== null && Number.isFinite(providerKg) && providerKg > 0 ? providerKg : 0;
-  return Number(Math.max(minimumShipmentWeightKg, declared, provider).toFixed(3));
+// The original chargeable booking weight already incorporates the specific
+// contractual minimum, actual weight and booked volumetric weight/divisor.
+// Keep its full precision (rounding it upwards can create an artificial debit).
+// Historical records without this evidence must not inherit an invented floor.
+export function originalBookedWeightKg(initial: unknown, originalBreakdown: unknown): number {
+  const recorded = positiveWeight(initial);
+  if (recorded) return recorded;
+  if (typeof originalBreakdown !== "string") return 0;
+  try { return positiveWeight(JSON.parse(originalBreakdown)?.chargeableWeightKg); }
+  catch { return 0; }
+}
+
+export function effectiveShipmentWeightKg(declaredKg: number, providerKg: number | null, bookedWeightKg = 0) {
+  const observed = Math.max(positiveWeight(declaredKg), positiveWeight(providerKg));
+  return Math.max(positiveWeight(bookedWeightKg), Number(observed.toFixed(3)));
 }
 
 const providerWeightKey = (key: string) => key.toLowerCase().replace(/[^a-z0-9]/g, "");

@@ -27,7 +27,7 @@ const checks = [
   ["billing detail collections are fetched in the main query", source.includes("AS adjustments_json") && source.includes("AS amendments_json") && source.includes("AS line_items_json")],
   ["billing response avoids per-record detail queries", !source.includes("Promise.all(pageRows.map(async")],
   ["billing response keeps detail collections as arrays", source.includes("line_items: Array.isArray(lineItems) ? lineItems : []") && source.includes("adjustments: Array.isArray(adjustments) ? adjustments : []")],
-  ["provider weight update writes effective billable weight to reconciliation", source.includes("SET measured_weight_kg = ?, courier_billed_weight_kg = ?, billable_weight_kg = ?")],
+  ["provider weight update writes effective billable weight to reconciliation", source.includes("SET measured_weight_kg = ?, courier_billed_weight_kg = COALESCE(?, courier_billed_weight_kg), billable_weight_kg = ?")],
   ["provider weight update persists effective weight without overwriting manual values", source.includes("UPDATE shipments SET weight_override_kg = ?, weight_source = 'reconciled'") && source.includes("COALESCE(weight_source, 'booking') <> 'manual'")],
   ["manual weight override remains authoritative", source.includes("hasManualWeight") && source.includes("weight_override_kg ?? shipment.total_weight_kg")],
   ["provider reprice uses the effective minimum and declared weight", source.includes("total_weight_kg: effectiveWeightKg")],

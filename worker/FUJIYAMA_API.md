@@ -80,6 +80,18 @@ Then send that value in the booking request as `invoice_document_ref` and omit
 shipment, forwards it to Delhivery, and removes the temporary staged object.
 The reference is tenant-scoped and cannot be reused by another client.
 
+New staged uploads expire after 24 hours. A concurrent upload with the same
+key may return `409 STAGED_INVOICE_IN_PROGRESS`; a temporary storage failure
+returns `503 STAGED_INVOICE_RETRY`. Retry with exactly the same stage key and
+file body; the server reuses the original temporary objects. The same key with
+different content is rejected. A consumed reference cannot be used for another
+booking. Replay the original booking request/key to retrieve the existing
+shipment; an expired `410 STAGED_INVOICE_EXPIRED` requires a new upload key.
+If permanent invoice storage fails before a managed booking reaches the
+courier, the shipment is marked as an exception and the temporary upload
+remains available for a fresh booking attempt with a new booking key.
+
+
 This is only a payload-size convenience; an actual invoice is still required
 for Delhivery B2B bookings. A placeholder, empty, or invalid document remains
 invalid. For declared values of ₹50,000 or more, the invoice and valid E-Way

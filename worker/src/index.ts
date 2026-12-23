@@ -15,7 +15,7 @@ import { isExplicitKycTestOrganization, isKycTestModeEnabled } from "./kyc-test-
 import { providerAmountForBookingResult } from "./provider-cost-amount";
 import { activitySnapshotPair } from "./activity-snapshots";
 import { financeStatusTransition } from "./finance-status-transition";
-import { effectiveShipmentWeightKg, findProviderWeight, type ProviderWeightSnapshot } from "./provider-weight";
+import { effectiveShipmentWeightKg, originalBookedWeightKg, findProviderWeight, type ProviderWeightSnapshot } from "./provider-weight";
 import { providerTestDouble } from "./provider-test-double";
 import { readCloudflareD1Usage } from "./cloudflare-usage";
 import { handleReportEmailSchedules, runReportEmailSchedules, type ReportEmailEnvironment } from "./report-email-scheduler";
@@ -38,6 +38,7 @@ export interface Env extends Omit<Cloudflare.Env, "SUPABASE_PUBLISHABLE_KEY" | "
   REPORT_EMAIL?: ReportEmailEnvironment["REPORT_EMAIL"];
   FUJIYAMA_ENABLE_DELIVERY_CHALLAN?: string;
   CREDIT_RECEIPT_RECONCILIATION_ENABLED?: string;
+  STAGED_INVOICE_CLEANUP_ENABLED?: string;
   SUPABASE_PUBLISHABLE_KEY: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
   API_KEY_PEPPER?: string;
@@ -1211,9 +1212,11 @@ async function createShipmentPricingQuote(env: Env, clientId: string, payload: R
   if (rto && !rtoSource) throw new Error("RTO_SOURCE_NOT_FOUND");
   const actualWeightKg = Number(payload.total_weight_kg); const volumetricWeightKg = volumetricWeightFromPayload(payload); const invoiceValue = Number(payload.declared_value ?? 0);
   if (!Number.isFinite(actualWeightKg) || actualWeightKg <= 0 || !Number.isFinite(volumetricWeightKg) || volumetricWeightKg < 0 || !Number.isFinite(invoiceValue) || invoiceValue < 0) throw new Error("PRICING_WEIGHT_INVALID");
+  if (versionIdOverride !== undefined && (typeof versionIdOverride !== "string" || !versionIdOverride.trim())) throw new Error("PRICING_NOT_CONFIGURED");
   const version = versionIdOverride
-    ? await env.DB.prepare("SELECT id, minimum_weight_kg, volumetric_divisor, gst_percent, CASE WHEN source_rate_card_id IS NULL AND TRIM(COALESCE(source_rate_card_ids_json, '')) IN ('','[]','{}') THEN 1 ELSE 0 END AS legacy_shared_default FROM pricing_versions WHERE id = ? AND client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' LIMIT 1").bind(versionIdOverride, clientId).first<{ id: string; minimum_weight_kg: number; volumetric_divisor: number; gst_percent: number; legacy_shared_default: number }>()
+    ? await env.DB.prepare("SELECT id, minimum_weight_kg, volumetric_divisor, gst_percent, CASE WHEN source_rate_card_id IS NULL AND TRIM(COALESCE(source_rate_card_ids_json, '')) IN ('','[]','{}') THEN 1 ELSE 0 END AS legacy_shared_default FROM pricing_versions WHERE id = ? AND client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status IN ('active','retired') LIMIT 1").bind(versionIdOverride, clientId).first<{ id: string; minimum_weight_kg: number; volumetric_divisor: number; gst_percent: number; legacy_shared_default: number }>()
     : await env.DB.prepare("SELECT id, minimum_weight_kg, volumetric_divisor, gst_percent, CASE WHEN source_rate_card_id IS NULL AND TRIM(COALESCE(source_rate_card_ids_json, '')) IN ('','[]','{}') THEN 1 ELSE 0 END AS legacy_shared_default FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active' AND datetime(effective_at) <= CURRENT_TIMESTAMP ORDER BY datetime(effective_at) DESC LIMIT 1").bind(clientId).first<{ id: string; minimum_weight_kg: number; volumetric_divisor: number; gst_percent: number; legacy_shared_default: number }>();
+  if (versionIdOverride && !version) throw new Error("PRICING_NOT_CONFIGURED");
   const activeVersion = version ?? await ensureDefaultClientPricing(env, clientId, createdByUserId);
   if (!activeVersion) throw new Error("PRICING_NOT_CONFIGURED");
   const rules = await env.DB.prepare("SELECT code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order FROM pricing_charge_rules WHERE version_id = ? ORDER BY display_order ASC, code ASC").bind(activeVersion.id).all<{ code: string; label: string; calculation_type: ChargeRule["kind"]; value: number; basis: ChargeRule["basis"]; minimum_value: number | null; maximum_value: number | null; enabled: number; marker: "*" | null; condition: ChargeRule["condition"] | null; display_order: number }>();
@@ -2141,7 +2144,7 @@ function delhiveryB2bManifestForm(payload: Record<string, unknown>, invoiceDocum
   return form;
 }
 
-async function persistShipmentDocuments(env: Env, clientId: string, shipmentId: string, documents: unknown, uploadedBy: string) {
+async function persistShipmentDocuments(env: Env, clientId: string, shipmentId: string, documents: unknown, uploadedBy: string, managedCopy = false) {
   const items = Array.isArray(documents) ? documents.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object") : [];
   if (!items.length) return { ok: false as const, error: "An invoice document is required for Delhivery B2B booking" };
   const allowed = new Set(["application/pdf", "image/jpeg", "image/png"]);
@@ -2158,12 +2161,31 @@ async function persistShipmentDocuments(env: Env, clientId: string, shipmentId: 
     if (bytes.byteLength < 1 || bytes.byteLength > 10 * 1024 * 1024 || totalBytes > 20 * 1024 * 1024 || !documentSignatureMatches(contentType, bytes)) return { ok: false as const, error: "Invoice files must be valid documents up to 10 MB each and 20 MB total" };
     const documentId = crypto.randomUUID();
     const objectKey = `clients/${clientId}/shipments/${shipmentId}/${documentId}-${name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-    await env.FILES.put(objectKey, bytes, { httpMetadata: { contentType } });
-    try {
-      await env.DB.prepare("INSERT INTO shipment_documents (id, shipment_id, client_id, object_key, original_filename, content_type, file_size_bytes, uploaded_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind(documentId, shipmentId, clientId, objectKey, name, contentType, bytes.byteLength, uploadedBy).run();
-    } catch (caught) {
-      await env.FILES.delete(objectKey).catch(() => undefined);
-      throw caught;
+    const record = env.DB.prepare("INSERT INTO shipment_documents (id, shipment_id, client_id, object_key, original_filename, content_type, file_size_bytes, uploaded_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind(documentId, shipmentId, clientId, objectKey, name, contentType, bytes.byteLength, uploadedBy);
+    if(managedCopy) {
+      // Persist the exact permanent path before a possibly ambiguous R2 put.
+      // Successful copies transfer ownership to the permanent document row.
+      await env.DB.prepare("INSERT INTO staged_invoice_copy_reservations(object_key,shipment_id,client_id,created_at) VALUES(?,?,?,?)").bind(objectKey,shipmentId,clientId,Date.now()).run();
+      try {
+        await env.FILES.put(objectKey, bytes, { httpMetadata: { contentType } });
+        await env.DB.batch([record,env.DB.prepare("DELETE FROM staged_invoice_copy_reservations WHERE object_key=? AND shipment_id=? AND client_id=?").bind(objectKey,shipmentId,clientId)]);
+      } catch(caught) {
+        // If D1 commit was ambiguous, never delete a referenced permanent file.
+        // Failed check or delete leaves a durable exact intent for review.
+        try {
+          const reference=await env.DB.prepare("SELECT id FROM shipment_documents WHERE object_key=? AND shipment_id=? AND client_id=? LIMIT 1").bind(objectKey,shipmentId,clientId).first();
+          if(!reference) {
+            await env.FILES.delete(objectKey);
+            await env.DB.prepare("DELETE FROM staged_invoice_copy_reservations WHERE object_key=? AND shipment_id=? AND client_id=?").bind(objectKey,shipmentId,clientId).run();
+          }
+        } catch { /* Durable copy intent retained; never guess whether a write succeeded. */ }
+        throw caught;
+      }
+    } else {
+      // Preserve legacy and inline API behavior.
+      await env.FILES.put(objectKey, bytes, { httpMetadata: { contentType } });
+      try { await record.run(); }
+      catch(caught) { await env.FILES.delete(objectKey).catch(() => undefined); throw caught; }
     }
   }
   return { ok: true as const };
@@ -2183,24 +2205,153 @@ function validateEwayBillDocument(value: unknown) {
   return null;
 }
 
+// New temporary objects are explicitly ledger-owned and immutable. Legacy
+// staged keys and all permanent shipment-document paths remain unchanged.
+type InvoiceStageItem = { object_key:string;name:string;content_type:string;size:number;sha256:string };
+type InvoiceStage = { stage_id:string;client_id:string;key_hash:string;request_hash:string;documents_json:string;stage_status:string;lease_id:string;lease_until:number;expires_at:number;response_body:string|null };
+const INVOICE_STAGE_TTL_MS = 24 * 60 * 60 * 1000;
+const INVOICE_STAGE_LEASE_MS = 5 * 60 * 1000;
+const INVOICE_STAGE_CLEANUP_GRACE_MS = 60 * 60 * 1000;
+const invoiceStagePrefix = (clientId:string,stageId:string) => `staged/clients/${clientId}/v2/${stageId}/`;
+function invoiceStageId(clientId:string,key:string) {
+  const prefix=`staged/clients/${clientId}/v2/`;
+  if(!key.startsWith(prefix)) return null;
+  const id=key.slice(prefix.length).split("/")[0];
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)?id:null;
+}
+function invoiceStageManifest(row:InvoiceStage):InvoiceStageItem[] {
+  const list=JSON.parse(row.documents_json) as InvoiceStageItem[];
+  if(!Array.isArray(list)||list.length<1||list.length>20||list.some((item,index)=>!item||item.object_key!==invoiceStagePrefix(row.client_id,row.stage_id)+String(index)+"-"+String(item.name).replace(/[^a-zA-Z0-9._-]/g,"_")||!Number.isInteger(item.size)||item.size<1||item.size>10*1024*1024||!/^([0-9a-f]{64})$/.test(item.sha256))) throw new Error("STAGED_INVOICE_MANIFEST_INVALID");
+  return list;
+}
+async function lookupInvoiceStage(env:Env,clientId:string,keyHash:string) {
+  return env.DB.prepare("SELECT * FROM staged_invoice_uploads WHERE client_id=? AND key_hash=?").bind(clientId,keyHash).first<InvoiceStage>();
+}
+async function stagedInvoiceReplay(env:Env,row:InvoiceStage,requestHash:string,id:string,headers:HeadersInit):Promise<Response|null> {
+  if(row.request_hash!==requestHash) return error("IDEMPOTENCY_KEY_REUSED","Idempotency-Key was already used with a different request payload",409,id,headers);
+  if(row.expires_at<=Date.now()||row.stage_status==="cleaned") return error("STAGED_INVOICE_EXPIRED","The temporary upload expired. Upload it again with a new Idempotency-Key.",410,id,headers);
+  if(row.stage_status==="ready") {
+    const consumed=await env.DB.prepare("SELECT object_key FROM staged_invoice_disposals WHERE stage_id=? AND client_id=? LIMIT 1").bind(row.stage_id,row.client_id).first();
+    if(consumed) return error("STAGED_INVOICE_CONSUMED","A staged invoice was already attached to a shipment. Use the original booking key to retrieve the shipment, or upload with a new stage key.",409,id,headers);
+    if(row.response_body) return new Response(row.response_body,{status:201,headers:{...headers,"content-type":"application/json"}});
+    return error("STAGED_INVOICE_RETRY","Temporary upload state is incomplete; retry the same key",503,id,headers);
+  }
+  if(row.lease_until>Date.now()) return error("STAGED_INVOICE_IN_PROGRESS","An upload with this key is in progress. Retry the same key shortly.",409,id,headers);
+  return null;
+}
+async function claimManagedInvoiceObjects(env:Env,clientId:string,shipmentId:string,bookingKeyHash:string,objectKeys:string[]) {
+  const managed=objectKeys.filter(key=>key.startsWith(`staged/clients/${clientId}/v2/`));
+  if(!managed.length) return "claimed" as const;
+  const now=Date.now();
+  // D1 batch is atomic. Primary-key conflicts or expired/disposed refs
+  // produce a constraint failure and roll back the complete reference set.
+  try {
+    await env.DB.batch([env.DB.prepare("INSERT INTO staged_invoice_booking_attempts(shipment_id,client_id,booking_key_hash,created_at) VALUES(?,?,?,?)").bind(shipmentId,clientId,bookingKeyHash,now),...managed.map(objectKey=>{
+      const stageId=invoiceStageId(clientId,objectKey);
+      return env.DB.prepare(`INSERT INTO staged_invoice_booking_claims(object_key,stage_id,client_id,shipment_id,booking_key_hash,claimed_at)
+        VALUES(CASE WHEN EXISTS(SELECT 1 FROM staged_invoice_uploads WHERE stage_id=? AND client_id=? AND stage_status='ready' AND expires_at>?)
+          AND NOT EXISTS(SELECT 1 FROM staged_invoice_disposals WHERE object_key=? AND stage_id=? AND client_id=?)
+          THEN ? ELSE NULL END,?,?,?,?,?)`).bind(stageId,clientId,now,objectKey,stageId,clientId,objectKey,stageId,clientId,shipmentId,bookingKeyHash,now);
+    })]);
+    return "claimed" as const;
+  } catch(cause) {
+    if(/(?:UNIQUE|NOT NULL) constraint failed: staged_invoice_booking_claims\.object_key/i.test(String(cause))) return "conflict" as const;
+    // A D1 response may be lost after commit. Never release uncertain claims
+    // and never submit the carrier without a confirmed claim.
+    return "unknown" as const;
+  }
+}
+async function releaseManagedInvoiceClaims(env:Env,clientId:string,shipmentId:string,bookingKeyHash:string) {
+  await env.DB.prepare("UPDATE staged_invoice_booking_attempts SET pre_carrier_failed_at=? WHERE shipment_id=? AND client_id=? AND booking_key_hash=? AND carrier_started_at IS NULL").bind(Date.now(),shipmentId,clientId,bookingKeyHash).run();
+  await env.DB.prepare(`DELETE FROM staged_invoice_booking_claims WHERE client_id=? AND shipment_id=? AND booking_key_hash=?
+    AND EXISTS(SELECT 1 FROM shipments WHERE id=? AND client_id=? AND status='exception' AND provider_sync_status='failed' AND provider_booking_payload_json IS NULL)
+    AND NOT EXISTS(SELECT 1 FROM staged_invoice_copy_reservations WHERE shipment_id=? AND client_id=?)
+    AND EXISTS(SELECT 1 FROM staged_invoice_booking_attempts WHERE shipment_id=? AND client_id=? AND booking_key_hash=? AND carrier_started_at IS NULL AND pre_carrier_failed_at IS NOT NULL)`).bind(clientId,shipmentId,bookingKeyHash,shipmentId,clientId,shipmentId,clientId,shipmentId,clientId,bookingKeyHash).run();
+}
+async function verifyInvoiceStageRef(env:Env,clientId:string,objectKey:string) {
+  const stageId=invoiceStageId(clientId,objectKey);
+  if(!stageId) return null;
+  const row=await env.DB.prepare("SELECT * FROM staged_invoice_uploads WHERE stage_id=? AND client_id=?").bind(stageId,clientId).first<InvoiceStage>();
+  if(!row||row.stage_status!=="ready"||row.expires_at<=Date.now()) return null;
+  const item=invoiceStageManifest(row).find(value=>value.object_key===objectKey);
+  if(!item||await env.DB.prepare("SELECT object_key FROM staged_invoice_disposals WHERE object_key=? AND stage_id=? AND client_id=?").bind(objectKey,stageId,clientId).first()) return null;
+  return {row,item};
+}
+async function disposeInvoiceStageItem(env:Env,row:InvoiceStage,item:InvoiceStageItem,reason:"consumed"|"expired") {
+  if(!invoiceStageManifest(row).some(value=>value.object_key===item.object_key)) return false;
+  // Defense in depth: a permanent DB reference is never deleted, even if an
+  // unexpected migration or data error points to this temporary key.
+  if(await env.DB.prepare("SELECT id FROM shipment_documents WHERE object_key=? LIMIT 1").bind(item.object_key).first()) return false;
+  await env.DB.prepare("INSERT OR IGNORE INTO staged_invoice_disposals(object_key,stage_id,client_id,reason,marked_at) VALUES(?,?,?,?,?)").bind(item.object_key,row.stage_id,row.client_id,reason,Date.now()).run();
+  const disposed=await env.DB.prepare("SELECT deleted_at FROM staged_invoice_disposals WHERE object_key=? AND stage_id=? AND client_id=?").bind(item.object_key,row.stage_id,row.client_id).first<{deleted_at:number|null}>();
+  if(!disposed) return false;
+  if(disposed.deleted_at!==null) return true;
+  await env.FILES.delete(item.object_key);
+  await env.DB.prepare("UPDATE staged_invoice_disposals SET deleted_at=? WHERE object_key=? AND stage_id=? AND client_id=?").bind(Date.now(),item.object_key,row.stage_id,row.client_id).run();
+  return true;
+}
+async function consumeStagedInvoiceObjects(env:Env,clientId:string,objectKeys:string[],shipmentId:string) {
+  for(const key of objectKeys) {
+    try {
+      if(!key.startsWith(`staged/clients/${clientId}/v2/`)) {
+        // Original behavior for legacy stages, only after permanent copies.
+        if(key.startsWith(`staged/clients/${clientId}/`)) await env.FILES.delete(key);
+        continue;
+      }
+      const stageId=invoiceStageId(clientId,key);
+      if(!stageId) continue;
+      const row=await env.DB.prepare("SELECT * FROM staged_invoice_uploads WHERE stage_id=? AND client_id=?").bind(stageId,clientId).first<InvoiceStage>();
+      if(!row) continue;
+      const item=invoiceStageManifest(row).find(value=>value.object_key===key);
+      if(item && await env.DB.prepare("SELECT object_key FROM staged_invoice_booking_claims WHERE object_key=? AND stage_id=? AND client_id=? AND shipment_id=?").bind(key,stageId,clientId,shipmentId).first()) await disposeInvoiceStageItem(env,row,item,"consumed");
+    } catch { /* Permanent shipment copies already exist; retain ledger for cleanup retry. */ }
+  }
+}
+async function cleanupExpiredInvoiceStages(env:Env) {
+  const now=Date.now();
+  // At most five stages (100 temporary objects) per scheduled sweep. The
+  // grace period avoids racing a request whose upload lease just expired.
+  const rows=await env.DB.prepare("SELECT * FROM staged_invoice_uploads WHERE stage_status<>'cleaned' AND expires_at<=? AND lease_until<=? AND cleanup_retry_at<=? AND NOT EXISTS(SELECT 1 FROM staged_invoice_booking_claims c WHERE c.stage_id=staged_invoice_uploads.stage_id AND c.client_id=staged_invoice_uploads.client_id AND NOT EXISTS(SELECT 1 FROM staged_invoice_disposals d WHERE d.object_key=c.object_key AND d.stage_id=c.stage_id AND d.client_id=c.client_id)) ORDER BY expires_at LIMIT 5").bind(now-INVOICE_STAGE_CLEANUP_GRACE_MS,now,now).all<InvoiceStage>();
+  for(const row of rows.results) {
+    const claimed=await env.DB.prepare("UPDATE staged_invoice_uploads SET cleanup_retry_at=? WHERE stage_id=? AND client_id=? AND stage_status<>'cleaned' AND expires_at<=? AND lease_until<=? AND cleanup_retry_at<=? AND NOT EXISTS(SELECT 1 FROM staged_invoice_booking_claims c WHERE c.stage_id=staged_invoice_uploads.stage_id AND c.client_id=staged_invoice_uploads.client_id AND NOT EXISTS(SELECT 1 FROM staged_invoice_disposals d WHERE d.object_key=c.object_key AND d.stage_id=c.stage_id AND d.client_id=c.client_id))").bind(now+INVOICE_STAGE_CLEANUP_GRACE_MS,row.stage_id,row.client_id,now-INVOICE_STAGE_CLEANUP_GRACE_MS,now,now).run();
+    if(!(claimed.meta?.changes??(claimed as {changes?:number}).changes)) continue;
+    // Backoff prevents an undeletable guarded object from starving later stages.
+    let allDisposed=true;
+    try {
+      for(const item of invoiceStageManifest(row)) {
+        try {if(!await disposeInvoiceStageItem(env,row,item,"expired")) allDisposed=false;} catch {allDisposed=false;}
+      }
+      if(allDisposed) await env.DB.prepare("UPDATE staged_invoice_uploads SET stage_status='cleaned',cleaned_at=? WHERE stage_id=? AND client_id=? AND expires_at<=? AND lease_until<=?").bind(now,row.stage_id,row.client_id,now-INVOICE_STAGE_CLEANUP_GRACE_MS,now).run();
+    } catch {allDisposed=false;}
+    if(!allDisposed) console.warn("Temporary invoice cleanup deferred; ledger retained");
+  }
+  // Keep replay tombstones for seven days after cleanup, bounded pruning.
+  await env.DB.prepare("DELETE FROM staged_invoice_booking_claims WHERE stage_id IN (SELECT stage_id FROM staged_invoice_uploads WHERE stage_status='cleaned' AND cleaned_at<=? ORDER BY cleaned_at LIMIT 5)").bind(now-7*INVOICE_STAGE_TTL_MS).run();
+  await env.DB.prepare("DELETE FROM staged_invoice_disposals WHERE stage_id IN (SELECT stage_id FROM staged_invoice_uploads WHERE stage_status='cleaned' AND cleaned_at<=? ORDER BY cleaned_at LIMIT 5)").bind(now-7*INVOICE_STAGE_TTL_MS).run();
+  await env.DB.prepare("DELETE FROM staged_invoice_uploads WHERE stage_id IN (SELECT stage_id FROM staged_invoice_uploads WHERE stage_status='cleaned' AND cleaned_at<=? ORDER BY cleaned_at LIMIT 5)").bind(now-7*INVOICE_STAGE_TTL_MS).run();
+}
 type StagedInvoiceDocument = { object_key: string; name: string; content_type: string; body_base64: string };
 
 async function loadStagedInvoiceDocuments(env: Env, clientId: string, references: unknown) {
   const refs = Array.isArray(references) ? references.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object") : [];
-  if (!refs.length) return { ok: false as const, error: "At least one staged invoice document is required" };
+  if (!refs.length || refs.length > 20) return { ok: false as const, error: "At least one and no more than 20 staged invoice documents are required" };
   const documents: StagedInvoiceDocument[] = [];
   const objectKeys: string[] = [];
   let totalBytes = 0;
   const allowed = new Set(["application/pdf", "image/jpeg", "image/png"]);
   for (const ref of refs) {
     const objectKey = String(ref.object_key ?? "").trim();
-    if (!objectKey.startsWith(`staged/clients/${clientId}/`)) return { ok: false as const, error: "The staged invoice reference is not valid for this client" };
+    if (!objectKey.startsWith(`staged/clients/${clientId}/`) || objectKeys.includes(objectKey)) return { ok: false as const, error: "The staged invoice reference is not valid for this client or appears more than once" };
+    const isManaged = objectKey.startsWith(`staged/clients/${clientId}/v2/`);
+    const managed = isManaged ? await verifyInvoiceStageRef(env,clientId,objectKey) : null;
+    if (isManaged && !managed) return { ok: false as const,error:"The staged invoice is expired, consumed or not ready; upload it again" };
     const object = await env.FILES.get(objectKey);
     const metadata = object?.customMetadata ?? {};
     const name = String(metadata.original_filename ?? ref.name ?? "").trim();
     const contentType = String(metadata.content_type ?? ref.content_type ?? "").split(";", 1)[0].trim().toLowerCase();
     if (!object || String(metadata.client_id ?? "") !== clientId || !name || name.length > 200 || !allowed.has(contentType)) return { ok: false as const, error: "The staged invoice document is missing or invalid" };
     const bytes = new Uint8Array(await object.arrayBuffer());
+    if(managed && (managed.item.size!==bytes.byteLength||managed.item.name!==name||managed.item.content_type!==contentType||metadata.stage_id!==managed.row.stage_id||hex(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)))!==managed.item.sha256)) return {ok:false as const,error:"The staged invoice content does not match its upload record"};
     totalBytes += bytes.byteLength;
     if (bytes.byteLength < 1 || bytes.byteLength > 10 * 1024 * 1024 || totalBytes > 20 * 1024 * 1024 || !documentSignatureMatches(contentType, bytes)) return { ok: false as const, error: "Invoice files must be valid documents up to 10 MB each and 20 MB total" };
     documents.push({ object_key: objectKey, name, content_type: contentType, body_base64: providerBytesToBase64(bytes) });
@@ -2780,16 +2931,25 @@ function normalizeProviderTrackingEvents(value: unknown, depth = 0): NormalizedP
   });
 }
 async function persistProviderWeight(env: Env, shipmentId: string, clientId: string, snapshot: ProviderWeightSnapshot): Promise<boolean> {
-  const shipment = await env.DB.prepare("SELECT total_weight_kg, weight_source FROM shipments WHERE id = ? AND client_id = ? LIMIT 1").bind(shipmentId, clientId).first<{ total_weight_kg: number | null; weight_source: string | null }>();
+  // A shipment can be B2C/unpriced or a priced B2B booking with a courier-
+  // specific minimum. The immutable booked billable weight is the safe floor
+  // for the latter; neither service can use a blanket 20kg fallback.
+  const shipment = await env.DB.prepare(`SELECT s.total_weight_kg, s.weight_override_kg, s.weight_source, w.initial_billable_weight_kg,
+    w.courier_billed_weight_kg, p.original_client_breakdown_json
+    FROM shipments s LEFT JOIN weight_reconciliations w ON w.shipment_id=s.id AND w.client_id=s.client_id
+    LEFT JOIN pricing_shipment_snapshots p ON p.shipment_id=s.id AND p.client_id=s.client_id
+    WHERE s.id=? AND s.client_id=? LIMIT 1`).bind(shipmentId, clientId).first<{ total_weight_kg: number | null; weight_override_kg: number | null; weight_source: string | null; initial_billable_weight_kg: number | null; courier_billed_weight_kg: number | null; original_client_breakdown_json: string | null }>();
   const providerKg = snapshot.chargeableKg ?? snapshot.measuredKg;
   if (!shipment || providerKg === null) return false;
-  const effectiveKg = effectiveShipmentWeightKg(Number(shipment.total_weight_kg ?? 0), providerKg);
-  // Keep the declared booking weight intact. The operational/billable value is
-  // the greater of the 20 kg minimum, client declaration, and provider weight.
-  // A manual reconciliation override remains authoritative.
+  const bookedWeightKg=originalBookedWeightKg(shipment.initial_billable_weight_kg,shipment.original_client_breakdown_json);
+  // A measured-only refresh must not discard a previously reported billed weight.
+  const billed= snapshot.chargeableKg ?? shipment.courier_billed_weight_kg;
+  const effectiveKg = shipment.weight_source === "manual"
+    ? effectiveShipmentWeightKg(Number(shipment.weight_override_kg ?? shipment.total_weight_kg ?? 0), null,bookedWeightKg)
+    : effectiveShipmentWeightKg(Number(shipment.total_weight_kg ?? 0), Math.max(providerKg,Number(billed ?? 0)),bookedWeightKg);
   await env.DB.batch([
     env.DB.prepare("UPDATE shipments SET weight_override_kg = ?, weight_source = 'reconciled', weight_updated_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND COALESCE(weight_source, 'booking') <> 'manual'").bind(effectiveKg, shipmentId, clientId),
-    env.DB.prepare("UPDATE weight_reconciliations SET measured_weight_kg = COALESCE(?, measured_weight_kg), courier_billed_weight_kg = COALESCE(?, courier_billed_weight_kg), billable_weight_kg = ?, provider_weight_received_at = CURRENT_TIMESTAMP, client_dispute_deadline_at = COALESCE(client_dispute_deadline_at, datetime(CURRENT_TIMESTAMP, '+24 hours')), provider_dispute_status = CASE WHEN provider_dispute_status IN ('dispute_pending', 'recovered') THEN provider_dispute_status ELSE 'received' END, status = CASE WHEN status = 'resolved' THEN status ELSE 'measured' END, updated_at = CURRENT_TIMESTAMP WHERE shipment_id = ? AND client_id = ?").bind(snapshot.measuredKg ?? providerKg, snapshot.chargeableKg ?? providerKg, effectiveKg, shipmentId, clientId),
+    env.DB.prepare("UPDATE weight_reconciliations SET measured_weight_kg = COALESCE(?, measured_weight_kg), courier_billed_weight_kg = COALESCE(?, courier_billed_weight_kg), billable_weight_kg = ?, provider_weight_received_at = CURRENT_TIMESTAMP, client_dispute_deadline_at = COALESCE(client_dispute_deadline_at, datetime(CURRENT_TIMESTAMP, '+24 hours')), provider_dispute_status = CASE WHEN provider_dispute_status IN ('dispute_pending', 'recovered') THEN provider_dispute_status ELSE 'received' END, status = CASE WHEN status = 'resolved' THEN status ELSE 'measured' END, updated_at = CURRENT_TIMESTAMP WHERE shipment_id = ? AND client_id = ?").bind(snapshot.measuredKg, snapshot.chargeableKg, effectiveKg, shipmentId, clientId),
   ]);
   return true;
 }
@@ -4459,7 +4619,7 @@ function removeRetiredDelhiveryPickupLocation(payload: Record<string, unknown>) 
 }
 
 async function retryPendingDelhiveryBookings(env: Env, cron: string) {
-  const pending = await env.DB.prepare("SELECT id, client_id, provider_account_id, provider_booking_payload_json, provider_retry_count FROM shipments WHERE provider = 'delhivery' AND status IN ('booked', 'exception') AND provider_sync_status IN ('pending', 'failed') AND provider_booking_payload_json IS NOT NULL AND provider_booking_id IS NULL AND (provider_retry_at IS NULL OR datetime(provider_retry_at) <= datetime('now')) ORDER BY updated_at ASC LIMIT 10").all<{ id: string; client_id: string; provider_account_id: string | null; provider_booking_payload_json: string; provider_retry_count: number | null }>();
+  const pending = await env.DB.prepare("SELECT id, client_id, provider_account_id, provider_booking_payload_json, provider_retry_count FROM shipments WHERE provider = 'delhivery' AND status IN ('booked', 'exception') AND provider_sync_status IN ('pending', 'failed') AND provider_booking_payload_json IS NOT NULL AND provider_booking_id IS NULL AND NOT EXISTS(SELECT 1 FROM staged_invoice_booking_attempts a WHERE a.shipment_id=shipments.id AND a.client_id=shipments.client_id) AND (provider_retry_at IS NULL OR datetime(provider_retry_at) <= datetime('now')) ORDER BY updated_at ASC LIMIT 10").all<{ id: string; client_id: string; provider_account_id: string | null; provider_booking_payload_json: string; provider_retry_count: number | null }>();
   for (const shipment of pending.results) {
     let payload: Record<string, unknown>;
     try { payload = JSON.parse(shipment.provider_booking_payload_json) as Record<string, unknown>; } catch {
@@ -6165,7 +6325,7 @@ const worker = {
          // that original reference even when a legacy order_id was normalized
          // to the provider-generated invoice label.
         const trackingShipmentColumns = "s.id, s.pss_reference, s.order_id, s.invoice_reference, COALESCE(NULLIF(s.invoice_reference, ''), NULLIF(json_extract(s.provider_booking_payload_json, '$.invoice_reference'), ''), NULLIF(json_extract(s.provider_booking_payload_json, '$.invoice_number'), ''), NULLIF(json_extract(s.provider_booking_payload_json, '$.order_id'), ''), NULLIF(s.order_id, '')) AS invoice_number, s.client_id, s.tracking_number, s.lr_number, s.master_awb, s.box_awbs_json, s.provider_reference, s.provider_booking_id, s.provider_pickup_id, s.provider_sync_status, s.status, s.provider, s.origin, s.destination, s.origin_address_json, s.destination_address_json, s.consignee, s.total_weight_kg, s.weight_override_kg, s.weight_source, s.weight_updated_at, s.pieces, s.edd, s.delivered_at, s.created_at, s.updated_at, s.dimensions_json";
-        const clientRegisterColumns = `s.id, s.pss_reference, s.order_id, ${clientInvoice} AS invoice_number, s.client_id, s.tracking_number, s.lr_number, s.master_awb, s.box_awbs_json, s.provider_reference, s.provider_booking_id, s.provider_pickup_id, s.provider_sync_status, s.status, s.provider, s.origin, s.destination, s.origin_address_json, s.destination_address_json, s.consignee, s.total_weight_kg, s.weight_override_kg, s.weight_source, s.pieces, s.edd, s.created_at, s.dimensions_json,
+        const clientRegisterColumns = `s.id, s.pss_reference, s.order_id, COALESCE(NULLIF(s.invoice_reference, ''), NULLIF(${bookingReference("invoice_reference")}, ''), NULLIF(${bookingReference("invoice_number")}, '')) AS submitted_invoice_reference, ${clientInvoice} AS invoice_number, s.client_id, s.tracking_number, s.lr_number, s.master_awb, s.box_awbs_json, s.provider_reference, s.provider_booking_id, s.provider_pickup_id, s.provider_sync_status, s.status, s.provider, s.origin, s.destination, s.origin_address_json, s.destination_address_json, s.consignee, s.total_weight_kg, s.weight_override_kg, s.weight_source, s.pieces, s.edd, s.created_at, s.dimensions_json,
           (SELECT pr.provider_reference FROM pickup_requests pr WHERE ${pickupScope} AND pr.provider_reference IS NOT NULL ORDER BY pr.created_at DESC, pr.id DESC LIMIT 1) AS pickup_reference,
           (SELECT sd.id FROM shipment_documents sd WHERE sd.shipment_id = s.id AND sd.client_id = s.client_id AND lower(sd.original_filename) LIKE 'delhivery-pod-%' ORDER BY sd.created_at DESC, sd.id DESC LIMIT 1) AS pod_document_id`;
         const selectedShipmentColumns = clientRegister ? clientRegisterColumns : shipmentView === "tracking" || !internalShipmentView ? trackingShipmentColumns : shipmentColumns;
@@ -6257,42 +6417,75 @@ const worker = {
       if (route === "/shipments/documents/stage" && request.method === "POST") {
         if (!hasScope(auth, "shipments.create")) return error("FORBIDDEN", "Shipment creation scope required", 403, id, headers);
         const payload = await bodyJson(request, 28 * 1024 * 1024);
-        const requestHash = await payloadFingerprint(payload);
         const key = request.headers.get("Idempotency-Key");
-        if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
+        if (!key || key.length>128) return error("IDEMPOTENCY_KEY_REQUIRED", "A valid Idempotency-Key is required", 400, id, headers);
         const clientId = requireClient(auth, payload.client_id);
-        if (!clientId || !canAccessClient(auth, clientId)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
+        if (!clientId || !canAccessClient(auth, clientId) || (typeof payload.client_id==="string" && payload.client_id.trim() && payload.client_id.trim()!==clientId)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
         const endpoint = "POST /v1/shipments/documents/stage";
-        const existing = await idempotentResponse(env, key, clientId, endpoint, requestHash);
-        if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
-        const documents = Array.isArray(payload.documents) ? payload.documents.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object") : [];
-        if (!documents.length || documents.length > 20) return error("VALIDATION_ERROR", "At least one and no more than 20 invoice documents may be staged", 400, id, headers);
+        const requestHash = await payloadFingerprint(payload);
+        const keyHash=await sha256(key);
+        let row=await lookupInvoiceStage(env,clientId,keyHash);
+        if(row) {const replay=await stagedInvoiceReplay(env,row,requestHash,id,headers);if(replay) return replay;}
+        else {
+          // Existing pre-migration callers keep their original idempotent response.
+          const original=await idempotentResponse(env,key,clientId,endpoint,requestHash);
+          if(original) return new Response(original.response_body,{status:original.response_status,headers:{...headers,"content-type":"application/json"}});
+        }
+        const documents = Array.isArray(payload.documents) ? payload.documents : [];
+        if (!documents.length || documents.length > 20 || documents.some(item=>!item||typeof item!=="object"||Array.isArray(item))) return error("VALIDATION_ERROR", "At least one and no more than 20 invoice documents may be staged", 400, id, headers);
         const allowed = new Set(["application/pdf", "image/jpeg", "image/png"]);
-        const staged: Array<{ object_key: string; name: string; content_type: string; size: number }> = [];
+        const validated:Array<{name:string;content_type:string;size:number;sha256:string;bytes:Uint8Array<ArrayBuffer>}>=[];
         let totalBytes = 0;
         try {
+          // Validate every file before reserving storage; invalid later files
+          // no longer cause partially written temporary objects.
           for (const document of documents) {
-            const name = String(document.name ?? "").trim();
-            const contentType = String(document.content_type ?? "").split(";", 1)[0].trim().toLowerCase();
-            const encoded = String(document.body_base64 ?? "").replace(/^data:[^,]+,/, "");
-            if (!name || name.length > 200 || name.includes("\0") || !allowed.has(contentType) || !encoded || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length % 4 === 1) throw new Error("Invoice files must be valid PDF, JPG, or PNG documents");
-            let binary: string;
-            try { binary = atob(encoded); } catch { throw new Error("Invoice file content is not valid base64"); }
-            const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-            totalBytes += bytes.byteLength;
-            if (bytes.byteLength < 1 || bytes.byteLength > 10 * 1024 * 1024 || totalBytes > 20 * 1024 * 1024 || !documentSignatureMatches(contentType, bytes)) throw new Error("Invoice files must be valid documents up to 10 MB each and 20 MB total");
-            const objectKey = `staged/clients/${clientId}/${crypto.randomUUID()}-${name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-            await env.FILES.put(objectKey, bytes, { httpMetadata: { contentType }, customMetadata: { client_id: clientId, original_filename: name, content_type: contentType, staged_at: new Date().toISOString() } });
-            staged.push({ object_key: objectKey, name, content_type: contentType, size: bytes.byteLength });
+            const name=String(document.name??"").trim(), contentType=String(document.content_type??"").split(";",1)[0].trim().toLowerCase(), encoded=String(document.body_base64??"").replace(/^data:[^,]+,/,"");
+            if(!name||name.length>200||name.includes("\0")||!allowed.has(contentType)||!encoded||!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)||encoded.length%4===1) throw new Error("Invoice files must be valid PDF, JPG, or PNG documents");
+            const bytes=Uint8Array.from(atob(encoded),character=>character.charCodeAt(0));
+            totalBytes+=bytes.byteLength;
+            if(bytes.byteLength<1||bytes.byteLength>10*1024*1024||totalBytes>20*1024*1024||!documentSignatureMatches(contentType,bytes)) throw new Error("Invoice files must be valid documents up to 10 MB each and 20 MB total");
+            validated.push({name,content_type:contentType,size:bytes.byteLength,sha256:hex(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))),bytes});
           }
-        } catch (caught) {
-          await Promise.all(staged.map((document) => env.FILES.delete(document.object_key).catch(() => undefined)));
-          return error("INVOICE_DOCUMENT_INVALID", caught instanceof Error ? caught.message : "Invoice files could not be staged", 400, id, headers);
+        } catch(cause) {return error("INVOICE_DOCUMENT_INVALID",cause instanceof Error?cause.message:"Invalid invoice documents",400,id,headers);}
+        const leaseId=crypto.randomUUID(), now=Date.now(), leaseUntil=now+INVOICE_STAGE_LEASE_MS;
+        if(!row) {
+          const stageId=crypto.randomUUID();
+          const manifest=validated.map(({bytes,...metadata},index)=>({...metadata,object_key:invoiceStagePrefix(clientId,stageId)+String(index)+"-"+metadata.name.replace(/[^a-zA-Z0-9._-]/g,"_")}));
+          await env.DB.prepare("INSERT OR IGNORE INTO staged_invoice_uploads(stage_id,client_id,key_hash,request_hash,documents_json,stage_status,lease_id,lease_until,expires_at) VALUES(?,?,?,?,?,'uploading',?,?,?)").bind(stageId,clientId,keyHash,requestHash,JSON.stringify(manifest),leaseId,leaseUntil,now+INVOICE_STAGE_TTL_MS).run();
+          row=await lookupInvoiceStage(env,clientId,keyHash);
+        } else {
+          await env.DB.prepare("UPDATE staged_invoice_uploads SET lease_id=?,lease_until=? WHERE stage_id=? AND client_id=? AND request_hash=? AND stage_status='uploading' AND lease_until<=? AND expires_at>?").bind(leaseId,leaseUntil,row.stage_id,clientId,requestHash,now,now).run();
+          row=await lookupInvoiceStage(env,clientId,keyHash);
         }
-        const serialized = JSON.stringify({ ok: true, data: { documents: staged }, request_id: id });
-        await saveIdempotent(env, key, clientId, endpoint, 201, serialized, requestHash);
-        await audit(env, ctx, auth, id, "shipment.invoice_staged", "shipment_document", staged.map((document) => document.object_key).join(","), { client_id: clientId, count: staged.length });
-        return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
+        if(!row) return error("STAGED_INVOICE_RETRY","Temporary upload could not be reserved; retry the same key",503,id,headers);
+        if(row.lease_id!==leaseId) return (await stagedInvoiceReplay(env,row,requestHash,id,headers))??error("STAGED_INVOICE_IN_PROGRESS","The upload is reserved; retry the same key",409,id,headers);
+        const manifest=invoiceStageManifest(row);
+        try {
+          for(let index=0;index<manifest.length;index++) {
+            const item=manifest[index], file=validated[index];
+            if(!file||file.sha256!==item.sha256||file.size!==item.size) throw new Error("STAGED_INVOICE_MANIFEST_MISMATCH");
+            const renewed=await env.DB.prepare("UPDATE staged_invoice_uploads SET lease_until=? WHERE stage_id=? AND client_id=? AND lease_id=? AND stage_status='uploading' AND lease_until>? AND expires_at>?").bind(Date.now()+INVOICE_STAGE_LEASE_MS,row.stage_id,clientId,leaseId,Date.now(),Date.now()).run();
+            if(!(renewed.meta?.changes??(renewed as {changes?:number}).changes)) throw new Error("STAGED_INVOICE_LEASE_LOST");
+            // Conditional create is essential for ambiguous R2 success followed
+            // by a failed response: retries cannot overwrite already stored files.
+            const written=await env.FILES.put(item.object_key,file.bytes,{onlyIf:{etagDoesNotMatch:"*"},httpMetadata:{contentType:item.content_type},customMetadata:{client_id:clientId,original_filename:item.name,content_type:item.content_type,stage_id:row.stage_id,content_sha256:item.sha256}});
+            if(!written) {
+              const existing=await env.FILES.head(item.object_key);
+              if(!existing||existing.size!==item.size||existing.customMetadata?.stage_id!==row.stage_id||existing.customMetadata?.client_id!==clientId||existing.customMetadata?.content_sha256!==item.sha256) throw new Error("STAGED_INVOICE_OBJECT_CONFLICT");
+            }
+          }
+          const serialized=JSON.stringify({ok:true,data:{documents:manifest.map(({sha256,...item})=>item)},request_id:id});
+          const ready=await env.DB.prepare("UPDATE staged_invoice_uploads SET stage_status='ready',response_body=?,lease_until=0 WHERE stage_id=? AND client_id=? AND lease_id=? AND stage_status='uploading' AND lease_until>? AND expires_at>?").bind(serialized,row.stage_id,clientId,leaseId,Date.now(),Date.now()).run();
+          if(!(ready.meta?.changes??(ready as {changes?:number}).changes)) throw new Error("STAGED_INVOICE_LEASE_LOST");
+          await audit(env,ctx,auth,id,"shipment.invoice_staged","shipment_document",row.stage_id,{client_id:clientId,count:manifest.length});
+          return new Response(serialized,{status:201,headers:{...headers,"content-type":"application/json"}});
+        } catch {
+          // Do not delete uncertain writes. Their deterministic ledger keys
+          // remain reserved for a same-key retry or bounded expiration cleanup.
+          try {await env.DB.prepare("UPDATE staged_invoice_uploads SET lease_until=0 WHERE stage_id=? AND client_id=? AND lease_id=? AND stage_status='uploading'").bind(row.stage_id,clientId,leaseId).run();} catch { /* Lease expiry allows later recovery. */ }
+          return error("STAGED_INVOICE_RETRY","The temporary upload did not complete. Retry using the same Idempotency-Key and documents.",503,id,headers);
+        }
       }
 
       if (route === "/shipments/preflight" && request.method === "POST") {
@@ -6512,7 +6705,10 @@ const worker = {
           if (Number(wallet?.balance ?? 0) < pricingAmount) return error("INSUFFICIENT_WALLET_BALANCE", "The client wallet does not have enough balance for this PSS booking", 409, id, headers);
         }
         const shipmentId = crypto.randomUUID();
-        const claimBooking = waitForHandoff || creditBooking;
+        const managedStagedBooking=stagedInvoiceObjectKeys.some(key=>key.startsWith(`staged/clients/${clientId}/v2/`));
+        // The new managed upload flow reserves the booking key before copying
+        // documents as well, preventing a same-key race from using the stage twice.
+        const claimBooking = waitForHandoff || creditBooking || managedStagedBooking;
         if (claimBooking) {
           const claimed = await env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at)
             VALUES (?, ?, 'POST /v1/shipments', ?, 409, ?, datetime('now', '+24 hours'))
@@ -6533,31 +6729,52 @@ const worker = {
           await env.DB.prepare("UPDATE idempotency_keys SET response_status = ?, response_body = ? WHERE idempotency_key = ? AND client_id = ? AND endpoint = 'POST /v1/shipments' AND request_hash = ? AND (response_status <> 201 OR ? <> 202)")
             .bind(status, serialized, key, clientId, requestHash, status).run();
         };
+        const managedBookingKeyHash=managedStagedBooking ? await sha256(key) : "";
+        if(managedStagedBooking) {
+          const reserved=await claimManagedInvoiceObjects(env,clientId,shipmentId,managedBookingKeyHash,stagedInvoiceObjectKeys);
+          if(reserved!=="claimed") {
+            const failure=reserved==="conflict"
+              ? error("STAGED_INVOICE_BOOKING_CONFLICT","A staged invoice is already reserved, consumed, or expired. Check the original booking before trying again.",409,id,headers)
+              : error("STAGED_INVOICE_BOOKING_REVIEW","Temporary invoice reservation could not be confirmed. Check the original booking key before retrying.",503,id,headers);
+            if(reserved==="conflict") await saveBookingResponse(409,await failure.clone().text());
+            return failure;
+          }
+        }
         const requestedProviderAccountId = typeof payload.provider_account_id === "string" && payload.provider_account_id.trim() ? payload.provider_account_id.trim() : null;
-        await env.DB.prepare("INSERT INTO shipments (id, order_id, invoice_reference, client_id, created_by_user_id, provider, provider_account_id, client_gst_number, client_pan_number, kyc_version, status, description, origin, destination, origin_address_json, destination_address_json, consignee, total_weight_kg, declared_value, pieces, edd, dimensions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'booked', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(shipmentId, resolvedOrderId, invoiceReference || null, clientId, auth.userId ?? `api:${clientId}`, provider, requestedProviderAccountId, shipmentGst, shipmentPan, kyc?.kyc_version ?? null, description, origin, destination, JSON.stringify(originAddress), JSON.stringify(destinationAddress), String(destinationAddress.name), weight, declaredValue, pieces, typeof payload.edd === "string" ? payload.edd : null, dimensionsJson).run();
-        await env.DB.prepare("INSERT INTO tracking_events (id, shipment_id, status, description, created_by_user_id, event_time, created_at) VALUES (?, ?, 'booked', 'Shipment created', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)").bind(crypto.randomUUID(), shipmentId, auth.userId ?? `api:${clientId}`).run();
-        const storedDocuments = await persistShipmentDocuments(env, clientId, shipmentId, payload.invoice_documents, auth.userId ?? `api:${clientId}`);
+        await env.DB.prepare("INSERT INTO shipments (id, order_id, invoice_reference, client_id, created_by_user_id, provider, provider_account_id, client_gst_number, client_pan_number, kyc_version, status, description, origin, destination, origin_address_json, destination_address_json, consignee, total_weight_kg, declared_value, pieces, edd, dimensions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(shipmentId, resolvedOrderId, invoiceReference || null, clientId, auth.userId ?? `api:${clientId}`, provider, requestedProviderAccountId, shipmentGst, shipmentPan, kyc?.kyc_version ?? null, managedStagedBooking ? "created" : "booked", description, origin, destination, JSON.stringify(originAddress), JSON.stringify(destinationAddress), String(destinationAddress.name), weight, declaredValue, pieces, typeof payload.edd === "string" ? payload.edd : null, dimensionsJson).run();
+        await env.DB.prepare("INSERT INTO tracking_events (id, shipment_id, status, description, created_by_user_id, event_time, created_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)").bind(crypto.randomUUID(), shipmentId,managedStagedBooking?"created":"booked",managedStagedBooking?"Invoice copy pending":"Shipment created", auth.userId ?? `api:${clientId}`).run();
+        const storageFailure = async () => {
+          await env.DB.prepare("UPDATE shipments SET status='exception',provider_sync_status='failed',updated_at=CURRENT_TIMESTAMP WHERE id=? AND client_id=?").bind(shipmentId,clientId).run();
+          const unresolved=managedStagedBooking && Boolean(await env.DB.prepare("SELECT object_key FROM staged_invoice_copy_reservations WHERE client_id=? AND shipment_id=? LIMIT 1").bind(clientId,shipmentId).first());
+          const failure=error("INVOICE_STORAGE_UNAVAILABLE",unresolved?"Invoice storage did not complete; no courier booking was submitted. A permanent copy requires review; do not retry with another booking key.":"Invoice storage did not complete; no courier booking was submitted. The temporary files remain available for a fresh booking attempt with a new booking key.",503,id,headers);
+          if(claimBooking) await saveBookingResponse(503,await failure.clone().text());
+          if(managedStagedBooking) await releaseManagedInvoiceClaims(env,clientId,shipmentId,managedBookingKeyHash);
+          return failure;
+        };
+        let storedDocuments:Awaited<ReturnType<typeof persistShipmentDocuments>>;
+        try {storedDocuments=await persistShipmentDocuments(env,clientId,shipmentId,payload.invoice_documents,auth.userId??`api:${clientId}`,managedStagedBooking);}
+        catch(cause) {if(!managedStagedBooking) throw cause;return storageFailure();}
         if (!storedDocuments.ok) {
           await env.DB.prepare("UPDATE shipments SET status = 'exception', provider_sync_status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(shipmentId, clientId).run();
           const failure = error("INVOICE_DOCUMENT_INVALID", storedDocuments.error, 400, id, headers);
           if (claimBooking) await saveBookingResponse(400, await failure.clone().text());
+          if(managedStagedBooking) await releaseManagedInvoiceClaims(env,clientId,shipmentId,managedBookingKeyHash);
           return failure;
         }
         if (provider === "delhivery" && payload.eway_document && typeof payload.eway_document === "object") {
           const ewayDocument = payload.eway_document as Record<string, unknown>;
-          const storedEway = await persistShipmentDocuments(env, clientId, shipmentId, [{
-            ...ewayDocument,
-            name: String(ewayDocument.name ?? "eway-bill"),
-          }], auth.userId ?? `api:${clientId}`);
+          let storedEway:Awaited<ReturnType<typeof persistShipmentDocuments>>;
+          try {storedEway=await persistShipmentDocuments(env,clientId,shipmentId,[{...ewayDocument,name:String(ewayDocument.name??"eway-bill")}],auth.userId??`api:${clientId}`,managedStagedBooking);}
+          catch(cause) {if(!managedStagedBooking) throw cause;return storageFailure();}
           if (!storedEway.ok) {
             await env.DB.prepare("UPDATE shipments SET status = 'exception', provider_sync_status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(shipmentId, clientId).run();
             const failure = error("EWAY_DOCUMENT_INVALID", "The E-Way Bill could not be saved before the Delhivery booking request", 400, id, headers);
             if (claimBooking) await saveBookingResponse(400, await failure.clone().text());
+          if(managedStagedBooking) await releaseManagedInvoiceClaims(env,clientId,shipmentId,managedBookingKeyHash);
             return failure;
           }
           delete payload.eway_document;
         }
-        if (stagedInvoiceObjectKeys.length) await Promise.all(stagedInvoiceObjectKeys.map((objectKey) => env.FILES.delete(objectKey).catch(() => undefined)));
         if (pricingQuote) await env.DB.prepare("INSERT INTO weight_reconciliations (id, client_id, shipment_id, declared_weight_kg, declared_volumetric_weight_kg, initial_billable_weight_kg, measured_weight_kg, billable_weight_kg, client_dispute_deadline_at, status) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, 'pending')").bind(crypto.randomUUID(), clientId, shipmentId, weight, bookedVolumetricWeight, pricingQuote.chargeable_weight_kg, pricingQuote.chargeable_weight_kg).run();
         if (pricingQuote) await env.DB.prepare("INSERT INTO pricing_shipment_snapshots (id, shipment_id, client_id, quote_id, version_id, account_scope, origin_zone, destination_zone, chargeable_weight_kg, client_breakdown_json, original_client_breakdown_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), shipmentId, clientId, pricingQuote.id, pricingQuote.version_id, pricingQuote.account_scope, pricingQuote.origin_zone, pricingQuote.destination_zone, pricingQuote.chargeable_weight_kg, pricingQuote.client_breakdown_json, pricingQuote.client_breakdown_json).run();
         const retryPayload = provider === "delhivery" ? providerRetryPayload(payload) : null;
@@ -6565,6 +6782,11 @@ const worker = {
           await env.DB.prepare("UPDATE shipments SET provider_booking_payload_json = ?, provider_retry_count = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?")
             .bind(JSON.stringify(retryPayload), shipmentId, clientId).run();
         }
+        if (managedStagedBooking) {
+          const started=await env.DB.prepare("UPDATE staged_invoice_booking_attempts SET carrier_started_at=? WHERE shipment_id=? AND client_id=? AND booking_key_hash=? AND carrier_started_at IS NULL AND pre_carrier_failed_at IS NULL").bind(Date.now(),shipmentId,clientId,managedBookingKeyHash).run();
+          if(!(started.meta?.changes??(started as {changes?:number}).changes)) return error("STAGED_INVOICE_BOOKING_REVIEW","The original booking could not be safely started. Contact support before retrying.",409,id,headers);
+        }
+        if (stagedInvoiceObjectKeys.length) await consumeStagedInvoiceObjects(env,clientId,stagedInvoiceObjectKeys,shipmentId);
         const providerStartedAt = Date.now();
         const providerResult = provider ? await safeProviderRequest(env, provider as CourierProvider, "shipments", { shipment_id: shipmentId, ...payload, fujiyama_handoff: waitForHandoff }, id, clientId, key) : { enabled: false, status: "not_requested" as const };
         console.log(JSON.stringify({ event: "shipment_booking_timing", request_id: id, shipment_id: shipmentId, provider: provider ?? "none", pricing_ms: pricingDurationMs, provider_ms: Date.now() - providerStartedAt, total_ms: Date.now() - bookingStartedAt, provider_result: providerResult.status }));
@@ -6667,7 +6889,7 @@ const worker = {
           return new Response(pendingResponse, { status: 202, headers: { ...headers, "content-type": "application/json" } });
         }
         if (reconciledProviderLr || reconciledProviderAwb || reconciledProviderReference) {
-          await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(?, provider_reference), provider_booking_id = COALESCE(?, provider_booking_id), provider_sync_status = 'confirmed', provider_retry_at = NULL, provider_booking_payload_json = NULL, provider_last_error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?")
+          await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(?, provider_reference), provider_booking_id = COALESCE(?, provider_booking_id), provider_sync_status = 'confirmed', status = CASE WHEN status='created' THEN 'booked' ELSE status END, provider_retry_at = NULL, provider_booking_payload_json = NULL, provider_last_error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?")
             .bind(reconciledProviderLr || null, reconciledProviderAwb || null, reconciledProviderLr || reconciledProviderAwb || null, reconciledProviderReference || reconciledProviderAwb || reconciledProviderLr || null, providerBookingId, shipmentId, clientId)
             .run();
         }
@@ -6737,6 +6959,7 @@ const worker = {
         const shipment = await env.DB.prepare("SELECT id, client_id, provider, provider_account_id, status, provider_reference, tracking_number, lr_number, master_awb, provider_booking_id, order_id, invoice_reference, description, origin, destination, origin_address_json, destination_address_json, consignee, total_weight_kg, declared_value, pieces, dimensions_json, edd, client_gst_number, client_pan_number, kyc_version, provider_booking_payload_json, provider_sync_status FROM shipments WHERE id = ? LIMIT 1").bind(shipmentRetry[1]).first<Record<string, unknown>>();
         if (!shipment || !canAccessClient(auth, String(shipment.client_id))) return error("NOT_FOUND", "Shipment not found", 404, id, headers);
         const shipmentClientId = String(shipment.client_id);
+        if(await env.DB.prepare("SELECT shipment_id FROM staged_invoice_booking_attempts WHERE shipment_id=? AND client_id=? LIMIT 1").bind(shipment.id,shipmentClientId).first()) return error("STAGED_INVOICE_BOOKING_REVIEW","This managed invoice booking must be reviewed before another carrier submission. Check the original booking and provider reference; do not retry it blindly.",409,id,headers);
         const retryCredit = await shipmentBookedOnCredit(env, shipmentClientId, String(shipment.id));
         if (retryCredit && !internalCreditBooking(auth)) return error("FORBIDDEN", "Only authorized internal staff may retry a credit booking", 403, id, headers);
 
@@ -8520,25 +8743,30 @@ const worker = {
       const providerWeightUpdate = route.match(/^\/weight-reconciliation\/([^/]+)\/provider-update$/);
       if (providerWeightUpdate && request.method === "POST") {
         if (!hasScope(auth, "weight.manage")) return error("FORBIDDEN", "Provider weight access required", 403, id, headers);
-        const reconciliation = await env.DB.prepare("SELECT id, client_id, shipment_id, declared_weight_kg FROM weight_reconciliations WHERE id = ? LIMIT 1").bind(providerWeightUpdate[1]).first<{ id: string; client_id: string; shipment_id: string; declared_weight_kg: number }>();
+        const reconciliation = await env.DB.prepare("SELECT id, client_id, shipment_id, declared_weight_kg, initial_billable_weight_kg, courier_billed_weight_kg FROM weight_reconciliations WHERE id = ? LIMIT 1").bind(providerWeightUpdate[1]).first<{ id: string; client_id: string; shipment_id: string; declared_weight_kg: number; initial_billable_weight_kg: number | null; courier_billed_weight_kg: number | null }>();
         if (!reconciliation || !canAccessClient(auth, reconciliation.client_id)) return error("NOT_FOUND", "Weight reconciliation not found", 404, id, headers);
-        const payload = await bodyJson(request); const measured = Number(payload.measured_weight_kg); const courierBilled = payload.courier_billed_weight_kg === undefined ? measured : Number(payload.courier_billed_weight_kg); const reason = typeof payload.reason === "string" ? payload.reason.trim() : "Courier weight update";
-        if (!Number.isFinite(measured) || measured <= 0 || !Number.isFinite(courierBilled) || courierBilled <= 0 || !reason) return error("VALIDATION_ERROR", "Measured and courier billed weights plus a reason are required", 400, id, headers);
+        const payload = await bodyJson(request); const measured = Number(payload.measured_weight_kg); const explicitBilled = payload.courier_billed_weight_kg === undefined ? null : Number(payload.courier_billed_weight_kg); const courierBilled = explicitBilled ?? reconciliation.courier_billed_weight_kg; const providerWeight = explicitBilled ?? Math.max(measured, Number(courierBilled ?? 0)); const reason = typeof payload.reason === "string" ? payload.reason.trim() : "Courier weight update";
+        if (!Number.isFinite(measured) || measured <= 0 || (explicitBilled !== null && (!Number.isFinite(explicitBilled) || explicitBilled <= 0)) || !reason) return error("VALIDATION_ERROR", "Measured and courier billed weights plus a reason are required", 400, id, headers);
         const providerStatus = payload.raise_provider_dispute === true ? "dispute_pending" : "received"; const actor = auth.userId ?? `api:${reconciliation.client_id}`;
-        const shipment = await env.DB.prepare("SELECT origin_address_json, destination_address_json, declared_value, provider_account_id, total_weight_kg, weight_override_kg, weight_source FROM shipments WHERE id = ? AND client_id = ? LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ origin_address_json: string; destination_address_json: string; declared_value: number; provider_account_id: string | null; total_weight_kg: number; weight_override_kg: number | null; weight_source: string | null }>();
+        const shipment = await env.DB.prepare("SELECT origin_address_json, destination_address_json, declared_value, provider_account_id, total_weight_kg, weight_override_kg, weight_source, status FROM shipments WHERE id = ? AND client_id = ? LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ origin_address_json: string; destination_address_json: string; declared_value: number; provider_account_id: string | null; total_weight_kg: number; weight_override_kg: number | null; weight_source: string | null; status: string }>();
         if (!shipment) return error("NOT_FOUND", "Shipment for this weight reconciliation was not found", 404, id, headers);
         const hasManualWeight = String(shipment.weight_source ?? "booking").toLowerCase() === "manual";
-        const effectiveWeightKg = hasManualWeight
-          ? effectiveShipmentWeightKg(Number(shipment.weight_override_kg ?? shipment.total_weight_kg ?? reconciliation.declared_weight_kg), null)
-          : effectiveShipmentWeightKg(Number(shipment.total_weight_kg ?? reconciliation.declared_weight_kg), courierBilled);
         let invoiceAdjustment = 0;
         let amendedInvoiceAmount: number | null = null;
         let repricedQuote: PricingQuoteRecord | null = null;
-        const currentBilling = await env.DB.prepare("SELECT id, amount, status FROM billing_records WHERE shipment_id = ? AND client_id = ? ORDER BY created_at ASC LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ id: string; amount: number; status: string }>();
-        const currentSnapshot = await env.DB.prepare("SELECT id, version_id, account_scope, client_breakdown_json, original_client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id = ? AND client_id = ? LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ id: string; version_id: string; account_scope: PricingAccount; client_breakdown_json: string; original_client_breakdown_json: string | null }>();
+        const currentBilling = await env.DB.prepare("SELECT id, amount, status, paid_at FROM billing_records WHERE shipment_id = ? AND client_id = ? ORDER BY created_at ASC LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ id: string; amount: number; status: string; paid_at: string | null }>();
+        const currentSnapshot = await env.DB.prepare("SELECT id, version_id, account_scope, client_breakdown_json, original_client_breakdown_json, chargeable_weight_kg FROM pricing_shipment_snapshots WHERE shipment_id = ? AND client_id = ? LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id).first<{ id: string; version_id: string; account_scope: PricingAccount; client_breakdown_json: string; original_client_breakdown_json: string | null; chargeable_weight_kg: number | null }>();
+        const bookedWeightKg=originalBookedWeightKg(reconciliation.initial_billable_weight_kg,currentSnapshot?.original_client_breakdown_json);
+        const effectiveWeightKg = hasManualWeight
+          ? effectiveShipmentWeightKg(Number(shipment.weight_override_kg ?? shipment.total_weight_kg ?? reconciliation.declared_weight_kg), null,bookedWeightKg)
+          : effectiveShipmentWeightKg(Number(shipment.total_weight_kg ?? reconciliation.declared_weight_kg), providerWeight,bookedWeightKg);
+        const historicalVersion = typeof currentSnapshot?.version_id === "string" && currentSnapshot.version_id.trim() ? currentSnapshot.version_id : null;
         const creditReweigh = isCreditSnapshot(currentSnapshot);
-        if (creditReweigh && currentBilling && currentBilling.status !== "pending") return error("FINANCE_RECONCILIATION_REQUIRED", "Finance must review weight changes to a credit invoice that is no longer pending.", 409, id, headers);
-        if (currentBilling && currentSnapshot) {
+        if (shipment.status === "cancelled" || (currentBilling && (currentBilling.status !== (creditReweigh ? "pending" : "paid") || (creditReweigh && currentBilling.paid_at)))) {
+          return error("FINANCE_RECONCILIATION_REQUIRED", "Finance must review weight changes to cancelled shipments or invoices whose settlement status is no longer eligible.", 409, id, headers);
+        }
+        let invoiceReviewRequired = Boolean(currentBilling && (!currentSnapshot || bookedWeightKg <= 0 || !historicalVersion));
+        if (currentBilling && currentSnapshot && bookedWeightKg > 0 && historicalVersion) {
           try {
             const originAddress = JSON.parse(shipment.origin_address_json) as Record<string, unknown>;
             const destinationAddress = JSON.parse(shipment.destination_address_json) as Record<string, unknown>;
@@ -8546,20 +8774,30 @@ const worker = {
             if (bookedPricing.lines?.some(line => line.code === "weight_reconciliation_credit")) {
               return error("CONFLICT", "This invoice has a settled weight credit. Ask Finance to review any further weight changes.", 409, id, headers);
             }
-            const carrierRisk = bookedPricing.client_risk_type ? bookedPricing.client_risk_type === "carrier" : bookedPricing.lines?.some(line => line.code === "carrier_risk");
-            repricedQuote = await createShipmentPricingQuote(env, reconciliation.client_id, { risk_type: carrierRisk ? "carrier" : "owner", payment_mode: bookedPricing.client_payment_mode ?? (bookedPricing.client_cod_or_to_pay ? "cod" : undefined), appointment_delivery: bookedPricing.client_appointment_delivery === true, csd_army_mall: bookedPricing.client_csd_army_mall === true, delivery_service: bookedPricing.client_delivery_service, origin_address: originAddress, destination_address: destinationAddress, total_weight_kg: effectiveWeightKg, declared_value: Number(shipment.declared_value ?? 0), account_code: currentSnapshot.account_scope, provider_account_id: shipment.provider_account_id ?? undefined }, `weight-reconciliation:${reconciliation.id}`, currentSnapshot.version_id, bookedPricing.oda === true, { usePublishedFallback: bookedPricing.published_pricing_matrix_fallback === true, odaMinimum: bookedPricing.oda_policy_minimum, standardFloorIncludesFuel: bookedPricing.standard_freight_floor_includes_fuel, bookedVolumetricWeightKg: bookedPricing.billing_weight_basis === "actual_or_volumetric" && Number.isFinite(bookedPricing.volumetric_weight_kg) ? bookedPricing.volumetric_weight_kg : undefined, bookedDivisor: bookedPricing.volumetric_divisor, coloaderPickup: bookedPricing.client_coloader_pickup, pickupOda: bookedPricing.client_pickup_oda, destinationOda: bookedPricing.client_destination_oda });
-            if (creditReweigh) repricedQuote = { ...repricedQuote, client_breakdown_json: JSON.stringify({ ...JSON.parse(repricedQuote.client_breakdown_json), billing_settlement_mode: "credit" }) };
-            const recalculatedAmount = Number((JSON.parse(repricedQuote.client_breakdown_json) as { total?: number }).total ?? 0);
-            const currentAmount = Number(currentBilling.amount ?? 0);
-            amendedInvoiceAmount = Math.max(currentAmount, recalculatedAmount);
-            invoiceAdjustment = Math.max(Math.round((amendedInvoiceAmount - currentAmount) * 100) / 100, 0);
+            // An unchanged or lower real weight must never trigger historical
+            // repricing under a different tariff or generate a new debit.
+            if (effectiveWeightKg > Math.max(bookedWeightKg, Number(currentSnapshot.chargeable_weight_kg ?? 0)) + 1e-9) {
+              // Do not erase an operator-reviewed component override or debit
+              // a wallet without an original, client-scoped posted booking debit.
+              const manualPrice = await env.DB.prepare("SELECT id FROM pricing_overrides WHERE shipment_id = ? AND client_id = ? AND billing_id = ? AND component_code <> 'weight_reconciliation_debit' LIMIT 1").bind(reconciliation.shipment_id, reconciliation.client_id, currentBilling.id).first();
+              const walletProof = creditReweigh || Boolean(await env.DB.prepare("SELECT id FROM wallet_transactions WHERE client_id = ? AND reference = ? AND lower(COALESCE(type,'')) IN ('debit','charge','withdrawal') AND status IN ('posted','approved') AND amount > 0 LIMIT 1").bind(reconciliation.client_id, `SHIPMENT-${reconciliation.shipment_id}`).first());
+              if (manualPrice || !walletProof) throw new Error("FINANCE_RECONCILIATION_REQUIRED");
+              const carrierRisk = bookedPricing.client_risk_type ? bookedPricing.client_risk_type === "carrier" : bookedPricing.lines?.some(line => line.code === "carrier_risk");
+              repricedQuote = await createShipmentPricingQuote(env, reconciliation.client_id, { risk_type: carrierRisk ? "carrier" : "owner", payment_mode: bookedPricing.client_payment_mode ?? (bookedPricing.client_cod_or_to_pay ? "cod" : undefined), appointment_delivery: bookedPricing.client_appointment_delivery === true, csd_army_mall: bookedPricing.client_csd_army_mall === true, delivery_service: bookedPricing.client_delivery_service, origin_address: originAddress, destination_address: destinationAddress, total_weight_kg: effectiveWeightKg, declared_value: Number(shipment.declared_value ?? 0), account_code: currentSnapshot.account_scope, provider_account_id: shipment.provider_account_id ?? undefined }, `weight-reconciliation:${reconciliation.id}`, historicalVersion, bookedPricing.oda === true, { usePublishedFallback: bookedPricing.published_pricing_matrix_fallback === true, odaMinimum: bookedPricing.oda_policy_minimum, standardFloorIncludesFuel: bookedPricing.standard_freight_floor_includes_fuel, bookedVolumetricWeightKg: bookedPricing.billing_weight_basis === "actual_or_volumetric" && Number.isFinite(bookedPricing.volumetric_weight_kg) ? bookedPricing.volumetric_weight_kg : undefined, bookedDivisor: bookedPricing.volumetric_divisor, coloaderPickup: bookedPricing.client_coloader_pickup, pickupOda: bookedPricing.client_pickup_oda, destinationOda: bookedPricing.client_destination_oda });
+              if (creditReweigh) repricedQuote = { ...repricedQuote, client_breakdown_json: JSON.stringify({ ...JSON.parse(repricedQuote.client_breakdown_json), billing_settlement_mode: "credit" }) };
+              const recalculatedAmount = Number((JSON.parse(repricedQuote.client_breakdown_json) as { total?: number }).total ?? 0);
+              const currentAmount = Number(currentBilling.amount ?? 0);
+              amendedInvoiceAmount = Math.max(currentAmount, recalculatedAmount);
+              invoiceAdjustment = Math.max(Math.round((amendedInvoiceAmount - currentAmount) * 100) / 100, 0);
+            }
           } catch {
             repricedQuote = null;
+            invoiceReviewRequired = true;
           }
         }
         const weightDebitTransactionId = invoiceAdjustment > 0 && !creditReweigh ? crypto.randomUUID() : null;
         const statements = [
-          env.DB.prepare("UPDATE weight_reconciliations SET measured_weight_kg = ?, courier_billed_weight_kg = ?, billable_weight_kg = ?, provider_weight_received_at = CURRENT_TIMESTAMP, client_dispute_deadline_at = COALESCE(client_dispute_deadline_at, datetime(CURRENT_TIMESTAMP, '+24 hours')), provider_dispute_status = CASE WHEN provider_dispute_status IN ('dispute_pending', 'recovered') THEN provider_dispute_status ELSE ? END, status = CASE WHEN status = 'resolved' THEN status ELSE 'measured' END, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(measured, courierBilled, effectiveWeightKg, providerStatus, reconciliation.id),
+          env.DB.prepare("UPDATE weight_reconciliations SET measured_weight_kg = ?, courier_billed_weight_kg = COALESCE(?, courier_billed_weight_kg), billable_weight_kg = ?, provider_weight_received_at = CURRENT_TIMESTAMP, client_dispute_deadline_at = COALESCE(client_dispute_deadline_at, datetime(CURRENT_TIMESTAMP, '+24 hours')), provider_dispute_status = CASE WHEN provider_dispute_status IN ('dispute_pending', 'recovered') THEN provider_dispute_status ELSE ? END, status = CASE WHEN status = 'resolved' THEN status ELSE 'measured' END, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(measured, explicitBilled, effectiveWeightKg, providerStatus, reconciliation.id),
           env.DB.prepare("UPDATE shipments SET weight_override_kg = ?, weight_source = 'reconciled', weight_updated_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND COALESCE(weight_source, 'booking') <> 'manual'").bind(effectiveWeightKg, reconciliation.shipment_id, reconciliation.client_id),
         ];
         if (invoiceAdjustment > 0 && currentBilling && currentSnapshot && repricedQuote && amendedInvoiceAmount !== null) {
@@ -8567,8 +8805,9 @@ const worker = {
             env.DB.prepare(`INSERT INTO billing_amendments (id, billing_id, shipment_id, client_id, amendment_type, previous_amount, new_amount, reason, weight_received_at, ticket_deadline_at, actor_user_id)
               VALUES (?, ?, ?, ?, 'courier_weight_debit', (SELECT b.amount FROM billing_records b
                 JOIN pricing_shipment_snapshots p ON p.id = ? AND p.client_id = b.client_id AND p.shipment_id = b.shipment_id
-                WHERE b.id = ? AND b.amount = ? AND b.status = ? AND p.client_breakdown_json = ?), ?, ?, CURRENT_TIMESTAMP, datetime(CURRENT_TIMESTAMP, '+24 hours'), ?)`)
-              .bind(crypto.randomUUID(), currentBilling.id, reconciliation.shipment_id, reconciliation.client_id, currentSnapshot.id, currentBilling.id, currentBilling.amount, currentBilling.status, currentSnapshot.client_breakdown_json, amendedInvoiceAmount, reason, actor),
+                JOIN shipments s ON s.id=b.shipment_id AND s.client_id=b.client_id
+                WHERE b.id = ? AND b.amount = ? AND b.status = ? AND b.paid_at IS ? AND COALESCE(s.status,'') <> 'cancelled' AND p.client_breakdown_json = ?), ?, ?, CURRENT_TIMESTAMP, datetime(CURRENT_TIMESTAMP, '+24 hours'), ?)`)
+              .bind(crypto.randomUUID(), currentBilling.id, reconciliation.shipment_id, reconciliation.client_id, currentSnapshot.id, currentBilling.id, currentBilling.amount, currentBilling.status, currentBilling.paid_at, currentSnapshot.client_breakdown_json, amendedInvoiceAmount, reason, actor),
             env.DB.prepare("UPDATE billing_records SET amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(amendedInvoiceAmount, currentBilling.id),
             env.DB.prepare("UPDATE pricing_shipment_snapshots SET client_breakdown_json = ?, chargeable_weight_kg = ? WHERE id = ?").bind(repricedQuote.client_breakdown_json, repricedQuote.chargeable_weight_kg, currentSnapshot.id),
             env.DB.prepare("DELETE FROM billing_line_items WHERE billing_id = ?").bind(currentBilling.id),
@@ -8591,8 +8830,8 @@ const worker = {
         } finally {
           if (repricedQuote) await env.DB.prepare("DELETE FROM pricing_quotes WHERE id = ?").bind(repricedQuote.id).run();
         }
-        await audit(env, ctx, auth, id, "provider_weight.updated", "weight_reconciliation", reconciliation.id, { client_id: reconciliation.client_id, shipment_id: reconciliation.shipment_id, measured_weight_kg: measured, courier_billed_weight_kg: courierBilled, provider_dispute_status: providerStatus, reason, actor_user_id: actor });
-        return json({ ok: true, data: { reconciliation_id: reconciliation.id, shipment_id: reconciliation.shipment_id, measured_weight_kg: measured, courier_billed_weight_kg: courierBilled, billable_weight_kg: effectiveWeightKg, provider_weight_received_at: new Date().toISOString(), client_dispute_deadline_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), provider_dispute_status: providerStatus, invoice_adjustment_amount: invoiceAdjustment, invoice_amount: amendedInvoiceAmount, status: "measured" } }, 200, headers);
+        await audit(env, ctx, auth, id, "provider_weight.updated", "weight_reconciliation", reconciliation.id, { client_id: reconciliation.client_id, shipment_id: reconciliation.shipment_id, measured_weight_kg: measured, courier_billed_weight_kg: courierBilled, provider_dispute_status: providerStatus, reason, actor_user_id: actor, invoice_review_required: invoiceReviewRequired });
+        return json({ ok: true, data: { reconciliation_id: reconciliation.id, shipment_id: reconciliation.shipment_id, measured_weight_kg: measured, courier_billed_weight_kg: courierBilled, billable_weight_kg: effectiveWeightKg, provider_weight_received_at: new Date().toISOString(), client_dispute_deadline_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), provider_dispute_status: providerStatus, invoice_adjustment_amount: invoiceAdjustment, invoice_review_required: invoiceReviewRequired, invoice_amount: amendedInvoiceAmount, status: "measured" } }, 200, headers);
       }
       if (weightResolution && request.method === "POST") {
         if (!hasScope(auth, "weight_dispute.resolve")) return error("FORBIDDEN", "Weight resolution permission required", 403, id, headers);
@@ -10005,6 +10244,7 @@ const worker = {
       console.error("Scheduled shipment maintenance failed", cause);
       throw cause;
     }));
+    if(env.STAGED_INVOICE_CLEANUP_ENABLED==="true") ctx.waitUntil(observeScheduledJob(env.DB,"staged_invoice_cleanup",controller.scheduledTime,()=>cleanupExpiredInvoiceStages(env)).catch(()=>{console.error("Temporary invoice cleanup failed; ledger retained");throw new Error("STAGED_INVOICE_CLEANUP_FAILED");}));
     ctx.waitUntil(observeScheduledJob(env.DB, "report_email_dispatch", controller.scheduledTime, () => runReportEmailSchedules(env, controller.scheduledTime)).catch(() => { console.error("Scheduled report email dispatcher failed; inspect the occurrence ledger"); throw new Error("REPORT_EMAIL_DISPATCH_FAILED"); }));
   },
 };

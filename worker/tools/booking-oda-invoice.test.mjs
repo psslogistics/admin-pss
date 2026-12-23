@@ -29,6 +29,7 @@ let providerShipmentCalls = 0;
 const getProviderShipmentCalls = () => providerShipmentCalls;
 safeProviderRequest = async (env, _provider, action, payload) => {
   if (action === "shipments") providerShipmentCalls++;
+  if (action === "shipments" && payload.test_scenario==="managed_ambiguous_carrier") throw Error("synthetic carrier outcome unknown");
   const result=providerTestDouble(action,payload);
   if (action==="shipments" && result?.status==="accepted" && result.lr_number && payload.shipment_id) {
     const current=await env.DB.prepare("SELECT status FROM shipments WHERE id=?").bind(payload.shipment_id).first();
@@ -40,11 +41,11 @@ safeProviderRequest = async (env, _provider, action, payload) => {
 loadBookingKyc = async () => ({ available: true, profile: { status: "approved", gst_number: "MOCK-GSTIN", pan_number: "MOCK-PAN", aadhaar_number: "MOCK-AADHAAR" } });
 `;
 const bundled = await build({
-  stdin: { contents: await readFile(source, "utf8") + adapters + "\nexport { createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls };",
+  stdin: { contents: await readFile(source, "utf8") + adapters + "\nexport { createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls, persistProviderWeight, cleanupExpiredInvoiceStages, retryPendingDelhiveryBookings };",
     resolveDir: fileURLToPath(new URL(".", source)), loader: "ts" },
   write: false, bundle: true, platform: "node", format: "esm",
 });
-const { default: worker, createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls } = await import(
+const { default: worker, createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls, persistProviderWeight, cleanupExpiredInvoiceStages, retryPendingDelhiveryBookings } = await import(
   "data:text/javascript;base64," + Buffer.from(bundled.outputFiles[0].contents).toString("base64")
 );
 // Standalone Worker CI has no sibling Client checkout. Full local pilot still requires it.
@@ -150,6 +151,8 @@ for (const field of ["id","quote_id","version_id","original_client_breakdown_jso
   sql.exec("ALTER TABLE pricing_shipment_snapshots ADD COLUMN " + field);
 }
 sql.exec(await readFile(new URL("../migrations/202612220003_credit_invoice_receipts.sql",import.meta.url),"utf8"));
+sql.exec(await readFile(new URL("../migrations/202612230002_staged_invoice_uploads.sql",import.meta.url),"utf8"));
+sql.exec(await readFile(new URL("../migrations/202612230003_staged_invoice_booking_reservations.sql",import.meta.url),"utf8"));
 let receiptEnabled = false;
 const { createHash } = await import("node:crypto");
 const key = crypto.randomUUID();
@@ -164,11 +167,31 @@ async function request(path, body, authorized = true, credential = key, method =
     method,
     headers: { ...(authorized ? { Authorization: credential === "panel-fixture" ? "Bearer synthetic-panel-user" : credential === "employee-fixture" ? "Bearer synthetic-employee-user" : credential === "master-fixture" ? "Bearer synthetic-master-user" : credential === "finance-fixture" ? "Bearer synthetic-finance-user" : credential === "other-finance-fixture" ? "Bearer synthetic-other-finance-user" : "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": body?.order_id ?? "mock" },
     body: body ? JSON.stringify(body) : undefined,
-  }), { DB, CREDIT_RECEIPT_RECONCILIATION_ENABLED: receiptEnabled ? "true" : undefined, FILES: { put: async (k,v) => objects.set(k,v), delete: async k => objects.delete(k), get: async k => objects.has(k)?{arrayBuffer:async()=>new Uint8Array(objects.get(k)).buffer}:null } }, { waitUntil: promise => pending.push(promise) });
+  }), { DB, CREDIT_RECEIPT_RECONCILIATION_ENABLED: receiptEnabled ? "true" : undefined, FILES: fixtureFiles }, { waitUntil: promise => pending.push(promise) });
   await Promise.all(pending);
   return { status: response.status, body: await response.json() };
 }
 const objects = new Map();
+const objectMetadata=new Map();
+let stagedPuts=0, ambiguousPut=false, failDelete=false, failPermanent=false, ambiguousPermanentAfter=-1, failPermanentDelete=false;
+let deferStagePut=null, deferPermanentPut=null;
+const fixtureFiles={
+  put:async(k,v,options)=>{
+    const managed=k.includes("/v2/");
+    if(managed&&deferStagePut){const gate=deferStagePut;deferStagePut=null;await gate();}
+    if(managed&&options?.onlyIf?.etagDoesNotMatch==="*"&&objects.has(k)) return null;
+    if(!managed&&deferPermanentPut){const gate=deferPermanentPut;deferPermanentPut=null;await gate();}
+    if(!managed&&failPermanent){failPermanent=false;throw Error("synthetic permanent write failure");}
+    objects.set(k,v);objectMetadata.set(k,options?.customMetadata??{});
+    if(!managed&&ambiguousPermanentAfter===0){ambiguousPermanentAfter=-1;throw Error("synthetic permanent commit response lost");}
+    if(!managed&&ambiguousPermanentAfter>0)ambiguousPermanentAfter--;
+    if(managed){stagedPuts++;if(ambiguousPut){ambiguousPut=false;throw Error("synthetic response lost after successful R2 commit");}}
+    return {size:v.byteLength,customMetadata:objectMetadata.get(k)};
+  },
+  head:async k=>objects.has(k)?{size:objects.get(k).byteLength,customMetadata:objectMetadata.get(k)}:null,
+  delete:async k=>{if(failPermanentDelete&&k.startsWith("clients/")){failPermanentDelete=false;throw Error("synthetic permanent cleanup failure");}if(failDelete&&k.includes("/v2/")){failDelete=false;throw Error("synthetic delete failure");}objects.delete(k);objectMetadata.delete(k);},
+  get:async k=>objects.has(k)?{arrayBuffer:async()=>new Uint8Array(objects.get(k)).buffer,customMetadata:objectMetadata.get(k)}:null,
+};
 const address = { name: "Mock", line: "Mock", city: "Delhi", state: "Delhi", phone: "0000000000", pincode: "000000" };
 const payload = { origin_address: address, destination_address: address, total_weight_kg: 10, risk_type: "carrier",
   declared_value: 1000, dimensions: packages.dimensions };
@@ -230,7 +253,7 @@ for (const oda of [true, false]) {
   for (const text of ["36 kg charged","3 boxes","MOCK-GSTIN", oda ? "750.00" : "77.40"]) assert.ok(markup.includes(text), text);
   if (!workerOnly) {
     const pdf = createInvoicePdf(record).doc.output();
-    for (const text of ["MOCK-GSTIN", oda ? "1,392.40" : "507.40", oda ? "212.40" : "77.40", "50 x 40 x 30", "Chargeable weight: 36 kg", "Forty Paise"]) assert.ok(pdf.includes(text), text);
+    for (const text of ["MOCK-GSTIN", oda ? "1,392.40" : "507.40", oda ? "212.40" : "77.40", "50 x 40 x 30", "Recorded chargeable weight: 36 kg", "Forty Paise"]) assert.ok(pdf.includes(text), text);
     assert.ok(!pdf.includes("(Round off)"));
     const explicitSplit = createInvoicePdf({ ...record, seller_gstin: "MOCK-SUPPLIER", amount: 118,
       line_items: [{ code: "freight", label: "Freight", amount: 100 }, { code: "cgst", label: "CGST", amount: 9 }, { code: "sgst", label: "SGST", amount: 9 }] }).doc.output();
@@ -245,6 +268,11 @@ for (const oda of [true, false]) {
   assert.equal(adjusted.status, 200, JSON.stringify(adjusted.body));
   const updated = (await request("billing")).body.data.find(r => r.id === record.id);
   assert.equal(updated.chargeable_weight_kg, 60);
+  if (!workerOnly) {
+    const repricedPdf = createInvoicePdf(updated).doc.output();
+    assert.ok(repricedPdf.includes("Recorded chargeable weight: 60 kg"), "the current invoice must show the recorded revised billable weight");
+    assert.ok(!repricedPdf.includes("Recorded chargeable weight: 36 kg"), "do not label old booked weight as current");
+  }
   assert.equal(updated.pricing.oda, oda);
   assert.equal(updated.line_items.find(l => l.code === "carrier_risk").amount, 80);
   assert.equal(updated.amount, oda ? 1544.62 : 659.62);
@@ -533,12 +561,23 @@ for (const [providerAccount, divisor] of [["fixture-six",4500],["fixture-ten",28
     assert.equal(reported.original_client_breakdown_json,undefined);
     assert.equal(sql.prepare("SELECT declared_volumetric_weight_kg FROM weight_reconciliations WHERE shipment_id=?").get(booked.body.data.id).declared_volumetric_weight_kg,suppliedWeight);
 
+    if(mode==="small"){
+      const recon=sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(booked.body.data.id);
+      const verified=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:4,courier_billed_weight_kg:4,reason:"Lighter carrier report for contracted 20kg"},true,operatorKey);
+      assert.equal(verified.status,200,JSON.stringify(verified.body));
+      assert.equal(verified.body.data.billable_weight_kg,20);
+      assert.equal(verified.body.data.invoice_adjustment_amount,0);
+      assert.equal(sql.prepare("SELECT weight_override_kg FROM shipments WHERE id=?").get(booked.body.data.id).weight_override_kg,20);
+      assert.equal(sql.prepare("SELECT chargeable_weight_kg FROM pricing_shipment_snapshots WHERE shipment_id=?").get(booked.body.data.id).chargeable_weight_kg,20);
+    }
     if (mode==="volume-wins" && (providerAccount==="fixture-six" || providerAccount==="fixture-ten" || providerAccount==="fixture-books")) {
       const recon=sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(booked.body.data.id);
       const adjusted=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:40,reason:"Synthetic volumetric reweigh"},true,operatorKey);
       assert.equal(adjusted.status,200,JSON.stringify(adjusted.body));
       const invoice=(await request("billing")).body.data.find(row=>row.shipment_id===booked.body.data.id);
       assert.equal(invoice.amount,quote.body.data.total);
+      assert.ok(Math.abs(adjusted.body.data.billable_weight_kg-quote.body.data.chargeableWeightKg)<1e-9);
+      assert.ok(Math.abs(sql.prepare("SELECT weight_override_kg FROM shipments WHERE id=?").get(booked.body.data.id).weight_override_kg-quote.body.data.chargeableWeightKg)<1e-9);
     }
   }
 }
@@ -637,6 +676,16 @@ console.log("Verified signed-in B2B rate/booking parity across named, scoped, an
   const override=await request("pricing/overrides",{shipment_id:masterShipment,component_code:"freight",new_amount:previousFreight+25,reason:"Synthetic credit invoice override",order_id:"credit-override-1"},true,"master-fixture");
   assert.equal(override.status,200,JSON.stringify(override.body));assert.ok(invoiceFor(masterShipment).amount>previousTotal,JSON.stringify({previousTotal,previousFreight,subtotal:snapshot.subtotal,gst:snapshot.gst,newAmount:invoiceFor(masterShipment).amount,result:override.body}));
   assert.equal(sumItems(masterShipment),invoiceFor(masterShipment).amount);assert.equal(ledgerCount(),ledgerBefore);
+  const overriddenAmount=invoiceFor(masterShipment).amount;
+  const overriddenBreakdown=sql.prepare("SELECT client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id=?").get(masterShipment).client_breakdown_json;
+  const overriddenRecon=sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(masterShipment);
+  const overriddenWeight=await request("weight-reconciliation/"+overriddenRecon.id+"/provider-update",{measured_weight_kg:1000,courier_billed_weight_kg:1000,reason:"Weight report after manual component override"},true,operatorKey);
+  assert.equal(overriddenWeight.status,200,JSON.stringify(overriddenWeight.body));
+  assert.equal(overriddenWeight.body.data.invoice_adjustment_amount,0);
+  assert.equal(overriddenWeight.body.data.invoice_review_required,true);
+  assert.equal(invoiceFor(masterShipment).amount,overriddenAmount);
+  assert.equal(sql.prepare("SELECT client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id=?").get(masterShipment).client_breakdown_json,overriddenBreakdown);
+  assert.equal(ledgerCount(),ledgerBefore);
   const blockedVoid=await request("billing/"+invoiceFor(masterShipment).id,{status:"void"},true,"master-fixture","PATCH");
   assert.equal(blockedVoid.status,409,JSON.stringify(blockedVoid.body));
   assert.equal(invoiceFor(masterShipment).status,"pending");
@@ -853,4 +902,349 @@ console.log("Atomic wallet rollback and deferred booking recovery passed.");
   assert.equal(sql.prepare("SELECT status,paid_at FROM billing_records WHERE id='manual-invoice-qa'").get().status,"approved");
   assert.equal(sql.prepare("SELECT paid_at FROM billing_records WHERE id='manual-invoice-qa'").get().paid_at,null);
   console.log("Finance status transitions protect settled invoices and ledger while retaining manual adjustment approvals.");
+}
+
+// Small/unpriced shipments have no evidence of a 20kg tariff. Exercise the
+// real provider tracking persistence path using only the synthetic local DB.
+{
+ const before=walletBalance();
+ sql.prepare("INSERT INTO shipments(id,client_id,provider,total_weight_kg,weight_source) VALUES ('small-unpriced-b2c','mock','trackon',3,'booking')").run();
+ assert.equal(await persistProviderWeight({DB},"small-unpriced-b2c","mock",{measuredKg:3,chargeableKg:3}),true);
+ assert.equal(sql.prepare("SELECT weight_override_kg FROM shipments WHERE id='small-unpriced-b2c'").get().weight_override_kg,3);
+ assert.equal(await persistProviderWeight({DB},"small-unpriced-b2c","unassigned-client",{measuredKg:50,chargeableKg:50}),false);
+ assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM billing_records WHERE shipment_id='small-unpriced-b2c'").get().n,0);
+ assert.equal(walletBalance(),before);
+ // Immutable scoped tariff minimum below 20 with a rate high enough to
+ // distinguish an erroneous 20kg charge even after freight-floor adjustment.
+ sql.exec("INSERT INTO pricing_charge_rules VALUES ('mock','manual_client_charge:PSS%20CUSTOM%20B2BC:minimum_weight','Reviewed minimum','fixed',1,'freight',NULL,NULL,0,NULL,NULL,0)");
+ sql.exec("INSERT INTO pricing_rate_matrix VALUES ('mock','pss custom b2bc','N1','N1',100)");
+ const dims=[{length:10,width:10,height:10,quantity:1}];
+ const quote=await panelRequest("pricing/quotes",{...scopedBase,provider_account_id:"fixture-custom",actual_weight_kg:3,volumetric_weight_kg:0,dimensions:dims});
+ assert.equal(quote.status,200,JSON.stringify(quote.body));
+ assert.equal(quote.body.data.chargeableWeightKg,3);
+ const booked=await panelRequest("shipments",{...coloaderBooking,provider_account_id:"fixture-custom",warehouse_id:undefined,
+   order_id:"tiny-quoted-shipment",invoice_reference:"tiny-quoted-shipment",total_weight_kg:3,pieces:1,dimensions:dims,
+   length:undefined,width:undefined,height:undefined,volumetric_weight_kg:0,pricing_quote_id:quote.body.data.quote_id});
+ assert.equal(booked.status,201,JSON.stringify(booked.body));
+ const ship=booked.body.data.id;
+ const recon=sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(ship);
+ const billed=sql.prepare("SELECT id,amount FROM billing_records WHERE shipment_id=?").get(ship);
+ const balance=walletBalance();
+ const prior=sql.prepare("SELECT original_client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id=?").get(ship).original_client_breakdown_json;
+ const unchanged=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:3,courier_billed_weight_kg:3,reason:"Confirmed 3kg"},true,operatorKey);
+ assert.equal(unchanged.status,200,JSON.stringify(unchanged.body));
+ assert.equal(unchanged.body.data.billable_weight_kg,3);
+ assert.equal(unchanged.body.data.invoice_adjustment_amount,0);
+ assert.equal(walletBalance(),balance);
+ assert.equal(sql.prepare("SELECT amount FROM billing_records WHERE id=?").get(billed.id).amount,billed.amount);
+ const increased=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:8,courier_billed_weight_kg:8,reason:"Confirmed 8kg"},true,operatorKey);
+ assert.equal(increased.status,200,JSON.stringify(increased.body));
+ assert.equal(increased.body.data.billable_weight_kg,8);
+ assert.ok(increased.body.data.invoice_adjustment_amount>0);
+ assert.equal(sql.prepare("SELECT chargeable_weight_kg FROM pricing_shipment_snapshots WHERE shipment_id=?").get(ship).chargeable_weight_kg,8);
+ assert.equal(sql.prepare("SELECT original_client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id=?").get(ship).original_client_breakdown_json,prior);
+ const updatedBalance=walletBalance();
+ await persistProviderWeight({DB},ship,"mock",{measuredKg:4,chargeableKg:null});
+ assert.equal(sql.prepare("SELECT weight_override_kg FROM shipments WHERE id=?").get(ship).weight_override_kg,8);
+ assert.equal(sql.prepare("SELECT courier_billed_weight_kg FROM weight_reconciliations WHERE id=?").get(recon.id).courier_billed_weight_kg,8);
+ assert.equal(walletBalance(),updatedBalance);
+ // A later carrier poll must keep the manually corrected shipment override
+ // and provenance intact, while recording the explicit measured/billed facts.
+ sql.prepare("UPDATE shipments SET weight_source='manual',weight_override_kg=9 WHERE id=?").run(ship);
+ await persistProviderWeight({DB},ship,"mock",{measuredKg:11,chargeableKg:11});
+ assert.deepEqual({...sql.prepare("SELECT weight_source,weight_override_kg FROM shipments WHERE id=?").get(ship)},{weight_source:"manual",weight_override_kg:9});
+ assert.equal(sql.prepare("SELECT billable_weight_kg FROM weight_reconciliations WHERE id=?").get(recon.id).billable_weight_kg,9);
+ assert.equal(sql.prepare("SELECT courier_billed_weight_kg FROM weight_reconciliations WHERE id=?").get(recon.id).courier_billed_weight_kg,11);
+ assert.equal(walletBalance(),updatedBalance);
+ sql.prepare("UPDATE shipments SET weight_source='reconciled' WHERE id=?").run(ship);
+ // A 3kg Employee credit booking reweigh is invoice-only, even after a
+ // real weight increase. The wallet must not be charged.
+ const staffQuote=await request("pricing/quotes",{...scopedBase,provider_account_id:"fixture-custom",actual_weight_kg:3,volumetric_weight_kg:0,dimensions:dims},true,"master-fixture");
+ assert.equal(staffQuote.status,200,JSON.stringify(staffQuote.body));
+ const staffBooked=await request("shipments",{...coloaderBooking,provider_account_id:"fixture-custom",warehouse_id:undefined,
+   order_id:"tiny-credit-shipment",invoice_reference:"tiny-credit-shipment",total_weight_kg:3,pieces:1,dimensions:dims,
+   length:undefined,width:undefined,height:undefined,volumetric_weight_kg:0,pricing_quote_id:staffQuote.body.data.quote_id},true,"master-fixture");
+ assert.equal(staffBooked.status,201,JSON.stringify(staffBooked.body));
+ const creditShip=staffBooked.body.data.id;
+ const creditRecon=sql.prepare("SELECT id FROM weight_reconciliations WHERE shipment_id=?").get(creditShip);
+ const creditBill=sql.prepare("SELECT amount,status FROM billing_records WHERE shipment_id=?").get(creditShip);
+ assert.equal(creditBill.status,"pending");
+ assert.equal(walletBalance(),updatedBalance);
+ const staffSame=await request("weight-reconciliation/"+creditRecon.id+"/provider-update",{measured_weight_kg:3,courier_billed_weight_kg:3,reason:"Credit confirmed 3kg"},true,operatorKey);
+ assert.equal(staffSame.status,200,JSON.stringify(staffSame.body));
+ assert.equal(staffSame.body.data.billable_weight_kg,3);assert.equal(staffSame.body.data.invoice_adjustment_amount,0);
+ const staffMore=await request("weight-reconciliation/"+creditRecon.id+"/provider-update",{measured_weight_kg:9,courier_billed_weight_kg:9,reason:"Credit confirmed 9kg"},true,operatorKey);
+ assert.equal(staffMore.status,200,JSON.stringify(staffMore.body));assert.ok(staffMore.body.data.invoice_adjustment_amount>0);
+ assert.equal(sql.prepare("SELECT chargeable_weight_kg FROM pricing_shipment_snapshots WHERE shipment_id=?").get(creditShip).chargeable_weight_kg,9);
+ assert.equal(sql.prepare("SELECT status FROM billing_records WHERE shipment_id=?").get(creditShip).status,"pending");
+ assert.equal(walletBalance(),updatedBalance);
+ // A missing historical tariff must not silently reprice using a default
+ // (even when a valid original weight is available).
+ // A late provider report cannot amend a voided wallet invoice or debit a
+ // wallet after the carrier cancellation/Finance void state has been recorded.
+ const invoiceBeforeVoid=sql.prepare("SELECT amount FROM billing_records WHERE shipment_id=?").get(ship).amount;
+ const lineCount=sql.prepare("SELECT COUNT(*) AS n FROM billing_line_items WHERE shipment_id=?").get(ship).n;
+ sql.prepare("UPDATE shipments SET status='cancelled' WHERE id=?").run(ship);
+ sql.prepare("UPDATE billing_records SET status='void' WHERE shipment_id=?").run(ship);
+ const lateVoid=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:50,courier_billed_weight_kg:50,reason:"Late carrier weight after cancellation"},true,operatorKey);
+ assert.equal(lateVoid.status,409,JSON.stringify(lateVoid.body));
+ assert.equal(sql.prepare("SELECT amount FROM billing_records WHERE shipment_id=?").get(ship).amount,invoiceBeforeVoid);
+ assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM billing_line_items WHERE shipment_id=?").get(ship).n,lineCount);
+ assert.equal(walletBalance(),updatedBalance);
+ // Test both guards independently: a void invoice can exist on a non-cancelled
+ // exception, while a local cancellation may leave the invoice paid.
+ sql.prepare("UPDATE shipments SET status='booked' WHERE id=?").run(ship);
+ const voidOnly=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:50,courier_billed_weight_kg:50,reason:"Late weight on void-only invoice"},true,operatorKey);
+ assert.equal(voidOnly.status,409);
+ sql.prepare("UPDATE shipments SET status='cancelled' WHERE id=?").run(ship);
+ sql.prepare("UPDATE billing_records SET status='paid' WHERE shipment_id=?").run(ship);
+ const cancelledOnly=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:50,courier_billed_weight_kg:50,reason:"Late weight on local cancellation"},true,operatorKey);
+ assert.equal(cancelledOnly.status,409);
+ assert.equal(sql.prepare("SELECT amount FROM billing_records WHERE shipment_id=?").get(ship).amount,invoiceBeforeVoid);
+ assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM billing_line_items WHERE shipment_id=?").get(ship).n,lineCount);
+ assert.equal(walletBalance(),updatedBalance);
+ // Restore only the synthetic fixture to continue independent tariff checks.
+ sql.prepare("UPDATE shipments SET status='booked' WHERE id=?").run(ship);
+ sql.prepare("UPDATE billing_records SET status='paid' WHERE shipment_id=?").run(ship);
+ const priorVersion=sql.prepare("SELECT version_id FROM pricing_shipment_snapshots WHERE shipment_id=?").get(ship).version_id;
+ sql.prepare("UPDATE pricing_shipment_snapshots SET version_id='' WHERE shipment_id=?").run(ship);
+ const emptyVersion=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:13,courier_billed_weight_kg:13,reason:"Missing immutable version ID"},true,operatorKey);
+ assert.equal(emptyVersion.status,200,JSON.stringify(emptyVersion.body));
+ assert.equal(emptyVersion.body.data.invoice_adjustment_amount,0);
+ assert.equal(emptyVersion.body.data.invoice_review_required,true);
+ assert.equal(walletBalance(),updatedBalance);
+ sql.prepare("UPDATE pricing_shipment_snapshots SET version_id=? WHERE shipment_id=?").run(priorVersion,ship);
+ sql.prepare("UPDATE pricing_versions SET status='draft' WHERE id=?").run(priorVersion);
+ const draftVersion=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:13,courier_billed_weight_kg:13,reason:"Version no longer published"},true,operatorKey);
+ assert.equal(draftVersion.status,200,JSON.stringify(draftVersion.body));
+ assert.equal(draftVersion.body.data.invoice_adjustment_amount,0);
+ assert.equal(draftVersion.body.data.invoice_review_required,true);
+ assert.equal(walletBalance(),updatedBalance);
+ sql.prepare("UPDATE pricing_versions SET status='active' WHERE id=?").run(priorVersion);
+
+ sql.prepare("UPDATE pricing_shipment_snapshots SET version_id='missing-archived-tariff' WHERE shipment_id=?").run(ship);
+ const missingVersion=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:13,courier_billed_weight_kg:13,reason:"Missing reviewed tariff"},true,operatorKey);
+ assert.equal(missingVersion.status,200,JSON.stringify(missingVersion.body));
+ assert.equal(missingVersion.body.data.invoice_adjustment_amount,0);
+ assert.equal(missingVersion.body.data.invoice_review_required,true);
+ assert.equal(walletBalance(),updatedBalance);
+ sql.prepare("UPDATE pricing_shipment_snapshots SET version_id=? WHERE shipment_id=?").run(priorVersion,ship);
+ // Missing historical evidence cannot generate a speculative new debit.
+ sql.prepare("UPDATE weight_reconciliations SET initial_billable_weight_kg=NULL WHERE id=?").run(recon.id);
+ sql.prepare("UPDATE pricing_shipment_snapshots SET original_client_breakdown_json=NULL WHERE shipment_id=?").run(ship);
+ const unknown=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:12,courier_billed_weight_kg:12,reason:"No confirmed original weight"},true,operatorKey);
+ assert.equal(unknown.status,200,JSON.stringify(unknown.body));
+ assert.equal(unknown.body.data.invoice_adjustment_amount,0);
+ assert.equal(unknown.body.data.invoice_review_required,true);
+ assert.equal(walletBalance(),updatedBalance);
+ const partial=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:16,reason:"Measured weight only, no chargeable weight supplied"},true,operatorKey);
+ assert.equal(partial.status,200,JSON.stringify(partial.body));
+ assert.equal(partial.body.data.courier_billed_weight_kg,12);
+ assert.equal(sql.prepare("SELECT courier_billed_weight_kg FROM weight_reconciliations WHERE id=?").get(recon.id).courier_billed_weight_kg,12);
+ assert.equal(partial.body.data.billable_weight_kg,16);
+ assert.equal(partial.body.data.invoice_adjustment_amount,0);
+ assert.equal(walletBalance(),updatedBalance);
+ sql.prepare("UPDATE weight_reconciliations SET courier_billed_weight_kg=NULL WHERE id=?").run(recon.id);
+ const measuredOnly=await request("weight-reconciliation/"+recon.id+"/provider-update",{measured_weight_kg:17,reason:"Measured weight with no prior carrier billed value"},true,operatorKey);
+ assert.equal(measuredOnly.status,200,JSON.stringify(measuredOnly.body));
+ assert.equal(measuredOnly.body.data.courier_billed_weight_kg,null);
+ assert.equal(sql.prepare("SELECT courier_billed_weight_kg FROM weight_reconciliations WHERE id=?").get(recon.id).courier_billed_weight_kg,null);
+ assert.equal(measuredOnly.body.data.billable_weight_kg,17);
+ assert.equal(walletBalance(),updatedBalance);
+ // A paid credit shipment with lost settlement markers cannot debit a wallet:
+ // a staff booking did not create a posted SHIPMENT debit.
+ const creditSnapshot=sql.prepare("SELECT client_breakdown_json,original_client_breakdown_json FROM pricing_shipment_snapshots WHERE shipment_id=?").get(creditShip);
+ const markerless=raw=>{const copy=JSON.parse(raw);delete copy.billing_settlement_mode;return JSON.stringify(copy)};
+ sql.prepare("UPDATE pricing_shipment_snapshots SET client_breakdown_json=?, original_client_breakdown_json=? WHERE shipment_id=?").run(markerless(creditSnapshot.client_breakdown_json),markerless(creditSnapshot.original_client_breakdown_json),creditShip);
+ sql.prepare("UPDATE billing_records SET status='paid',paid_at=CURRENT_TIMESTAMP WHERE shipment_id=?").run(creditShip);
+ const markerLost=await request("weight-reconciliation/"+creditRecon.id+"/provider-update",{measured_weight_kg:20,courier_billed_weight_kg:20,reason:"Legacy missing credit markers"},true,operatorKey);
+ assert.equal(markerLost.status,200,JSON.stringify(markerLost.body));
+ assert.equal(markerLost.body.data.invoice_review_required,true);
+ assert.equal(markerLost.body.data.invoice_adjustment_amount,0);
+ assert.equal(walletBalance(),updatedBalance);
+ console.log("Void, historical version, measured-only and unidentified settlement guard passed.");
+ console.log("Verified unpriced small shipment persistence, 3kg quoted tariff, legitimate 8kg reweigh, partial carrier update, immutable history and fail-closed unknown historical adjustment.");
+}
+
+// Real Worker HTTP staged upload: tenant scope, same-key races, ambiguous R2
+// response, expired/abandoned cleanup and permanent document handoff.
+{
+  const stage=(order_id,documents,extra={},credential=key)=>request("shipments/documents/stage",{order_id,documents,...extra},true,credential);
+  const doc={name:"qa-stage.pdf",content_type:"application/pdf",body_base64:"JVBERi0xLjQKJSVFT0Y="};
+  const stageCount=()=>[...objects.keys()].filter(k=>k.includes("/v2/")).length;
+  const base=stageCount(), writes=stagedPuts;
+  assert.equal((await stage("stage-invalid",[doc,{...doc,body_base64:"bad"}])).status,400);
+  assert.equal(stageCount(),base);assert.equal(stagedPuts,writes);
+  assert.equal((await stage("stage-foreign",[doc],{client_id:"other"})).status,403);
+  let entered,release;
+  const started=new Promise(resolve=>entered=resolve), gate=new Promise(resolve=>release=resolve);
+  deferStagePut=async()=>{entered();await gate;};
+  const first=stage("stage-race",[doc]);
+  await started;
+  const parallel=await stage("stage-race",[doc]);assert.equal(parallel.status,409,JSON.stringify(parallel.body));
+  release();
+  const done=await first;assert.equal(done.status,201,JSON.stringify(done.body));
+  const ref=done.body.data.documents[0].object_key;
+  assert.equal(stageCount(),base+1);assert.equal(stagedPuts,writes+1);
+  const replay=await stage("stage-race",[doc]);assert.equal(replay.status,201);assert.equal(replay.body.data.documents[0].object_key,ref);assert.equal(stagedPuts,writes+1);
+  assert.equal((await stage("stage-race",[{...doc,name:"changed.pdf"}])).status,409);
+  ambiguousPut=true;
+  const failed=await stage("stage-ambiguous",[doc]);assert.equal(failed.status,503,JSON.stringify(failed.body));
+  assert.equal(stageCount(),base+2);const ambiguousWrites=stagedPuts;
+  const resumed=await stage("stage-ambiguous",[doc]);assert.equal(resumed.status,201,JSON.stringify(resumed.body));assert.equal(stagedPuts,ambiguousWrites);
+  assert.equal(stageCount(),base+2);
+  // A D1 finalization failure after all R2 writes leaves the same reserved
+  // files for a retry, rather than an untracked random key.
+  sql.exec("CREATE TRIGGER fail_stage_finalize BEFORE UPDATE OF stage_status ON staged_invoice_uploads WHEN NEW.stage_status='ready' BEGIN SELECT RAISE(ABORT,'synthetic finalization failure'); END");
+  const d1failed=await stage("stage-d1-failure",[doc]);assert.equal(d1failed.status,503,JSON.stringify(d1failed.body));
+  sql.exec("DROP TRIGGER fail_stage_finalize");
+  const beforeFinalizeRetry=stagedPuts;
+  assert.equal((await stage("stage-d1-failure",[doc])).status,201);assert.equal(stagedPuts,beforeFinalizeRetry);
+  sql.exec("INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES ('stage-fixture-funds','mock','credit',80000,'posted')");
+  const input={...payload,provider:"delhivery",pieces:3,description:"Synthetic staged goods",origin:"Mock origin",destination:"Mock destination",destination_address:{...address,pincode:"000002"},order_id:"stage-booking",invoice_reference:"STAGE-QA",invoice_document_refs:[{object_key:ref}]};
+  const beforeProvider=getProviderShipmentCalls();
+  const wrong=await request("shipments",{...input,order_id:"stage-forged-reference",invoice_document_refs:[{object_key:ref.replace("/mock/","/other/")}]});assert.equal(wrong.body.error.code,"INVOICE_DOCUMENT_INVALID");
+  assert.equal(getProviderShipmentCalls(),beforeProvider);
+  // Permanent-copy failure never deletes the temporary invoice.
+  failPermanent=true;
+  const copyFailure=await request("shipments",{...input,order_id:"stage-copy-failure"});assert.equal(copyFailure.status,503,JSON.stringify(copyFailure.body));assert.ok(objects.has(ref));
+  assert.equal(sql.prepare("SELECT status FROM shipments WHERE order_id='stage-copy-failure'").get().status,"exception");assert.equal(getProviderShipmentCalls(),beforeProvider);
+  failDelete=true; // after permanent copy, tracked consumption prevents reuse even if delete fails
+  let permanentStarted,permanentRelease;
+  const permanentEntered=new Promise(resolve=>permanentStarted=resolve),permanentGate=new Promise(resolve=>permanentRelease=resolve);
+  deferPermanentPut=async()=>{permanentStarted();await permanentGate;};
+  const firstBooking=request("shipments",input);
+  await permanentEntered;
+  const duplicateBooking=await request("shipments",input);assert.equal(duplicateBooking.status,409,JSON.stringify(duplicateBooking.body));
+  const differentKey=await request("shipments",{...input,order_id:"stage-different-key"});
+  assert.equal(differentKey.status,409,JSON.stringify(differentKey.body));
+  assert.equal(differentKey.body.error.code,"STAGED_INVOICE_BOOKING_CONFLICT");
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM shipments WHERE order_id='stage-different-key'").get().n,0);
+  assert.equal(getProviderShipmentCalls(),beforeProvider);
+
+  permanentRelease();
+  const booked=await firstBooking;assert.equal(booked.status,201,JSON.stringify(booked.body));assert.equal(getProviderShipmentCalls(),beforeProvider+1);
+  const permanent=sql.prepare("SELECT object_key FROM shipment_documents WHERE shipment_id=? AND client_id='mock'").get(booked.body.data.id);
+  assert.ok(permanent&&objects.has(permanent.object_key));assert.ok(objects.has(ref));
+  assert.equal((await stage("stage-race",[doc])).body.error.code,"STAGED_INVOICE_CONSUMED");
+  assert.equal((await request("shipments",input)).body.data.id,booked.body.data.id);
+  const consumed=await request("shipments",{...input,order_id:"stage-consumed-reuse"});assert.equal(consumed.body.error.code,"INVOICE_DOCUMENT_INVALID");
+  const abandoned=resumed.body.data.documents[0].object_key;
+  const expiredStage=sql.prepare("SELECT stage_id FROM staged_invoice_uploads WHERE response_body LIKE ?").get("%"+abandoned+"%");
+  sql.prepare("UPDATE staged_invoice_uploads SET expires_at=?,lease_until=0 WHERE stage_id=?").run(Date.now()-7200000,expiredStage.stage_id);
+  assert.equal((await stage("stage-ambiguous",[doc])).status,410);
+  // Conservatively retain any temporary-looking object with a permanent DB reference.
+  const guarded=await stage("stage-guarded",[doc]);assert.equal(guarded.status,201);
+  const guardedKey=guarded.body.data.documents[0].object_key;
+  sql.prepare("INSERT INTO shipment_documents(id,shipment_id,client_id,object_key,original_filename,content_type,file_size_bytes,uploaded_by_user_id) VALUES('stage-guarded','mock-book','mock',?,'qa.pdf','application/pdf',1,'fixture')").run(guardedKey);
+  sql.prepare("UPDATE staged_invoice_uploads SET expires_at=?,lease_until=0 WHERE response_body LIKE ? OR response_body LIKE ?").run(Date.now()-7200000,"%"+guardedKey+"%","%"+ref+"%");
+  await cleanupExpiredInvoiceStages({DB,FILES:fixtureFiles});
+  assert.equal(objects.has(abandoned),false);assert.equal(objects.has(ref),false);assert.ok(objects.has(permanent.object_key));assert.ok(objects.has(guardedKey));
+  assert.equal(sql.prepare("SELECT stage_status FROM staged_invoice_uploads WHERE stage_id=?").get(expiredStage.stage_id).stage_status,"cleaned");
+  assert.equal((await stage("stage-ambiguous",[doc])).status,410);
+  // A partially overlapping reservation rolls back the entire loser set,
+  // including a non-overlapping first object in the INSERT batch.
+  const triple=await stage("stage-overlap",[doc,{...doc,name:"second.pdf"},{...doc,name:"third.pdf"}]);assert.equal(triple.status,201);
+  const [a,b,c]=triple.body.data.documents.map(item=>({object_key:item.object_key}));
+  let overlapReady,overlapRelease;
+  const overlapEntered=new Promise(resolve=>overlapReady=resolve),overlapGate=new Promise(resolve=>overlapRelease=resolve);
+  deferPermanentPut=async()=>{overlapReady();await overlapGate;};
+  const beforeOverlap=getProviderShipmentCalls(),balanceBeforeOverlap=walletBalance();
+  const overlapBooking=request("shipments",{...input,order_id:"stage-overlap-winner",invoice_document_refs:[a,b]});
+  await overlapEntered;
+  const loser=await request("shipments",{...input,order_id:"stage-overlap-loser",invoice_document_refs:[c,b]});
+  assert.equal(loser.status,409,JSON.stringify(loser.body));assert.equal(loser.body.error.code,"STAGED_INVOICE_BOOKING_CONFLICT");
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM staged_invoice_booking_claims WHERE object_key=?").get(c.object_key).n,0);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM shipments WHERE order_id='stage-overlap-loser'").get().n,0);
+  assert.equal(getProviderShipmentCalls(),beforeOverlap);assert.equal(walletBalance(),balanceBeforeOverlap);
+  // Simulate expiry while a confirmed reservation is copying. Cron must
+  // leave the protected temporary refs intact; a new booking is rejected.
+  const overlapStage=sql.prepare("SELECT stage_id,expires_at FROM staged_invoice_uploads WHERE response_body LIKE ?").get("%"+a.object_key+"%");
+  sql.prepare("UPDATE staged_invoice_uploads SET expires_at=? WHERE stage_id=?").run(Date.now()-7200000,overlapStage.stage_id);
+  await cleanupExpiredInvoiceStages({DB,FILES:fixtureFiles});
+  assert.ok([a,b,c].every(ref=>objects.has(ref.object_key)));
+  assert.equal((await request("shipments",{...input,order_id:"stage-expired-ref",invoice_document_refs:[c]})).body.error.code,"INVOICE_DOCUMENT_INVALID");
+  sql.prepare("UPDATE staged_invoice_uploads SET expires_at=? WHERE stage_id=?").run(overlapStage.expires_at,overlapStage.stage_id);
+  overlapRelease();
+  const winner=await overlapBooking;assert.equal(winner.status,201,JSON.stringify(winner.body));
+  assert.equal(getProviderShipmentCalls(),beforeOverlap+1);
+  const cBooking=await request("shipments",{...input,order_id:"stage-overlap-third",invoice_document_refs:[c]});
+  assert.equal(cBooking.status,201,JSON.stringify(cBooking.body));
+  assert.equal(getProviderShipmentCalls(),beforeOverlap+2);
+
+  // An ambiguous permanent put with failed compensation must keep a known
+  // durable exact object path and block both fresh booking and retry endpoint.
+  const riskyStage=await stage("stage-permanent-ambiguous",[doc]);assert.equal(riskyStage.status,201);
+  const riskyRef=riskyStage.body.data.documents[0].object_key;
+  ambiguousPermanentAfter=0;failPermanentDelete=true;
+  const beforeRisk=getProviderShipmentCalls(),walletBeforeRisk=walletBalance();
+  const riskyBody={...input,order_id:"stage-permanent-ambiguous-booking",invoice_document_refs:[{object_key:riskyRef}]};
+  const risky=await request("shipments",riskyBody);assert.equal(risky.status,503,JSON.stringify(risky.body));
+  const riskyShipment=sql.prepare("SELECT id,status FROM shipments WHERE order_id=?").get(riskyBody.order_id);
+  assert.equal(riskyShipment.status,"exception");
+  const intent=sql.prepare("SELECT object_key FROM staged_invoice_copy_reservations WHERE shipment_id=? AND client_id='mock'").get(riskyShipment.id);
+  assert.ok(intent&&objects.has(intent.object_key));
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM staged_invoice_booking_claims WHERE object_key=?").get(riskyRef).n,1);
+  assert.equal((await request("shipments",riskyBody)).status,503);
+  assert.equal((await request("shipments",{...riskyBody,order_id:"stage-permanent-ambiguous-retry"})).body.error.code,"STAGED_INVOICE_BOOKING_CONFLICT");
+  assert.equal((await request("shipments/"+riskyShipment.id+"/retry-booking",{order_id:"stage-risky-old-retry"})).body.error.code,"STAGED_INVOICE_BOOKING_REVIEW");
+  sql.prepare("UPDATE staged_invoice_uploads SET expires_at=? WHERE response_body LIKE ?").run(Date.now()-7200000,"%"+riskyRef+"%");
+  await cleanupExpiredInvoiceStages({DB,FILES:fixtureFiles});
+  assert.ok(objects.has(riskyRef)&&objects.has(intent.object_key));
+  assert.equal(getProviderShipmentCalls(),beforeRisk);assert.equal(walletBalance(),walletBeforeRisk);
+
+  // Two permanent copies; response lost on second, compensation succeeds.
+  // First copy is a durable document on the inert exception row, second is
+  // deleted; only then the stage may be booked with a fresh key, never the old draft.
+  const partialStage=await stage("stage-partial",[doc,{...doc,name:"partial-second.pdf"}]);
+  assert.equal(partialStage.status,201);
+  const partialRefs=partialStage.body.data.documents.map(item=>({object_key:item.object_key}));
+  ambiguousPermanentAfter=1;
+  const partialBody={...input,order_id:"stage-partial-booking",invoice_document_refs:partialRefs};
+  const priorCalls=getProviderShipmentCalls(),priorWallet=walletBalance();
+  const partial=await request("shipments",partialBody);assert.equal(partial.status,503,JSON.stringify(partial.body));
+  const partialShipment=sql.prepare("SELECT id,status FROM shipments WHERE order_id=?").get(partialBody.order_id);
+  assert.equal(partialShipment.status,"exception");
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM staged_invoice_copy_reservations WHERE shipment_id=?").get(partialShipment.id).n,0);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM shipment_documents WHERE shipment_id=?").get(partialShipment.id).n,1);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM staged_invoice_booking_claims WHERE shipment_id=?").get(partialShipment.id).n,0);
+  assert.equal((await request("shipments/"+partialShipment.id+"/retry-booking",{order_id:"stage-partial-old-key"})).body.error.code,"STAGED_INVOICE_BOOKING_REVIEW");
+  assert.equal(getProviderShipmentCalls(),priorCalls);assert.equal(walletBalance(),priorWallet);
+  const safeFresh=await request("shipments",{...partialBody,order_id:"stage-partial-fresh-key"});assert.equal(safeFresh.status,201,JSON.stringify(safeFresh.body));
+  assert.equal(getProviderShipmentCalls(),priorCalls+1);
+  assert.equal(sql.prepare("SELECT status FROM shipments WHERE id=?").get(safeFresh.body.data.id).status,"booked");
+  console.log("Verified cross-key and overlapping atomic reservation, expiry during in-flight copying, unresolved permanent intent, safe fresh-key retry after compensated partial write, and no old-draft retry/extra carrier call.");
+
+  // Once a managed carrier attempt starts, an unknown outcome remains
+  // reserved even if the request dies. Neither new keys nor automatic or
+  // manual fresh manifest retries may submit a second carrier request.
+  const carrierStage=await stage("stage-carrier-ambiguous",[doc]);assert.equal(carrierStage.status,201);
+  const carrierRef=carrierStage.body.data.documents[0].object_key;
+  const carrierBody={...input,order_id:"stage-carrier-ambiguous-booking",invoice_document_refs:[{object_key:carrierRef}],test_scenario:"managed_ambiguous_carrier"};
+  const beforeCarrierAmb=getProviderShipmentCalls(),walletBeforeCarrierAmb=walletBalance();
+  const carrierUnknown=await request("shipments",carrierBody);assert.equal(carrierUnknown.status,500,JSON.stringify(carrierUnknown.body));
+  const carrierShipment=sql.prepare("SELECT id,status FROM shipments WHERE order_id=?").get(carrierBody.order_id);
+  assert.equal(carrierShipment.status,"created");
+  assert.ok(sql.prepare("SELECT carrier_started_at FROM staged_invoice_booking_attempts WHERE shipment_id=?").get(carrierShipment.id).carrier_started_at);
+  assert.equal(getProviderShipmentCalls(),beforeCarrierAmb+1);
+  assert.equal((await request("shipments",carrierBody)).body.error.code,"BOOKING_IN_PROGRESS");
+  assert.equal((await request("shipments",{...carrierBody,order_id:"stage-carrier-ambiguous-new-key"})).body.error.code,"INVOICE_DOCUMENT_INVALID");
+  assert.equal((await request("shipments/"+carrierShipment.id+"/retry-booking",{order_id:"stage-carrier-ambiguous-old-retry"})).body.error.code,"STAGED_INVOICE_BOOKING_REVIEW");
+  // Force the exact legacy retry-queue predicate to be true; managed
+  // attempts must still be excluded from automatic fresh submissions.
+  sql.prepare("UPDATE shipments SET status='exception',provider_sync_status='failed',provider_retry_at=NULL WHERE id=?").run(carrierShipment.id);
+  await retryPendingDelhiveryBookings({DB,FILES:fixtureFiles},"synthetic-stage-ambiguity");
+  assert.equal(getProviderShipmentCalls(),beforeCarrierAmb+1);
+  assert.equal(walletBalance(),walletBeforeCarrierAmb);
+
+  // Legacy stage objects remain consumable and old cached response remains intact.
+  const oldKey="staged/clients/mock/legacy-fixture.pdf";
+  await fixtureFiles.put(oldKey,Buffer.from(doc.body_base64,"base64"),{customMetadata:{client_id:"mock",original_filename:doc.name,content_type:doc.content_type}});
+  sql.prepare("INSERT INTO idempotency_keys (idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at) VALUES('stage-legacy','mock','POST /v1/shipments/documents/stage','legacy',201,?,datetime('now','+24 hours'))").run(JSON.stringify({ok:true,data:{documents:[{object_key:oldKey,name:doc.name,content_type:doc.content_type,size:Buffer.from(doc.body_base64,"base64").length}]}}));
+  const legacyReplay=await stage("stage-legacy",[doc]);assert.equal(legacyReplay.status,201);assert.equal(legacyReplay.body.data.documents[0].object_key,oldKey);
+  const legacyBooked=await request("shipments",{...input,order_id:"stage-legacy-booking",invoice_document_refs:[{object_key:oldKey}]});
+  assert.equal(legacyBooked.status,201,JSON.stringify(legacyBooked.body));assert.equal(objects.has(oldKey),false);
+  const legacyCopy=sql.prepare("SELECT object_key FROM shipment_documents WHERE shipment_id=?").get(legacyBooked.body.data.id);
+  assert.ok(legacyCopy&&objects.has(legacyCopy.object_key));
+  console.log("Staging HTTP race, ambiguous R2/D1 recovery, tenant and permanent-copy/consumption/expired object checks passed.");
 }

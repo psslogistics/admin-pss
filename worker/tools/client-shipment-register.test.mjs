@@ -47,6 +47,11 @@ test("Client register searches older pages and literal references without leavin
   const second=await get({view:"client_register",offset:String(page.body.pagination.next_offset)});
   assert.equal(second.body.data.length,6);
   assert.equal(second.body.data.at(-1).id,"item-00");
+  assert.equal(second.body.data.find(row=>row.id==="item-00").submitted_invoice_reference,"invoice-100%_'xyz");
+  assert.equal(second.body.data.find(row=>row.id==="item-01")?.submitted_invoice_reference ?? null,null);
+  sql.exec(`UPDATE shipments SET provider_booking_payload_json='{"invoice_number":"FJ-ORIGINAL"}' WHERE id='item-01'`);
+  const legacy=await get({view:"client_register",search:"ORDER-1"});
+  assert.equal(legacy.body.data.find(row=>row.id==="item-01").submitted_invoice_reference,"FJ-ORIGINAL");
   for(const term of ["PSS-REF-0","invoice-100%_'xyz","ORDER-0","BOX-WAYBILL-0","booking-only","pickup-only","PUR-unique","Fixture Consignor","Fixture Consignee"]) {
     const result=await get({view:"client_register",search:term});
     assert.equal(result.status,200,JSON.stringify(result.body));
@@ -60,6 +65,16 @@ test("Client register searches older pages and literal references without leavin
     assert.equal((await get({view:"client_register",search:term})).body.data.length,0,term);
   }
   assert.equal((await get({search:"BOX-WAYBILL-0"})).body.data.length,0);
+  // Generic register uses exactly the same status, search, tenant and QA
+  // visibility filter for the page and total, including a past-last-page read.
+  const filtered=await get({view:"register",client_id:"a",status:"booked",search:"PSS-REF-0"});
+  assert.equal(filtered.status,200,JSON.stringify(filtered.body));
+  assert.deepEqual(filtered.body.data.map(row=>row.id),["item-00"]);
+  assert.equal(filtered.body.pagination.total,1);
+  const filteredPast=await get({view:"register",client_id:"a",status:"booked",search:"PSS-REF-0",offset:"50"});
+  assert.equal(filteredPast.status,200,JSON.stringify(filteredPast.body));assert.equal(filteredPast.body.data.length,0);assert.equal(filteredPast.body.pagination.total,1);
+  const filteredEmpty=await get({view:"register",client_id:"a",status:"delivered",search:"PSS-REF-0"});
+  assert.equal(filteredEmpty.status,200,JSON.stringify(filteredEmpty.body));assert.equal(filteredEmpty.body.pagination.total,0);
   assert.equal((await get({view:"client_register"},"employee")).status,403);
   sql.close();
 });

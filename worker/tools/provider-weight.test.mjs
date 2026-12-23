@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { effectiveShipmentWeightKg, findProviderWeight } from "../src/provider-weight.ts";
+import { effectiveShipmentWeightKg, originalBookedWeightKg, findProviderWeight } from "../src/provider-weight.ts";
 
 test("reads nested measured and charged weight fields and converts grams", () => {
   assert.deepEqual(findProviderWeight({ data: [{ actual_weight: { value: "18.5", unit: "kg" }, charged_weight: "22000 g" }] }), {
@@ -16,13 +16,23 @@ test("reads Delhivery-style dead and billed weight aliases", () => {
   });
 });
 
-test("keeps client weight above provider weight and enforces the 20 kg minimum", () => {
+test("keeps declared and provider weight, and only applies a recorded booked floor", () => {
   assert.equal(effectiveShipmentWeightKg(24, 22), 24);
-  assert.equal(effectiveShipmentWeightKg(12, 18), 20);
+  assert.equal(effectiveShipmentWeightKg(12, 18, 20), 20);
   assert.equal(effectiveShipmentWeightKg(12, 23.4567), 23.457);
 });
 
 test("does not invent a weight from absent or invalid provider fields", () => {
   assert.deepEqual(findProviderWeight({ data: [{ freight: 420 }] }), { measuredKg: null, chargeableKg: null });
   assert.deepEqual(findProviderWeight({ charged_weight: 0 }), { measuredKg: null, chargeableKg: null });
+});
+
+test("small unpriced weights and custom booked minimums do not inherit 20kg", () => {
+  assert.equal(effectiveShipmentWeightKg(3, 3), 3);
+  assert.equal(effectiveShipmentWeightKg(3, 2, 5), 5);
+  assert.equal(effectiveShipmentWeightKg(3, 6, 5), 6);
+  assert.equal(effectiveShipmentWeightKg(3, 3, 524000 / 2832), 524000 / 2832);
+  assert.equal(originalBookedWeightKg(null, '{"chargeableWeightKg":3}'),3);
+  assert.equal(originalBookedWeightKg(4,'{"chargeableWeightKg":20}'),4);
+  assert.equal(originalBookedWeightKg(null, "{broken"),0);
 });

@@ -11,7 +11,7 @@ import { Miniflare, convertV4MiniflareOptions, Log, LogLevel } from "miniflare";
 const origin = "https://pilot-panel.invalid";
 const api = "https://pss-pilot.invalid";
 const schema = (await Promise.all([
-  "schema.sql", "migrations/20260917_production_contract.sql", "migrations/20260919_provider_accounts.sql", "migrations/20260925_provider_account_client_policies.sql", "migrations/20260930_delhivery_b2b_pricing.sql", "migrations/20260930_weight_reconciliation_provider_timestamp.sql", "migrations/20261012_explicit_provider_references.sql", "migrations/20261013_shipment_weight_provenance.sql", "migrations/20261014_fujiyama_tracking_refresh.sql",
+  "schema.sql", "migrations/20260917_production_contract.sql", "migrations/20260919_provider_accounts.sql", "migrations/20260925_provider_account_client_policies.sql", "migrations/20260930_delhivery_b2b_pricing.sql", "migrations/20260930_weight_reconciliation_provider_timestamp.sql", "migrations/20261012_explicit_provider_references.sql", "migrations/20261013_shipment_weight_provenance.sql", "migrations/20261014_fujiyama_tracking_refresh.sql", "migrations/202612220002_scheduled_job_status.sql", "migrations/202612220003_report_email_schedules.sql", "migrations/202612230001_report_email_schedule_archive.sql", "migrations/202612230002_staged_invoice_uploads.sql", "migrations/202612230003_staged_invoice_booking_reservations.sql",
 ].map((file) => readFile(new URL("../worker/" + file, import.meta.url), "utf8")))).join("\n").replace("ALTER TABLE shipments ADD COLUMN provider_sync_status TEXT;", ""); // Already in the baseline.
 const [{ text: script }] = (await build({
   entryPoints: [fileURLToPath(new URL("../worker/src/index.ts", import.meta.url))],
@@ -106,6 +106,14 @@ try {
   assert.equal((await beforeSweep.json()).data[0].escalation_state, "normal", "a read must not update the ticket");
   const scheduled = await source.dispatchFetch(api + "/cdn-cgi/local/scheduled?format=json&cron=" + encodeURIComponent("*/5 * * * *") );
   assert.equal(scheduled.status, 200, await scheduled.text());
+  const jobs = await first.db.prepare("SELECT job_key,last_status FROM scheduled_job_status ORDER BY job_key").all();
+  assert.deepEqual(jobs.results, [
+    {job_key:"report_email_dispatch",last_status:"succeeded"},
+    {job_key:"shipment_maintenance",last_status:"succeeded"},
+    {job_key:"support_sla",last_status:"succeeded"},
+  ]);
+  assert.equal((await first.db.prepare("SELECT COUNT(*) AS total FROM report_email_runs").first()).total, 0, "synthetic scheduled sweep must send nothing");
+
   const afterSweep = await get(source, "/v1/tickets", tokens[0][2]);
   assert.equal(afterSweep.status, 200);
   const ticket = (await afterSweep.json()).data[0];
@@ -130,6 +138,38 @@ try {
   assert.deepEqual(saved.results.map(row => row.id), [replayId]);
   const messages = await first.db.prepare("SELECT COUNT(*) AS total FROM support_messages WHERE ticket_id = ?").bind(replayId).first();
   assert.equal(messages.total, 1, "ticket replay does not duplicate its first message");
+
+  // Exercise the actual Miniflare R2 conditional PUT implementation, not only
+  // the synthetic HTTP adapter used by the full booking fixture.
+  await first.db.prepare("INSERT INTO api_key_scopes (api_key_id,scope) VALUES ('pilot-owner','shipments.create')").run();
+  const stageDoc={name:"pilot-stage.pdf",content_type:"application/pdf",body_base64:"JVBERi0xLjQKJSVFT0Y="};
+  const stage=(uploadKey,extra={})=>source.dispatchFetch(api+"/v1/shipments/documents/stage",{
+    method:"POST",headers:{Origin:origin,Authorization:"ApiKey "+tokens[0][2],"Content-Type":"application/json","Idempotency-Key":uploadKey},
+    body:JSON.stringify({documents:[stageDoc],...extra})
+  });
+  const stages=await Promise.all([stage("pilot-stage-race"),stage("pilot-stage-race")]);
+  assert.ok(stages.some(res=>res.status===201));
+  assert.ok(stages.every(res=>[201,409].includes(res.status)));
+  const staged=(await (await stage("pilot-stage-race")).json()).data.documents[0];
+  assert.equal((await first.bucket.list({prefix:"staged/clients/pilot-a/v2/"})).objects.length,1);
+  const firstStage=await first.bucket.get(staged.object_key);assert.equal(digest(Buffer.from(await firstStage.arrayBuffer())),digest(Buffer.from(stageDoc.body_base64,"base64")));
+  assert.equal((await stage("pilot-stage-race",{client_id:"pilot-b"})).status,403);
+  assert.equal((await stage("pilot-stage-race",{documents:[{...stageDoc,name:"different.pdf"}]})).status,409);
+  await first.db.prepare("CREATE TRIGGER pilot_fail_stage_ready BEFORE UPDATE OF stage_status ON staged_invoice_uploads WHEN NEW.stage_status='ready' BEGIN SELECT RAISE(ABORT,'synthetic finalization failure'); END").run();
+  assert.equal((await stage("pilot-stage-d1-failure")).status,503);
+  await first.db.prepare("DROP TRIGGER pilot_fail_stage_ready").run();
+  const afterFailure=await first.bucket.list({prefix:"staged/clients/pilot-a/v2/"});
+  assert.equal(afterFailure.objects.length,2);
+  const failedObject=afterFailure.objects.find(item=>item.key!==staged.object_key);
+  const repaired=await stage("pilot-stage-d1-failure");assert.equal(repaired.status,201,await repaired.clone().text());
+  const repairedKey=(await repaired.json()).data.documents[0].object_key;
+  assert.equal(repairedKey,failedObject.key);
+  const repairedObject=await first.bucket.head(repairedKey);
+  assert.equal(repairedObject.uploaded.getTime(),failedObject.uploaded.getTime(),"conditional create must not overwrite a previously committed object");
+  assert.equal((await first.bucket.list({prefix:"staged/clients/pilot-a/v2/"})).objects.length,2);
+  await first.db.prepare("UPDATE staged_invoice_uploads SET expires_at=? WHERE stage_id=?").bind(Date.now()-7200000,repairedKey.split("/")[4]).run();
+  assert.equal((await stage("pilot-stage-d1-failure")).status,410);
+  assert.ok(await first.bucket.head(repairedKey),"retention gate off: no live-like expired object deletion");
 
   await putMetadata(first.db, {
     id: doc, client_id: "pilot-a", object_key: key, original_filename: "pilot-recovery.txt",
