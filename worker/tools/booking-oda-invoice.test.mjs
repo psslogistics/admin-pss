@@ -6,21 +6,36 @@ import { build } from "esbuild";
 import { buildEmployeeBookingPayload, buildEmployeeQuotePayload, validPieceCount, validateEmployeeBooking } from "../../lib/employee-booking-payload.ts";
 
 // Exercise the booking-pricing and confirmed-billing implementations with ephemeral local SQL.
-globalThis.fetch = async () => { throw new Error("Unexpected external HTTP request in isolated test"); };
+const syntheticServiceKey="synthetic-booking-service-key";
+const syntheticPublishableKey="synthetic-booking-publishable-key";
+const actualKycReads=[];
+globalThis.fetch = async (input,init) => {
+  const url=new URL(String(input));const headers=new Headers(init?.headers);
+  const token=headers.get("authorization")?.replace(/^Bearer /i,"");
+  if(url.origin==="https://isolated-kyc.invalid" && url.pathname==="/rest/v1/client_kyc_profiles"){
+    assert.equal(url.searchParams.get("client_id"),"eq.mock");
+    const expected=token===syntheticServiceKey?syntheticServiceKey:syntheticPublishableKey;
+    assert.equal(headers.get("apikey"),expected);
+    assert.ok([syntheticServiceKey,"synthetic-panel-token","synthetic-master-token"].includes(token),"staff raw lookup must use service credential, not employee JWT");
+    actualKycReads.push(token);
+    return Response.json([{status:"approved",gst_number:"MOCK-GSTIN",pan_number:"MOCK-PAN",aadhaar_number:"MOCK-AADHAAR",kyc_version:1}]);
+  }
+  throw new Error("Unexpected external HTTP request in isolated test");
+};
 const source = new URL("../src/index.ts", import.meta.url);
 // Replace only external account, KYC, and carrier adapters inside this in-memory bundle.
 const adapters = `
 const realAuthenticate = authenticate;
 authenticate = async (request, env) => request.headers.get("Authorization") === "Bearer synthetic-panel-user"
-  ? { kind: "user", userId: "synthetic-panel", clientIds: new Set(["mock"]), roles: new Set(["client"]), system: false, audience: "client", scopes: new Set(), permissions: new Set(["quotes.create","shipments.create","shipments.read","billing.read"]) }
+  ? { kind: "user", userId: "synthetic-panel", accessToken: "synthetic-panel-token", clientIds: new Set(["mock"]), roles: new Set(["client"]), system: false, audience: "client", scopes: new Set(), permissions: new Set(["quotes.create","shipments.create","shipments.read","billing.read"]) }
   : request.headers.get("Authorization") === "Bearer synthetic-employee-user"
-    ? { kind: "user", userId: "synthetic-employee", clientIds: new Set(["mock"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.booking.create","admin.shipments.view"]) }
+    ? { kind: "user", userId: "synthetic-employee", accessToken: "synthetic-employee-token", clientIds: new Set(["mock"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.booking.create","admin.shipments.view"]) }
     : request.headers.get("Authorization") === "Bearer synthetic-master-user"
-      ? { kind: "user", userId: "synthetic-master", clientIds: new Set(["mock"]), roles: new Set(["super_admin"]), system: true, audience: "system", scopes: new Set(), permissions: new Set() }
+      ? { kind: "user", userId: "synthetic-master", accessToken: "synthetic-master-token", clientIds: new Set(["mock"]), roles: new Set(["super_admin"]), system: true, audience: "system", scopes: new Set(), permissions: new Set() }
       : request.headers.get("Authorization") === "Bearer synthetic-finance-user"
-        ? { kind: "user", userId: "synthetic-finance", clientIds: new Set(["mock"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.billing.credit_receipt.reconcile"]) }
+        ? { kind: "user", userId: "synthetic-finance", accessToken: "synthetic-finance-token", clientIds: new Set(["mock"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.billing.credit_receipt.reconcile"]) }
         : request.headers.get("Authorization") === "Bearer synthetic-other-finance-user"
-          ? { kind: "user", userId: "synthetic-other-finance", clientIds: new Set(["other"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.billing.credit_receipt.reconcile"]) }
+          ? { kind: "user", userId: "synthetic-other-finance", accessToken: "synthetic-other-finance-token", clientIds: new Set(["other"]), roles: new Set(["employee"]), system: false, audience: "employee", scopes: new Set(), permissions: new Set(["admin.billing.credit_receipt.reconcile"]) }
           : realAuthenticate(request, env);
 resolveDelhiveryProviderAccountId = async (_env, _client, requested) => requested ?? "fixture-account";
 bookingProviderAccountDiagnostics = async (env, _client, requested) => ({ eligible: [await env.DB.prepare("SELECT id, account_name FROM provider_accounts WHERE id = ?").bind(requested ?? "fixture-account").first()].filter(Boolean), accounts: [] });
@@ -38,7 +53,7 @@ safeProviderRequest = async (env, _provider, action, payload) => {
   }
   return result;
 };
-loadBookingKyc = async () => ({ available: true, profile: { status: "approved", gst_number: "MOCK-GSTIN", pan_number: "MOCK-PAN", aadhaar_number: "MOCK-AADHAAR" } });
+// The real KYC lookup runs in the isolated bundle; only its network response is simulated.
 `;
 const bundled = await build({
   stdin: { contents: await readFile(source, "utf8") + adapters + "\nexport { createShipmentPricingQuote, completeShipmentBilling, reconcileDeferredShipmentBilling, getProviderShipmentCalls, persistProviderWeight, cleanupExpiredInvoiceStages, retryPendingDelhiveryBookings };",
@@ -167,7 +182,7 @@ async function request(path, body, authorized = true, credential = key, method =
     method,
     headers: { ...(authorized ? { Authorization: credential === "panel-fixture" ? "Bearer synthetic-panel-user" : credential === "employee-fixture" ? "Bearer synthetic-employee-user" : credential === "master-fixture" ? "Bearer synthetic-master-user" : credential === "finance-fixture" ? "Bearer synthetic-finance-user" : credential === "other-finance-fixture" ? "Bearer synthetic-other-finance-user" : "ApiKey " + credential } : {}), "Content-Type": "application/json", "Idempotency-Key": body?.order_id ?? "mock" },
     body: body ? JSON.stringify(body) : undefined,
-  }), { DB, CREDIT_RECEIPT_RECONCILIATION_ENABLED: receiptEnabled ? "true" : undefined, FILES: fixtureFiles }, { waitUntil: promise => pending.push(promise) });
+  }), { DB, SUPABASE_URL:"https://isolated-kyc.invalid", SUPABASE_PUBLISHABLE_KEY:syntheticPublishableKey, SUPABASE_SERVICE_ROLE_KEY:syntheticServiceKey, CREDIT_RECEIPT_RECONCILIATION_ENABLED: receiptEnabled ? "true" : undefined, FILES: fixtureFiles }, { waitUntil: promise => pending.push(promise) });
   await Promise.all(pending);
   return { status: response.status, body: await response.json() };
 }
@@ -1248,3 +1263,8 @@ console.log("Atomic wallet rollback and deferred booking recovery passed.");
   assert.ok(legacyCopy&&objects.has(legacyCopy.object_key));
   console.log("Staging HTTP race, ambiguous R2/D1 recovery, tenant and permanent-copy/consumption/expired object checks passed.");
 }
+
+assert.ok(actualKycReads.includes(syntheticServiceKey),"API and employee bookings reached scoped server-side lookup");
+assert.ok(actualKycReads.includes("synthetic-panel-token"),"client booking retains user token");
+assert.ok(actualKycReads.includes("synthetic-master-token"),"Super Admin retains user token");
+console.log("Actual scoped KYC lookup was exercised during full API, client, and internal credit booking fixture.");

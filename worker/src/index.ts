@@ -181,23 +181,33 @@ type BookingKycLookup = {
   profile: BookingKycProfile | null;
 };
 
-async function loadBookingKyc(env: Env, auth: Auth, clientId: string): Promise<BookingKycLookup> {
-  // User sessions are constrained by Supabase RLS. API keys do not carry a
-  // Supabase session token, so use the Worker-only credential for the same
-  // tenant-scoped lookup. This credential must never be returned to clients.
-  const credential = auth.accessToken ?? env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!credential) return { available: false, profile: null };
-  const serviceLookup = !auth.accessToken;
-  const response = await fetch(`${env.SUPABASE_URL}/rest/v1/client_kyc_profiles?client_id=eq.${encodeURIComponent(clientId)}&select=status,gst_number,pan_number,aadhaar_number,kyc_version&limit=1`, {
-    headers: {
-      apikey: serviceLookup ? credential : env.SUPABASE_PUBLISHABLE_KEY,
-      Authorization: `Bearer ${credential}`,
-    },
-  });
-  if (!response.ok) return { available: false, profile: null };
-  const value = await response.json();
-  const rows = Array.isArray(value) ? value as BookingKycProfile[] : [];
-  return { available: true, profile: rows[0] ?? null };
+async function loadBookingKyc(env: Env, auth: Auth, clientId: string, purpose: "booking" | "status" = "booking"): Promise<BookingKycLookup> {
+  // The raw verification record includes sensitive identity fields. Employees
+  // must not have direct table access solely because of a client assignment.
+  // Use the existing Worker-only credential for scoped employee operations,
+  // just as for API-key booking. Client/member and Super Admin reads remain RLS-bound.
+  const allowed = canAccessClient(auth, clientId) && (auth.kind !== "api" || auth.clientId === clientId) &&
+    (purpose === "booking" ? hasScope(auth, "shipments.create")
+      : Boolean(auth.accessToken && (auth.audience === "client" || hasScope(auth, "kyc.read"))));
+  if (!allowed) return { available: false, profile: null };
+  const serviceLookup = auth.kind === "api" || (auth.audience === "employee" && !auth.system);
+  const credential = serviceLookup ? env.SUPABASE_SERVICE_ROLE_KEY : auth.accessToken;
+  if (!credential || !env.SUPABASE_URL) return { available: false, profile: null };
+  try {
+    const response = await fetch(`${env.SUPABASE_URL}/rest/v1/client_kyc_profiles?client_id=eq.${encodeURIComponent(clientId)}&select=status,gst_number,pan_number,aadhaar_number,kyc_version&limit=1`, {
+      headers: { apikey: serviceLookup ? credential : env.SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${credential}` },
+    });
+    if (!response.ok) return { available: false, profile: null };
+    const value = await response.json();
+    if (!Array.isArray(value) || value.length > 1) return { available: false, profile: null };
+    const profile = value[0] as BookingKycProfile | undefined;
+    if (profile !== undefined && (!profile || typeof profile !== "object" ||
+        ![profile.status, profile.gst_number, profile.pan_number, profile.aadhaar_number].every(field => field === null || typeof field === "string"))) return { available: false, profile: null };
+    return { available: true, profile: profile ?? null };
+  } catch {
+    // An unavailable upstream or malformed JSON must not look like missing KYC.
+    return { available: false, profile: null };
+  }
 }
 
 function bookingKycApproved(profile: BookingKycProfile | null) {
@@ -6117,15 +6127,20 @@ const worker = {
         if (!auth.accessToken || (auth.audience !== "client" && !hasScope(auth, "kyc.read"))) return error("FORBIDDEN", "KYC status permission required", 403, id, headers);
         const clientId = requireClient(auth, url.searchParams.get("client_id"));
         if (!clientId || !canAccessClient(auth, clientId)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
-        const rows = await supabaseGet<{ status: string | null; gst_number: string | null; pan_number: string | null; aadhaar_number: string | null; phone_verified_at: string | null }>(env, `client_kyc_profiles?client_id=eq.${encodeURIComponent(clientId)}&select=status,gst_number,pan_number,aadhaar_number,phone_verified_at&limit=1`, auth.accessToken);
-        const profile = rows[0];
+        // Reject explicit mismatched account selections rather than letting a
+        // legacy single-client fallback substitute a different tenant.
+        const requestedClient = url.searchParams.get("client_id")?.trim();
+        if (requestedClient && requestedClient !== clientId) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
+        const kycTestAccount = await isKycTestAccount(env, auth);
+        const lookup = kycTestAccount ? { available: true, profile: null } : await loadBookingKyc(env, auth, clientId, "status");
+        if (!lookup.available) return error("KYC_LOOKUP_UNAVAILABLE", "KYC status is temporarily unavailable. Please retry.", 503, id, headers);
+        const profile = lookup.profile;
         const missingFields = [
           profile?.status === "approved" ? null : "approval",
           profile?.gst_number?.trim() ? null : "GST",
           profile?.pan_number?.trim() ? null : "PAN",
           profile?.aadhaar_number ? null : "Aadhaar",
         ].filter((value): value is string => Boolean(value));
-        const kycTestAccount = await isKycTestAccount(env, auth);
         // Keep the existing exception account-specific: this test client is
         // already allow-listed by shipment creation, so the Client panel must
         // not disable its booking flow based on incomplete production KYC.
