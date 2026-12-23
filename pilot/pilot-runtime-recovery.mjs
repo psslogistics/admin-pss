@@ -124,20 +124,62 @@ try {
   // An employee-side retry after a lost response must refer to the same ticket.
   await first.db.prepare("INSERT INTO api_key_scopes (api_key_id, scope) VALUES ('pilot-owner','tickets.create')").run();
   const retryTitle = "Synthetic retry after lost response";
-  const submitTicket = () => source.dispatchFetch(api + "/v1/tickets", {
+  const submitTicket = (key = "pilot-create-ticket-retry", extra = {}, token = tokens[0][2]) => source.dispatchFetch(api + "/v1/tickets", {
     method: "POST",
-    headers: { Origin: origin, Authorization: "ApiKey " + tokens[0][2], "Content-Type": "application/json", "Idempotency-Key": "pilot-create-ticket-retry" },
-    body: JSON.stringify({ client_id: "pilot-a", title: retryTitle, description: "Synthetic pilot retry", priority: "normal" }),
+    headers: { Origin: origin, Authorization: "ApiKey " + token, "Content-Type": "application/json", "Idempotency-Key": key },
+    body: JSON.stringify({ client_id: "pilot-a", title: retryTitle, description: "Synthetic pilot retry", priority: "normal", ...extra }),
   });
-  const firstTicket = await submitTicket();
-  assert.equal(firstTicket.status, 201);
+  const tickets = await Promise.all(Array.from({length:16},()=>submitTicket()));
+  const ticketStatuses = tickets.map(r=>r.status);
+  console.log("16 concurrent identical support-ticket submissions:",JSON.stringify(ticketStatuses));
+  assert.ok(tickets.every(r=>r.status===201), JSON.stringify(ticketStatuses));
+  const persistedTickets = await first.db.prepare("SELECT COUNT(*) AS total FROM support_tickets WHERE title=?").bind(retryTitle).first();
+  console.log("Persisted tickets under stress:",persistedTickets.total);
+  assert.equal(persistedTickets.total,1);
+  const ticketPayloads=await Promise.all(tickets.map(r=>r.json()));
+  assert.ok(ticketPayloads.every(row=>JSON.stringify(row)===JSON.stringify(ticketPayloads[0])));
   const replayTicket = await submitTicket();
   assert.equal(replayTicket.status, 201);
   const replayId = (await replayTicket.json()).data.id;
+  assert.equal(replayId,ticketPayloads[0].data.id);
   const saved = await first.db.prepare("SELECT id FROM support_tickets WHERE title = ?").bind(retryTitle).all();
   assert.deepEqual(saved.results.map(row => row.id), [replayId]);
   const messages = await first.db.prepare("SELECT COUNT(*) AS total FROM support_messages WHERE ticket_id = ?").bind(replayId).first();
   assert.equal(messages.total, 1, "ticket replay does not duplicate its first message");
+  const respond = (key, message, token=tokens[0][2]) => source.dispatchFetch(api + "/v1/tickets/"+replayId+"/messages", {
+    method:"POST",headers:{Origin:origin,Authorization:"ApiKey "+token,"Content-Type":"application/json","Idempotency-Key":key},
+    body:JSON.stringify({message})
+  });
+  const replies=await Promise.all(Array.from({length:16},()=>respond("pilot-reply-race","One reply only")));
+  assert.ok(replies.every(r=>r.status===201),JSON.stringify(replies.map(r=>r.status)));
+  const replyPayloads=await Promise.all(replies.map(r=>r.json()));
+  assert.ok(replyPayloads.every(row=>JSON.stringify(row)===JSON.stringify(replyPayloads[0])));
+  assert.equal((await first.db.prepare("SELECT COUNT(*) AS total FROM support_messages WHERE ticket_id=?").bind(replayId).first()).total,2);
+  console.log("16 concurrent identical ticket replies returned one response and saved one reply.");
+  assert.equal((await respond("pilot-reply-race","Changed reply")).status,409);
+  assert.equal((await submitTicket("pilot-create-ticket-retry",{description:"Changed title or message"})).status,409);
+  assert.equal((await submitTicket("x".repeat(129))).status,400);
+  assert.equal((await respond("x".repeat(129),"Too-long key")).status,400);
+  await first.db.prepare("INSERT INTO api_key_scopes (api_key_id,scope) VALUES ('pilot-other','tickets.create')").run();
+  assert.equal((await respond("pilot-reply-race","One reply only",tokens[1][2])).status,404);
+  const otherTenantTicket=await submitTicket("pilot-create-ticket-retry",{client_id:"pilot-b"},tokens[1][2]);
+  assert.equal(otherTenantTicket.status,201);
+  const otherTicket=(await otherTenantTicket.json()).data;
+  assert.equal(otherTicket.client_id,"pilot-b");
+  assert.notEqual(otherTicket.id,replayId);
+  // A failed atomic write must not leave a ticket or a success response behind.
+  await first.db.prepare("CREATE TRIGGER pilot_ticket_message_failure BEFORE INSERT ON support_messages WHEN NEW.body='synthetic rollback' BEGIN SELECT RAISE(ABORT,'synthetic failed message'); END").run();
+  assert.equal((await submitTicket("pilot-ticket-failure",{title:"Rollback fixture",description:"synthetic rollback"})).status,500);
+  assert.equal((await first.db.prepare("SELECT COUNT(*) AS total FROM support_tickets WHERE title='Rollback fixture'").first()).total,0);
+  assert.equal((await first.db.prepare("SELECT COUNT(*) AS total FROM idempotency_keys WHERE idempotency_key='pilot-ticket-failure'").first()).total,0);
+  await first.db.prepare("DROP TRIGGER pilot_ticket_message_failure").run();
+  assert.equal((await submitTicket("pilot-ticket-failure",{title:"Rollback fixture",description:"synthetic rollback"})).status,201);
+  // Existing scoped expired rows may be reused without deleting another endpoint's data.
+  await first.db.prepare("UPDATE idempotency_keys SET expires_at='2000-01-01 00:00:00' WHERE idempotency_key='pilot-ticket-failure' AND endpoint='POST /v1/tickets'").run();
+  assert.equal((await submitTicket("pilot-ticket-failure",{title:"New ticket after expiry",description:"New request after 24h"})).status,201);
+  assert.equal((await first.db.prepare("SELECT COUNT(*) AS total FROM support_tickets WHERE title='New ticket after expiry'").first()).total,1);
+  console.log("Ticket/reply payload conflicts, foreign-client denial, rollback, retry and expired key reuse passed.");
+
 
   // Exercise the actual Miniflare R2 conditional PUT implementation, not only
   // the synthetic HTTP adapter used by the full booking fixture.
@@ -147,7 +189,8 @@ try {
     method:"POST",headers:{Origin:origin,Authorization:"ApiKey "+tokens[0][2],"Content-Type":"application/json","Idempotency-Key":uploadKey},
     body:JSON.stringify({documents:[stageDoc],...extra})
   });
-  const stages=await Promise.all([stage("pilot-stage-race"),stage("pilot-stage-race")]);
+  const stages=await Promise.all(Array.from({length:24},()=>stage("pilot-stage-race")));
+  console.log("24 concurrent identical stage submissions:",JSON.stringify(stages.map(r=>r.status)));
   assert.ok(stages.some(res=>res.status===201));
   assert.ok(stages.every(res=>[201,409].includes(res.status)));
   const staged=(await (await stage("pilot-stage-race")).json()).data.documents[0];
@@ -177,6 +220,11 @@ try {
   });
   await first.bucket.put(key, bytes, { httpMetadata: { contentType: "text/plain" }, customMetadata: { classification: "synthetic" } });
   await verifyDocument(source);
+  const mixed = await Promise.all(Array.from({length:36},(_,i)=>get(source, "/v1/documents/"+doc,tokens[i%3][2])));
+  const statuses = mixed.map(r=>r.status);
+  assert.deepEqual(statuses,Array.from({length:36},(_,i)=>[200,404,403][i%3]));
+  for (let i=0;i<mixed.length;i++) if(i%3===0) assert.equal(digest(Buffer.from(await mixed[i].arrayBuffer())),digest(bytes));
+  console.log("36 concurrent mixed-tenant private document reads passed: exact content for owner; foreign and unscoped denied.");
   const metadata = await first.db.prepare("SELECT * FROM shipment_documents WHERE id = ?").bind(doc).first();
   const object = await first.bucket.get(metadata.object_key);
   assert.ok(object);

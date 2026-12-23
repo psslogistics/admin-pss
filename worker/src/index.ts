@@ -8700,15 +8700,25 @@ const worker = {
         const ticket = await env.DB.prepare("SELECT client_id FROM support_tickets WHERE id = ? LIMIT 1").bind(ticketMessages[1]).first<{ client_id: string }>();
         if (!ticket || !canAccessClient(auth, ticket.client_id)) return error("NOT_FOUND", "Ticket not found", 404, id, headers);
         const payload = await bodyJson(request); const requestHash = await payloadFingerprint(payload); if (typeof payload.message !== "string" || !payload.message.trim()) return error("VALIDATION_ERROR", "Message is required", 400, id, headers);
-        const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
+        const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey || idempotencyKey.length > 128) return error("IDEMPOTENCY_KEY_REQUIRED", "A valid Idempotency-Key is required", 400, id, headers);
         const endpoint = `POST /v1/tickets/${ticketMessages[1]}/messages`; const existing = await idempotentResponse(env, idempotencyKey, ticket.client_id, endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
         const messageId = crypto.randomUUID();
         const serialized = JSON.stringify({ ok: true, data: { id: messageId, ticket_id: ticketMessages[1] }, request_id: id });
-        await env.DB.batch([
-          env.DB.prepare("INSERT INTO support_messages (id, ticket_id, author_user_id, body) VALUES (?, ?, ?, ?)").bind(messageId, ticketMessages[1], auth.userId ?? `api:${ticket.client_id}`, payload.message.trim()),
-          env.DB.prepare("UPDATE support_tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(ticketMessages[1]),
-          env.DB.prepare("INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))").bind(idempotencyKey, ticket.client_id, endpoint, requestHash, 201, serialized),
-        ]);
+        try {
+          await env.DB.batch([
+            // Remove only this expired key and claim the response before mutating.
+            env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(idempotencyKey,ticket.client_id,endpoint),
+            env.DB.prepare("INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))").bind(idempotencyKey, ticket.client_id, endpoint, requestHash, 201, serialized),
+            env.DB.prepare("INSERT INTO support_messages (id, ticket_id, author_user_id, body) VALUES (?, ?, ?, ?)").bind(messageId, ticketMessages[1], auth.userId ?? `api:${ticket.client_id}`, payload.message.trim()),
+            env.DB.prepare("UPDATE support_tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(ticketMessages[1]),
+          ]);
+        } catch (cause) {
+          // A concurrent request may have committed the same atomic write.
+          // Return its response (or a payload conflict) rather than another 500.
+          const raced = await idempotentResponse(env, idempotencyKey, ticket.client_id, endpoint, requestHash);
+          if (raced) return new Response(raced.response_body, { status: raced.response_status, headers: { ...headers, "content-type": "application/json" } });
+          throw cause;
+        }
         await audit(env, ctx, auth, id, "ticket.message_created", "ticket", ticketMessages[1], { client_id: ticket.client_id });
         return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
       }
@@ -8721,17 +8731,27 @@ const worker = {
         const priority = String(payload.priority ?? "normal").trim().toLowerCase();
         if (!["normal", "high", "urgent"].includes(priority)) return error("VALIDATION_ERROR", "Ticket priority must be normal, high, or urgent", 400, id, headers);
         if (payload.shipment_id !== undefined && !(await shipmentBelongsToClient(env, payload.shipment_id, clientId))) return error("NOT_FOUND", "Shipment not found", 404, id, headers);
-        const key = request.headers.get("Idempotency-Key"); if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
+        const key = request.headers.get("Idempotency-Key"); if (!key || key.length > 128) return error("IDEMPOTENCY_KEY_REQUIRED", "A valid Idempotency-Key is required", 400, id, headers);
         const existing = await idempotentResponse(env, key, clientId, "POST /v1/tickets", requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
         const ticketId = crypto.randomUUID();
         const initialMessageId = crypto.randomUUID();
         const endpoint = "POST /v1/tickets";
         const serialized = JSON.stringify({ ok: true, data: { id: ticketId, client_id: clientId, status: "open", priority, escalation_state: "normal" }, request_id: id });
-        await env.DB.batch([
-          env.DB.prepare("INSERT INTO support_tickets (id, client_id, shipment_id, title, description, priority, status, sla_due_at, escalation_state, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, 'open', datetime(CURRENT_TIMESTAMP, CASE ? WHEN 'urgent' THEN '+4 hours' WHEN 'high' THEN '+8 hours' ELSE '+24 hours' END), 'normal', ?)").bind(ticketId, clientId, typeof payload.shipment_id === "string" ? payload.shipment_id : null, payload.title.trim(), payload.description.trim(), priority, priority, auth.userId ?? `api:${clientId}`),
-          env.DB.prepare("INSERT INTO support_messages (id, ticket_id, author_user_id, body) VALUES (?, ?, ?, ?)").bind(initialMessageId, ticketId, auth.userId ?? `api:${clientId}`, payload.description.trim()),
-          env.DB.prepare("INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))").bind(key, clientId, endpoint, requestHash, 201, serialized),
-        ]);
+        try {
+          await env.DB.batch([
+            // Remove only this expired key and claim the response before mutating.
+            env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(key,clientId,endpoint),
+            env.DB.prepare("INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))").bind(key, clientId, endpoint, requestHash, 201, serialized),
+            env.DB.prepare("INSERT INTO support_tickets (id, client_id, shipment_id, title, description, priority, status, sla_due_at, escalation_state, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, 'open', datetime(CURRENT_TIMESTAMP, CASE ? WHEN 'urgent' THEN '+4 hours' WHEN 'high' THEN '+8 hours' ELSE '+24 hours' END), 'normal', ?)").bind(ticketId, clientId, typeof payload.shipment_id === "string" ? payload.shipment_id : null, payload.title.trim(), payload.description.trim(), priority, priority, auth.userId ?? `api:${clientId}`),
+            env.DB.prepare("INSERT INTO support_messages (id, ticket_id, author_user_id, body) VALUES (?, ?, ?, ?)").bind(initialMessageId, ticketId, auth.userId ?? `api:${clientId}`, payload.description.trim()),
+          ]);
+        } catch (cause) {
+          // A concurrent request may have committed the same atomic write.
+          // Return its response (or a payload conflict) rather than another 500.
+          const raced = await idempotentResponse(env, key, clientId, endpoint, requestHash);
+          if (raced) return new Response(raced.response_body, { status: raced.response_status, headers: { ...headers, "content-type": "application/json" } });
+          throw cause;
+        }
         await audit(env, ctx, auth, id, "ticket.created", "ticket", ticketId, { client_id: clientId });
         return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
       }
