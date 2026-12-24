@@ -1,3 +1,4 @@
+import { readBoundedRequestBytes, readBoundedRequestText } from "./bounded-request-body";
 import { parseIntegrationPage, integrationPageQuery, shapeIntegrationPage } from "./integration-workspace";
 import { parseTrackonAccountCredential, verifiedTrackonTrackingEndpoint, fetchTrackonTracking } from "./trackon-tracking";
 import { employeeWorkspaceOriginSlug, workspaceIdentityMatches } from "../../lib/auth/workspace-host-policy";
@@ -141,7 +142,17 @@ function textBytes(value: string) { return new TextEncoder().encode(value); }
 function hex(bytes: Uint8Array) { return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join(""); }
 async function sha256(value: string) { return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", textBytes(value)))); }
 function timingSafeEqual(left: string, right: string) { const a = textBytes(left); const b = textBytes(right); const length = Math.max(a.length, b.length); let result = a.length ^ b.length; for (let index = 0; index < length; index += 1) result |= (a[index] ?? 0) ^ (b[index] ?? 0); return result === 0; }
-async function hmac(secret: string, payload: string) { const key = await crypto.subtle.importKey("raw", textBytes(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]); return hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, textBytes(payload)))); }
+async function hmac(secret: string, payload: Uint8Array<ArrayBuffer>) { const key = await crypto.subtle.importKey("raw", textBytes(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]); return hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, payload))); }
+async function validWebhookHmac(secret:string,provided:string,rawBytes:Uint8Array<ArrayBuffer>) {
+  const signature=provided.replace(/^sha256=/,"");
+  if(timingSafeEqual(signature,await hmac(secret,rawBytes)))return true;
+  // Request.text() historically stripped a leading UTF-8 BOM before signing.
+  // Preserve that exact legacy representation for valid BOM-prefixed bodies;
+  // neither JSON nor the event deduplication text changes. Never normalize
+  // arbitrary malformed bytes, whitespace, field order or Unicode.
+  return rawBytes.length>=3&&rawBytes[0]===0xef&&rawBytes[1]===0xbb&&rawBytes[2]===0xbf
+    &&timingSafeEqual(signature,await hmac(secret,rawBytes.subarray(3)));
+}
 function documentSignatureMatches(contentType: string, bytes: Uint8Array) {
   const startsWith = (...values: number[]) => values.every((value, index) => bytes[index] === value);
   if (contentType === "application/pdf") {
@@ -503,11 +514,22 @@ async function employeeCanBeAssigned(env: Env, auth: Auth, employeeId: unknown, 
   return assignments.length > 0;
 }
 async function bodyJson(request: Request, maxBytes = 1024 * 1024) {
-  const length = Number(request.headers.get("content-length") ?? 0);
-  if (length > maxBytes) throw new Error("PAYLOAD_TOO_LARGE");
-  const bytes = await request.arrayBuffer();
-  if (bytes.byteLength > maxBytes) throw new Error("PAYLOAD_TOO_LARGE");
-  try { return JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>; } catch { throw new Error("INVALID_JSON"); }
+  const body = await readBoundedRequestText(request,maxBytes);
+  let parsed:unknown;try { parsed=JSON.parse(body); } catch { throw new Error("INVALID_JSON"); }
+  if(!parsed||typeof parsed!=="object"||Array.isArray(parsed))throw new Error("INVALID_JSON_OBJECT");
+  return parsed as Record<string,unknown>;
+}
+// Public webhooks run before the authenticated route catch. Map bounded reads
+// locally without logging request content, signatures or stream errors.
+async function readWebhookBody(request: Request, requestIdValue:string, headers:HeadersInit, label=false) {
+  try {
+    const bytes=await readBoundedRequestBytes(request,1024*1024);
+    return { bytes, text:new TextDecoder("utf-8",{fatal:true}).decode(bytes) };
+  } catch(caught) {
+    return caught instanceof Error && caught.message==="PAYLOAD_TOO_LARGE"
+      ? error("PAYLOAD_TOO_LARGE",label?"Label callback payload is too large":"Webhook payload is too large",413,requestIdValue,headers)
+      : error("INVALID_REQUEST_BODY",label?"Label callback payload could not be read":"Webhook payload could not be read",400,requestIdValue,headers);
+  }
 }
 async function audit(env: Env, ctx: ExecutionContext, auth: Auth, requestIdValue: string, eventType: string, entityType: string, entityId: string, metadata: Record<string, unknown> = {}) {
   const clientId = typeof metadata.client_id === "string" ? metadata.client_id : auth.clientId ?? null;
@@ -4780,14 +4802,14 @@ async function reconcileDeferredShipmentBilling(env: Env, cron: string) {
   }
   if (pending.results.length) console.log(JSON.stringify({ job: "shipment_billing_reconciliation", cron, candidates: pending.results.length, completed, deferred }));
 }
-async function verifyWebhook(request: Request, env: Env, provider: "delhivery" | "ekart" | "trackon", rawBody: string) {
+async function verifyWebhook(request: Request, env: Env, provider: "delhivery" | "ekart" | "trackon", rawBytes: Uint8Array<ArrayBuffer>) {
   const secret = provider === "delhivery" ? env.DELHIVERY_WEBHOOK_SECRET : provider === "ekart" ? env.EKART_WEBHOOK_SECRET : (env as unknown as Record<string, unknown>).TRACKON_WEBHOOK_SECRET as string | undefined;
   if (!secret) return false;
   const tokenHeader = provider === "delhivery" ? request.headers.get("X-Delhivery-Webhook-Token") ?? request.headers.get("X-Webhook-Token") : provider === "trackon" ? request.headers.get("X-Trackon-Webhook-Token") ?? request.headers.get("X-Webhook-Token") : null;
   if (tokenHeader && timingSafeEqual(tokenHeader.trim(), secret.trim())) return true;
   const provided = request.headers.get("X-Webhook-Signature") ?? request.headers.get("X-Signature") ?? "";
   if (!provided) return false;
-  return timingSafeEqual(provided.replace(/^sha256=/, ""), await hmac(secret, rawBody));
+  return validWebhookHmac(secret,provided,rawBytes);
 }
 
 function rivigoWebhookCredentials(env: Env) {
@@ -4800,13 +4822,13 @@ function rivigoWebhookCredentials(env: Env) {
   } catch { return null; }
 }
 
-async function verifyRivigoWebhook(request: Request, env: Env, rawBody: string, payload: Record<string, unknown>) {
+async function verifyRivigoWebhook(request: Request, env: Env, rawBytes: Uint8Array<ArrayBuffer>, payload: Record<string, unknown>) {
   const secret = env.RIVIGO_WEBHOOK_SECRET?.trim();
   if (secret) {
     const token = request.headers.get("X-Rivigo-Webhook-Token") ?? request.headers.get("X-Webhook-Token");
     if (token && timingSafeEqual(token.trim(), secret)) return true;
     const provided = request.headers.get("X-Webhook-Signature") ?? request.headers.get("X-Signature") ?? "";
-    if (provided && timingSafeEqual(provided.replace(/^sha256=/, ""), await hmac(secret, rawBody))) return true;
+    if (provided && await validWebhookHmac(secret,provided,rawBytes)) return true;
     return false;
   }
   // Rivigo's portal form does not expose a signing-secret field. In that mode,
@@ -4829,12 +4851,13 @@ function rivigoWebhookDetails(payload: Record<string, unknown>) {
 }
 
 async function handleRivigoWebhook(request: Request, env: Env, requestIdValue: string, headers: HeadersInit) {
-  const rawBody = await request.text();
-  if (rawBody.length > 1024 * 1024) return error("PAYLOAD_TOO_LARGE", "Webhook payload is too large", 413, requestIdValue, headers);
+  const body = await readWebhookBody(request,requestIdValue,headers);
+  if(body instanceof Response)return body;
+  const rawBody=body.text;
   let payload: Record<string, unknown>;
   try { payload = JSON.parse(rawBody) as Record<string, unknown>; } catch { return error("INVALID_JSON", "Webhook payload must be valid JSON", 400, requestIdValue, headers); }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return error("VALIDATION_ERROR", "Webhook payload must be an object", 400, requestIdValue, headers);
-  if (!await verifyRivigoWebhook(request, env, rawBody, payload)) return error("INVALID_SIGNATURE", "Webhook authentication is invalid", 401, requestIdValue, headers);
+  if (!await verifyRivigoWebhook(request, env, body.bytes, payload)) return error("INVALID_SIGNATURE", "Webhook authentication is invalid", 401, requestIdValue, headers);
   const details = rivigoWebhookDetails(payload);
   const eventId = `rivigo:${String(payload.ReferenceId ?? payload.referenceId ?? details.reference ?? "unknown").trim()}:${await sha256(rawBody).then((value) => value.slice(0, 16))}`;
   const stored = await env.DB.prepare("INSERT OR IGNORE INTO webhook_events (id, provider, event_id, event_type, payload, signature_valid, status) VALUES (?, 'rivigo', ?, ?, ?, 1, 'received')").bind(crypto.randomUUID(), eventId, details.eventName, rawBody).run();
@@ -5080,8 +5103,9 @@ function delhiveryCallbackAssetHeaders(value: string, tokenValue: string | null)
 }
 
 async function handleDelhiveryLabelWebhook(request: Request, env: Env, requestIdValue: string, headers: HeadersInit) {
-  const rawBody = await request.text();
-  if (rawBody.length > 1024 * 1024) return error("PAYLOAD_TOO_LARGE", "Label callback payload is too large", 413, requestIdValue, headers);
+  const body = await readWebhookBody(request,requestIdValue,headers,true);
+  if(body instanceof Response)return body;
+  const rawBody=body.text;
   let payload: Record<string, unknown>;
   try { payload = JSON.parse(rawBody) as Record<string, unknown>; } catch { return error("INVALID_JSON", "Label callback payload must be valid JSON", 400, requestIdValue, headers); }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return error("VALIDATION_ERROR", "Label callback payload must be an object", 400, requestIdValue, headers);
@@ -5363,9 +5387,10 @@ async function handleProviderWebhook(request: Request, env: Env, provider: "delh
   // accept or store its body until an independently verified webhook contract
   // can bind events to the exact tenant and courier account.
   if (String(provider)==="trackon") return error("TRACKON_WEBHOOK_NOT_VERIFIED","Trackon webhook contract is not yet verified",503,requestIdValue,headers);
-  const rawBody = await request.text();
-  if (rawBody.length > 1024 * 1024) return error("PAYLOAD_TOO_LARGE", "Webhook payload is too large", 413, requestIdValue, headers);
-  if (!await verifyWebhook(request, env, provider, rawBody)) return error("INVALID_SIGNATURE", "Webhook signature is invalid", 401, requestIdValue, headers);
+  const body = await readWebhookBody(request,requestIdValue,headers);
+  if(body instanceof Response)return body;
+  const rawBody=body.text;
+  if (!await verifyWebhook(request, env, provider, body.bytes)) return error("INVALID_SIGNATURE", "Webhook signature is invalid", 401, requestIdValue, headers);
   let payload: Record<string, unknown>;
   try { payload = JSON.parse(rawBody) as Record<string, unknown>; } catch { return error("INVALID_JSON", "Webhook payload must be valid JSON", 400, requestIdValue, headers); }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return error("VALIDATION_ERROR", "Webhook payload must be an object", 400, requestIdValue, headers);
@@ -5461,9 +5486,10 @@ async function handleProviderWebhook(request: Request, env: Env, provider: "delh
 }
 
 async function handleDelhiveryDocumentWebhook(request: Request, env: Env, requestIdValue: string, headers: HeadersInit) {
-  const rawBody = await request.text();
-  if (rawBody.length > 1024 * 1024) return error("PAYLOAD_TOO_LARGE", "Webhook payload is too large", 413, requestIdValue, headers);
-  if (!await verifyWebhook(request, env, "delhivery", rawBody)) return error("INVALID_SIGNATURE", "Webhook signature is invalid", 401, requestIdValue, headers);
+  const body = await readWebhookBody(request,requestIdValue,headers);
+  if(body instanceof Response)return body;
+  const rawBody=body.text;
+  if (!await verifyWebhook(request, env, "delhivery", body.bytes)) return error("INVALID_SIGNATURE", "Webhook signature is invalid", 401, requestIdValue, headers);
   let payload: Record<string, unknown>;
   try { payload = JSON.parse(rawBody) as Record<string, unknown>; } catch { return error("INVALID_JSON", "Webhook payload must be valid JSON", 400, requestIdValue, headers); }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return error("VALIDATION_ERROR", "Webhook payload must be an object", 400, requestIdValue, headers);
@@ -10467,10 +10493,13 @@ const worker = {
 
       return error("NOT_FOUND", "Not found", 404, id, headers);
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : "UNKNOWN_ERROR"; const publicMessage = message === "PAYLOAD_TOO_LARGE" ? "Payload too large" : message === "INVALID_JSON" ? "Invalid JSON body" : "Request failed";
+      const message = caught instanceof Error ? caught.message : "UNKNOWN_ERROR";
+      if(message==="PAYLOAD_TOO_LARGE")return error("PAYLOAD_TOO_LARGE","Payload too large",413,id,headers);
+      if(message==="INVALID_JSON_OBJECT")return error("VALIDATION_ERROR","JSON body must be an object",400,id,headers);
+      if(message==="INVALID_JSON"||message==="INVALID_REQUEST_BODY")return error(message,message==="INVALID_JSON"?"Invalid JSON body":"Request body could not be read",400,id,headers);
       console.error(JSON.stringify({ request_id: id, error: message, route }));
       if (isD1QuotaError(message)) return error("DATABASE_QUOTA_EXCEEDED", "Production data is temporarily unavailable because the database daily limit has been reached. Upgrade the Cloudflare Workers plan or retry after the UTC quota reset.", 503, id, headers);
-      return error(message === "PAYLOAD_TOO_LARGE" ? "PAYLOAD_TOO_LARGE" : message === "INVALID_JSON" ? "INVALID_JSON" : "INTERNAL_ERROR", publicMessage, message === "PAYLOAD_TOO_LARGE" ? 413 : message === "INVALID_JSON" ? 400 : 500, id, headers, message);
+      return error("INTERNAL_ERROR", "Request failed", 500, id, headers, message);
     }
   },
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {

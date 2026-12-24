@@ -1,3 +1,4 @@
+import { readBoundedRequestText } from "./bounded-request-body";
 type Frequency = "daily" | "weekly" | "monthly";
 export type ReportSchedule = {id:string;owner_user_id:string;client_id:string;recipient_email:string;frequency:Frequency;local_time:string;time_zone:string;state:"paused"|"active"|"needs_review";next_run_at:number|null;created_at:number;updated_at:number;archived_at:number|null;request_key:string};
 type ReportActor = {kind:"api"|"user";userId?:string;system:boolean;roles:Set<string>;permissions:Set<string>;clientIds:Set<string>};
@@ -34,10 +35,10 @@ function json(value:unknown,status:number,headers:HeadersInit){return new Respon
 function fail(status:number,code:string,message:string,id:string,headers:HeadersInit){return json({ok:false,error:{code,message,user_safe_message:message,category:status===403?"permission":status>=500?"server":"request",request_id:id,retryable:false,stale_data:false}},status,headers);}
 function actorAllowed(actor:ReportActor,client:string){return actor.kind==="user"&&Boolean(actor.userId)&&(actor.system||(actor.roles.has("employee")&&actor.clientIds.has(client)&&requiredPermissions.every(permission=>actor.permissions.has(permission))));}
 function safeSchedule(row:ReportSchedule){const {request_key:_key,...safe}=row;return safe;}
-async function readBody(request:Request):Promise<Record<string,unknown>|null>{try{const data=await request.text();if(data.length>8192)return null;const body=JSON.parse(data);return body&&typeof body==="object"&&!Array.isArray(body)?body:null;}catch{return null;}}
+async function readBody(request:Request):Promise<Record<string,unknown>|null>{try{const data=await readBoundedRequestText(request,8192);const body=JSON.parse(data);return body&&typeof body==="object"&&!Array.isArray(body)?body:null;}catch(caught){if(caught instanceof Error&&caught.message==="PAYLOAD_TOO_LARGE")throw caught;return null;}}
 export async function handleReportEmailSchedules(request:Request,route:string,env:ReportEmailEnvironment,actor:ReportActor,id:string,headers:HeadersInit,audit?: (action:string,recordId:string,details:Record<string,unknown>)=>Promise<void>):Promise<Response>{
  const url=new URL(request.url);const isList=route==="/report-email-schedules";const itemId=route.match(/^\/report-email-schedules\/([^/]+)$/)?.[1];
- const body=request.method==="POST"||request.method==="PATCH"?await readBody(request):null;
+ let body:Record<string,unknown>|null;try{body=request.method==="POST"||request.method==="PATCH"?await readBody(request):null;}catch{return fail(413,"PAYLOAD_TOO_LARGE","Report scheduling request is too large.",id,headers);}
  if((request.method==="POST"||request.method==="PATCH")&&!body)return fail(400,"REPORT_SCHEDULE_INVALID","Provide a valid report scheduling request.",id,headers);
  const client=String((request.method==="GET"?url.searchParams.get("client_id"):body?.client_id)??"").trim();
  if(!uuid.test(client))return fail(400,"REPORT_SCHEDULE_CLIENT_REQUIRED","Select exactly one client for email reporting.",id,headers);

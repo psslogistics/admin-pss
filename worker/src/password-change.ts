@@ -1,3 +1,4 @@
+import { readBoundedRequestText } from "./bounded-request-body";
 // Passwords travel only to the configured Supabase Auth endpoint using the
 // caller's bearer token. No password, token, body hash, or raw provider message
 // is stored or logged. The service key is used only for exact-profile CAS.
@@ -86,10 +87,8 @@ export async function changeAuthenticatedPassword(request: Request, env: Passwor
   if(actor.kind!=="user"||!actor.userId||!actor.accessToken||!uuid.test(actor.userId))return fail(403,"PASSWORD_CHANGE_USER_REQUIRED","A signed-in user is required.");
   let input:unknown;
   try{
-    if(Number(request.headers.get("content-length")??0)>4096)return fail(413,"PASSWORD_CHANGE_TOO_LARGE","Password change request is too large.");
-    const bytes=await request.arrayBuffer();if(bytes.byteLength>4096)return fail(413,"PASSWORD_CHANGE_TOO_LARGE","Password change request is too large.");
-    input=JSON.parse(new TextDecoder().decode(bytes));
-  }catch{return fail(400,"PASSWORD_CHANGE_INVALID","Invalid password change request.");}
+    input=JSON.parse(await readBoundedRequestText(request,4096));
+  }catch(caught){if(caught instanceof Error&&caught.message==="PAYLOAD_TOO_LARGE")return fail(413,"PASSWORD_CHANGE_TOO_LARGE","Password change request is too large.");return fail(400,"PASSWORD_CHANGE_INVALID","Invalid password change request.");}
   if(!input||typeof input!=="object"||Array.isArray(input))return fail(400,"PASSWORD_CHANGE_INVALID","Invalid password change request.");
   const body=input as Record<string,unknown>;
   if(Object.keys(body).some(key=>!["password","expected_user_id","expected_session_id","required"].includes(key))||
