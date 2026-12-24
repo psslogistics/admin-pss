@@ -9616,12 +9616,24 @@ const worker = {
         if (!hasRole(auth, ["super_admin"]) || !hasScope(auth, "pricing.publish")) return error("FORBIDDEN", "Pricing publication permission required", 403, id, headers);
         const version = await env.DB.prepare("SELECT id, client_id, status, source_rate_card_ids_json FROM pricing_versions WHERE id = ? AND provider = 'delhivery' AND service_level = 'b2b' LIMIT 1").bind(pricingVersionPublish[1]).first<{ id: string; client_id: string; status: string; source_rate_card_ids_json: string | null }>();
         if (!version || !canAccessClient(auth, version.client_id)) return error("NOT_FOUND", "Pricing version not found", 404, id, headers);
-        if (version.status === "active") return json({ ok: true, data: { id: version.id, client_id: version.client_id, status: "active" } }, 200, headers);
-        if (version.status !== "draft") return error("CONFLICT", "Only a draft pricing version can be published", 409, id, headers);
-        const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
-        const requestHash = await payloadFingerprint(await bodyJson(request)); const endpoint = `POST /v1/pricing/versions/${version.id}/publish`; const existing = await idempotentResponse(env, idempotencyKey, auth.userId ?? "system", endpoint, requestHash);
-        if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
-        const previousActive = await env.DB.prepare("SELECT source_rate_card_ids_json FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active' AND datetime(effective_at) <= CURRENT_TIMESTAMP ORDER BY datetime(effective_at) DESC LIMIT 1").bind(version.client_id).first<{ source_rate_card_ids_json: string | null }>();
+        const idempotencyKey = request.headers.get("Idempotency-Key");
+        if (!idempotencyKey && version.status === "active") return json({ok:true,data:{id:version.id,client_id:version.client_id,status:"active"}},200,headers);
+        if (!idempotencyKey || idempotencyKey.length>128) return error("IDEMPOTENCY_KEY_REQUIRED","A valid Idempotency-Key is required",400,id,headers);
+        const body = await bodyJson(request); const actor = auth.userId ?? "system";
+        const requestHash = await payloadFingerprint(body); const endpoint = `POST /v1/pricing/versions/${version.id}/publish`;
+        const existing = await idempotentResponse(env,idempotencyKey,actor,endpoint,requestHash);
+        if (existing) return new Response(existing.response_body,{status:existing.response_status,headers:{...headers,"content-type":"application/json"}});
+        if (version.status === "active") return json({ok:true,data:{id:version.id,client_id:version.client_id,status:"active"}},200,headers);
+        if (version.status !== "draft") return error("CONFLICT","Only a draft pricing version can be published",409,id,headers);
+        const expectedActive = body.expected_active_version_id;
+        if (expectedActive!==undefined && expectedActive!==null && (typeof expectedActive!=="string" || !expectedActive.trim() || expectedActive.length>128)) return error("VALIDATION_ERROR","Expected active pricing version must be an exact ID or null",400,id,headers);
+        const previousActive = await env.DB.prepare("SELECT id, source_rate_card_ids_json FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active' AND datetime(effective_at) <= CURRENT_TIMESTAMP ORDER BY datetime(effective_at) DESC LIMIT 1").bind(version.client_id).first<{id:string;source_rate_card_ids_json:string|null}>();
+        const previousId = previousActive?.id ?? null;
+        if(expectedActive!==undefined && expectedActive!==previousId) {
+          const raced=await idempotentResponse(env,idempotencyKey,actor,endpoint,requestHash);
+          if(raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+          return error("CONFLICT","Active pricing changed since review. Reload before publishing.",409,id,headers);
+        }
         if (!previousActive) {
           let draftSources: Record<string, unknown> = {};
           try { draftSources = JSON.parse(version.source_rate_card_ids_json ?? "{}") ?? {}; } catch { /* legacy */ }
@@ -9632,22 +9644,48 @@ const worker = {
           const sources = (raw: string | null) => { try { return JSON.parse(raw ?? "{}") as Record<string, SourceRef> ?? {}; } catch { return {}; } };
           const activeSources = sources(previousActive.source_rate_card_ids_json);
           const draftSources = sources(version.source_rate_card_ids_json);
-          const changed = Object.entries(draftSources).some(([scope, card]) => scope !== "other" && (activeSources[scope]?.id !== card?.id || Date.parse(activeSources[scope]?.updated_at ?? "") !== Date.parse(card?.updated_at ?? "")));
+          const changed = [...new Set([...Object.keys(draftSources),...Object.keys(activeSources)])].some(scope => scope!=="other" && (activeSources[scope]?.id!==draftSources[scope]?.id || Date.parse(activeSources[scope]?.updated_at ?? "")!==Date.parse(draftSources[scope]?.updated_at ?? "")));
+          const exactRows = (id:string) => env.DB.prepare("SELECT account_scope,origin_zone,destination_zone,rate_per_kg FROM pricing_rate_matrix WHERE version_id=? AND account_scope<>'other' ORDER BY account_scope,origin_zone,destination_zone").bind(id).all();
+          const [activeRows,draftRows] = await Promise.all([exactRows(previousActive.id),exactRows(version.id)]);
+          if(JSON.stringify(activeRows.results)!==JSON.stringify(draftRows.results)) return error("CONFLICT","This draft no longer matches current exact courier rates. Use the reviewed courier workflow before publishing.",409,id,headers);
           if (changed) return error("CONFLICT", "This draft changes a courier source. Use the reviewed courier workflow before publishing.", 409, id, headers);
         }
-        await env.DB.batch([
-          env.DB.prepare(`DELETE FROM pricing_charge_rules WHERE version_id = ? AND substr(code, 1, ?) = ? AND EXISTS
-            (SELECT 1 FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active')`)
-            .bind(version.id, CLIENT_CHARGE_PREFIX.length, CLIENT_CHARGE_PREFIX, version.client_id),
-          env.DB.prepare(`INSERT INTO pricing_charge_rules (id, version_id, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order)
-            SELECT lower(hex(randomblob(16))), ?, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order
-            FROM pricing_charge_rules WHERE substr(code, 1, ?) = ? AND version_id = (SELECT id FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active' ORDER BY datetime(effective_at) DESC LIMIT 1)`)
-            .bind(version.id, CLIENT_CHARGE_PREFIX.length, CLIENT_CHARGE_PREFIX, version.client_id),
-          env.DB.prepare("UPDATE pricing_versions SET status = 'retired', updated_at = CURRENT_TIMESTAMP WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active'").bind(version.client_id),
-          env.DB.prepare("UPDATE pricing_versions SET status = 'active', published_by_user_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(auth.userId ?? "system", version.id),
-        ]);
-        const serialized = JSON.stringify({ ok: true, data: { id: version.id, client_id: version.client_id, status: "active" }, request_id: id });
-        await saveIdempotent(env, idempotencyKey, auth.userId ?? "system", endpoint, 200, serialized, requestHash);
+        const serialized = JSON.stringify({ok:true,data:{id:version.id,client_id:version.client_id,status:"active"},request_id:id});
+        // Transaction-local draft claim. The temporary status is never observable
+        // outside a successful D1 batch: it is promoted to active in the same
+        // transaction or rolled back. Every dependent write requires this
+        // exact claim; a retry cannot delete policy from an already-active draft.
+        const claim = "publishing:"+crypto.randomUUID();
+        const writes = [env.DB.prepare(`UPDATE pricing_versions SET status=? WHERE id=? AND client_id=? AND status='draft'
+          AND COALESCE((SELECT id FROM pricing_versions WHERE client_id=? AND provider='delhivery' AND service_level='b2b' AND status='active' AND datetime(effective_at)<=CURRENT_TIMESTAMP ORDER BY datetime(effective_at) DESC LIMIT 1),'')=?`)
+          .bind(claim,version.id,version.client_id,version.client_id,previousId??"")];
+        if(previousId) writes.push(
+          env.DB.prepare("DELETE FROM pricing_charge_rules WHERE version_id=? AND substr(code,1,?)=? AND EXISTS (SELECT 1 FROM pricing_versions WHERE id=? AND status=?)").bind(version.id,CLIENT_CHARGE_PREFIX.length,CLIENT_CHARGE_PREFIX,version.id,claim),
+          env.DB.prepare(`INSERT INTO pricing_charge_rules (id,version_id,code,label,calculation_type,value,basis,minimum_value,maximum_value,enabled,marker,condition,display_order)
+            SELECT lower(hex(randomblob(16))),?,code,label,calculation_type,value,basis,minimum_value,maximum_value,enabled,marker,condition,display_order
+            FROM pricing_charge_rules WHERE substr(code,1,?)=? AND version_id=? AND EXISTS(SELECT 1 FROM pricing_versions WHERE id=? AND status=?)`).bind(version.id,CLIENT_CHARGE_PREFIX.length,CLIENT_CHARGE_PREFIX,previousId,version.id,claim)
+        );
+        writes.push(
+          env.DB.prepare("UPDATE pricing_versions SET status='retired',updated_at=CURRENT_TIMESTAMP WHERE client_id=? AND provider='delhivery' AND service_level='b2b' AND status='active' AND EXISTS(SELECT 1 FROM pricing_versions WHERE id=? AND status=?)").bind(version.client_id,version.id,claim),
+          env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP AND EXISTS(SELECT 1 FROM pricing_versions WHERE id=? AND status=?)").bind(idempotencyKey,actor,endpoint,version.id,claim),
+          env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at)
+            SELECT ?,?,?,?,200,?,datetime('now','+24 hours') WHERE EXISTS(SELECT 1 FROM pricing_versions WHERE id=? AND status=?)`).bind(idempotencyKey,actor,endpoint,requestHash,serialized,version.id,claim),
+          env.DB.prepare("UPDATE pricing_versions SET status='active',published_by_user_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status=?").bind(actor,version.id,claim)
+        );
+        let changed=false;
+        try {
+          const results=await env.DB.batch(writes);
+          changed=Boolean(results[0]?.meta?.changes);
+        } catch(cause) {
+          const raced=await idempotentResponse(env,idempotencyKey,actor,endpoint,requestHash);
+          if(raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+          throw cause;
+        }
+        if(!changed) {
+          const raced=await idempotentResponse(env,idempotencyKey,actor,endpoint,requestHash);
+          if(raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+          return error("CONFLICT","Draft or active pricing changed during publication. Reload and review before retrying.",409,id,headers);
+        }
         await audit(env, ctx, auth, id, "pricing.version_published", "pricing_version", version.id, { client_id: version.client_id });
         return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
       }
@@ -9659,9 +9697,14 @@ const worker = {
         if (!hasRole(auth, ["super_admin"]) || !hasScope(auth, "pricing.manage")) return error("FORBIDDEN", "Pricing management permission required", 403, id, headers);
         const payload = await bodyJson(request, 2 * 1024 * 1024); const clientId = requireClient(auth, payload.client_id);
         if (!clientId) return error("VALIDATION_ERROR", "A client is required", 400, id, headers);
-        const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
-        const requestHash = await payloadFingerprint(payload); const endpoint = "POST /v1/pricing/versions"; const existing = await idempotentResponse(env, idempotencyKey, auth.userId ?? "system", endpoint, requestHash);
+        const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey || idempotencyKey.length > 128) return error("IDEMPOTENCY_KEY_REQUIRED", "A valid Idempotency-Key is required", 400, id, headers);
+        const actor = auth.userId ?? "system";
+        const requestHash = await payloadFingerprint(payload); const endpoint = "POST /v1/pricing/versions"; const existing = await idempotentResponse(env, idempotencyKey, actor, endpoint, requestHash);
         if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
+        const expectedActive = payload.expected_active_version_id;
+        if (expectedActive !== undefined && expectedActive !== null && (typeof expectedActive !== "string" || !expectedActive.trim() || expectedActive.length > 128)) return error("VALIDATION_ERROR", "Expected active pricing version must be an exact ID or null", 400, id, headers);
+        const sourceTimestamp = payload.expected_source_rate_card_updated_at;
+        if (sourceTimestamp !== undefined && (typeof sourceTimestamp !== "string" || !Number.isFinite(Date.parse(sourceTimestamp)))) return error("VALIDATION_ERROR", "Expected source revision must be a valid timestamp", 400, id, headers);
         const legacySourceRateCardId = typeof payload.source_rate_card_id === "string" ? payload.source_rate_card_id.trim() : "";
         const suppliedSourceIds = payload.source_rate_card_ids && typeof payload.source_rate_card_ids === "object" ? payload.source_rate_card_ids as Record<string, unknown> : {};
         const sourceRateCardIds: Record<string, string> = Object.fromEntries(Object.entries(suppliedSourceIds).map(([account, value]) => [account === "04" || account === "08" || account === "other" ? account : account.trim().toUpperCase().replace(/\s+/g, " "), String(value ?? "").trim()]).filter(([account, value]) => Boolean(value) && /^(04|08|other|[A-Z0-9][A-Z0-9 ._-]{1,99})$/.test(account)));
@@ -9675,7 +9718,18 @@ const worker = {
         if (sourceCardEntries.some(([, card]) => !card)) return error("NOT_FOUND", "Each selected source rate card must belong to this client and its mapped provider account", 404, id, headers);
         const sourceCards = Object.fromEntries(sourceCardEntries) as Record<string, { id: string; account_code: string; object_path: string; original_filename: string; updated_at: string }>;
         const sourceRateCard = sourceCards.other ?? Object.values(sourceCards)[0];
+        if (sourceTimestamp !== undefined && (!sourceCards.other || Date.parse(sourceCards.other.updated_at) !== Date.parse(sourceTimestamp as string))) {
+          const raced = await idempotentResponse(env,idempotencyKey,actor,endpoint,requestHash);
+          if(raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+          return error("CONFLICT","The selected shared source changed. Reload and review before publishing.",409,id,headers);
+        }
         const activeScopeVersion = await env.DB.prepare("SELECT id, source_rate_card_ids_json FROM pricing_versions WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active' AND datetime(effective_at) <= CURRENT_TIMESTAMP ORDER BY datetime(effective_at) DESC LIMIT 1").bind(clientId).first<{ id: string; source_rate_card_ids_json: string | null }>();
+        const activeVersionId = activeScopeVersion?.id ?? null;
+        if (expectedActive !== undefined && expectedActive !== activeVersionId) {
+          const raced = await idempotentResponse(env,idempotencyKey,actor,endpoint,requestHash);
+          if(raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+          return error("CONFLICT","Active pricing changed since review. Reload before publishing.",409,id,headers);
+        }
         if (!activeScopeVersion && Object.keys(sourceCards).some(scope => scope !== "other")) return error("CONFLICT", "Publish an approved shared baseline first, then review exact courier workbooks separately.", 409, id, headers);
         if (activeScopeVersion) {
           let prior: typeof sourceCards = {};
@@ -9724,15 +9778,20 @@ const worker = {
         const requestedStatus = payload.status === "draft" ? "draft" : payload.status === undefined || payload.status === "active" ? "active" : "invalid";
         if (requestedStatus === "invalid") return error("VALIDATION_ERROR", "Pricing version status must be draft or active", 400, id, headers);
         const validAccounts = [...new Set(["other", ...Object.keys(sourceRateCardIds), ...Object.keys(rateMatrices)])]; const versionId = crypto.randomUUID(); const now = new Date().toISOString();
-        const statements = [ ...(requestedStatus === "active" ? [env.DB.prepare("UPDATE pricing_versions SET status = 'retired', updated_at = CURRENT_TIMESTAMP WHERE client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active'").bind(clientId)] : []), env.DB.prepare("INSERT INTO pricing_versions (id, client_id, provider, service_level, status, effective_at, source_rate_card_id, source_rate_card_ids_json, source_rate_card_object_path, source_rate_card_filename, source_rate_card_uploaded_at, minimum_weight_kg, volumetric_divisor, gst_percent, created_by_user_id, published_by_user_id) VALUES (?, ?, 'delhivery', 'b2b', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(versionId, clientId, "draft", now, sourceRateCardIds.other ?? sourceRateCard.id, JSON.stringify(sourceCards), sourceRateCard.object_path, sourceRateCard.original_filename, sourceRateCard.updated_at, minimumWeight, volumetricDivisor, gstPercent, auth.userId ?? "system", requestedStatus === "active" ? auth.userId ?? "system" : null)];
+        // Atomic optimistic revision check in the insert itself. All dependent
+        // writes are conditional on this candidate's existence; the idempotent
+        // response is written in the same D1 transaction as the version.
+        const statements = [env.DB.prepare(`INSERT INTO pricing_versions (id, client_id, provider, service_level, status, effective_at, source_rate_card_id, source_rate_card_ids_json, source_rate_card_object_path, source_rate_card_filename, source_rate_card_uploaded_at, minimum_weight_kg, volumetric_divisor, gst_percent, created_by_user_id, published_by_user_id)
+          SELECT ?, ?, 'delhivery', 'b2b', 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          WHERE COALESCE((SELECT id FROM pricing_versions WHERE client_id=? AND provider='delhivery' AND service_level='b2b' AND status='active' AND datetime(effective_at)<=CURRENT_TIMESTAMP ORDER BY datetime(effective_at) DESC LIMIT 1),'')=?`)
+          .bind(versionId,clientId,now,sourceRateCardIds.other ?? sourceRateCard.id,JSON.stringify(sourceCards),sourceRateCard.object_path,sourceRateCard.original_filename,sourceRateCard.updated_at,minimumWeight,volumetricDivisor,gstPercent,actor,requestedStatus==="active"?actor:null,clientId,activeVersionId ?? "")];
         if (requestedStatus === "active") {
-          statements.shift();
-          statements.push(env.DB.prepare(`INSERT INTO pricing_charge_rules (id, version_id, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order)
-            SELECT lower(hex(randomblob(16))), ?, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order
-            FROM pricing_charge_rules WHERE substr(code, 1, ?) = ? AND version_id = (SELECT id FROM pricing_versions WHERE id <> ? AND client_id = ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active' ORDER BY datetime(effective_at) DESC LIMIT 1)`)
-            .bind(versionId, CLIENT_CHARGE_PREFIX.length, CLIENT_CHARGE_PREFIX, versionId, clientId));
-          statements.push(env.DB.prepare("UPDATE pricing_versions SET status = 'retired', updated_at = CURRENT_TIMESTAMP WHERE client_id = ? AND id <> ? AND provider = 'delhivery' AND service_level = 'b2b' AND status = 'active'").bind(clientId, versionId));
-          statements.push(env.DB.prepare("UPDATE pricing_versions SET status = 'active' WHERE id = ?").bind(versionId));
+          if(activeVersionId) statements.push(env.DB.prepare(`INSERT INTO pricing_charge_rules (id,version_id,code,label,calculation_type,value,basis,minimum_value,maximum_value,enabled,marker,condition,display_order)
+            SELECT lower(hex(randomblob(16))), ?, code,label,calculation_type,value,basis,minimum_value,maximum_value,enabled,marker,condition,display_order
+            FROM pricing_charge_rules WHERE substr(code,1,?)=? AND version_id=? AND EXISTS (SELECT 1 FROM pricing_versions WHERE id=?)`)
+            .bind(versionId,CLIENT_CHARGE_PREFIX.length,CLIENT_CHARGE_PREFIX,activeVersionId,versionId));
+          statements.push(env.DB.prepare("UPDATE pricing_versions SET status='retired', updated_at=CURRENT_TIMESTAMP WHERE client_id=? AND id<>? AND provider='delhivery' AND service_level='b2b' AND status='active' AND EXISTS (SELECT 1 FROM pricing_versions WHERE id=?)").bind(clientId,versionId,versionId));
+          statements.push(env.DB.prepare("UPDATE pricing_versions SET status='active' WHERE id=?").bind(versionId));
         }
         for (const account of validAccounts) {
           const suppliedRows = Array.isArray(rateMatrices[account]) ? rateMatrices[account] as Array<Record<string, unknown>> : [];
@@ -9747,19 +9806,36 @@ const worker = {
             const key = `${origin}->${destination}`;
             if (!expectedKeys.has(key) || suppliedKeys.has(key)) return error("VALIDATION_ERROR", `The ${account} rate matrix contains an invalid or duplicate lane`, 400, id, headers);
             suppliedKeys.add(key);
-            statements.push(env.DB.prepare("INSERT INTO pricing_rate_matrix (id, version_id, account_scope, origin_zone, destination_zone, rate_per_kg) VALUES (?, ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), versionId, account, origin, destination, rate));
+            statements.push(env.DB.prepare("INSERT INTO pricing_rate_matrix (id, version_id, account_scope, origin_zone, destination_zone, rate_per_kg) SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM pricing_versions WHERE id=?)").bind(crypto.randomUUID(), versionId, account, origin, destination, rate, versionId));
           }
         }
         for (const rule of chargeRules as Array<Record<string, unknown>>) {
           const code = String(rule.code ?? "").trim(); const label = String(rule.label ?? code).trim(); const kind = String(rule.calculation_type ?? rule.kind ?? "fixed"); const value = Number(rule.value ?? 0);
           if (!code || !label || !["fixed", "percent", "per_kg", "minimum", "maximum"].includes(kind) || !Number.isFinite(value)) return error("VALIDATION_ERROR", "Every charge rule needs a valid code, label, type, and value", 400, id, headers);
           const condition = rule.condition === "oda_or_opa" || rule.condition === "rto" ? rule.condition : null;
-          statements.push(env.DB.prepare("INSERT INTO pricing_charge_rules (id, version_id, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), versionId, code, label, kind, value, String(rule.basis ?? "freight"), rule.minimum === undefined ? null : Number(rule.minimum), rule.maximum === undefined ? null : Number(rule.maximum), rule.enabled === false ? 0 : 1, rule.marker === "*" ? "*" : null, condition, Number(rule.display_order ?? 0)));
+          statements.push(env.DB.prepare("INSERT INTO pricing_charge_rules (id, version_id, code, label, calculation_type, value, basis, minimum_value, maximum_value, enabled, marker, condition, display_order) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM pricing_versions WHERE id=?)").bind(crypto.randomUUID(), versionId, code, label, kind, value, String(rule.basis ?? "freight"), rule.minimum === undefined ? null : Number(rule.minimum), rule.maximum === undefined ? null : Number(rule.maximum), rule.enabled === false ? 0 : 1, rule.marker === "*" ? "*" : null, condition, Number(rule.display_order ?? 0), versionId));
         }
-        await env.DB.batch(statements);
-        await audit(env, ctx, auth, id, requestedStatus === "active" ? "pricing.version_published" : "pricing.version_drafted", "pricing_version", versionId, { client_id: clientId, account_scopes: validAccounts, charge_rule_count: chargeRules.length });
         const serialized = JSON.stringify({ ok: true, data: { id: versionId, client_id: clientId, provider: "delhivery", service_level: "b2b", status: requestedStatus, effective_at: now }, request_id: id });
-        await saveIdempotent(env, idempotencyKey, auth.userId ?? "system", endpoint, 201, serialized, requestHash);
+        statements.push(
+          env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP AND EXISTS (SELECT 1 FROM pricing_versions WHERE id=?)").bind(idempotencyKey,actor,endpoint,versionId),
+          env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at)
+            SELECT ?,?,?,?,201,?,datetime('now','+24 hours') WHERE EXISTS(SELECT 1 FROM pricing_versions WHERE id=?)`).bind(idempotencyKey,actor,endpoint,requestHash,serialized,versionId)
+        );
+        let changed = false;
+        try {
+          const result = await env.DB.batch(statements);
+          changed = Boolean(result[0]?.meta?.changes);
+        } catch (cause) {
+          const raced = await idempotentResponse(env,idempotencyKey,actor,endpoint,requestHash);
+          if(raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+          throw cause;
+        }
+        if (!changed) {
+          const raced = await idempotentResponse(env,idempotencyKey,actor,endpoint,requestHash);
+          if(raced) return new Response(raced.response_body,{status:raced.response_status,headers:{...headers,"content-type":"application/json"}});
+          return error("CONFLICT","Active pricing changed during publication. Reload and review before retrying.",409,id,headers);
+        }
+        await audit(env,ctx,auth,id,requestedStatus==="active"?"pricing.version_published":"pricing.version_drafted","pricing_version",versionId,{client_id:clientId,account_scopes:validAccounts,charge_rule_count:chargeRules.length});
         return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
       }
       if (route === "/pricing/overrides" && request.method === "POST") {
