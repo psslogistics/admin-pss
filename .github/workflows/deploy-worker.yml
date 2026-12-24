@@ -59,6 +59,9 @@ jobs:
       - name: Verify KYC privacy and booking authorization
         timeout-minutes: 5
         run: node --experimental-strip-types --test worker/tools/kyc-privacy-http.test.mjs
+      - name: Verify atomic shared pricing and draft activation concurrency
+        timeout-minutes: 5
+        run: node --experimental-strip-types --test worker/tools/shared-pricing-concurrency.test.mjs
       - name: Repair known invoice-reference migration drift
         run: >-
           npx wrangler d1 execute psslogisticsdatabase --remote
