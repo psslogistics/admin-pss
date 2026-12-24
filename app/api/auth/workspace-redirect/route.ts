@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
-import { resolveEmployeeWorkspaceRedirect } from '@/lib/auth/workspace-redirect';
 
-export async function GET(request: Request) {
-  const redirectTo = await resolveEmployeeWorkspaceRedirect(request);
-  return NextResponse.json({ ok: true, redirect_to: redirectTo }, { headers: { 'Cache-Control': 'no-store' } });
+// Compatibility for an older cached login client. Shared sessions never
+// automatically cross to a unique hostname or carry their cookies there.
+export async function GET() {
+  return NextResponse.json({ ok: true, redirect_to: null }, { headers: { 'Cache-Control': 'private, no-store' } });
 }

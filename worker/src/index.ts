@@ -1,5 +1,7 @@
 import { parseIntegrationPage, integrationPageQuery, shapeIntegrationPage } from "./integration-workspace";
 import { parseTrackonAccountCredential, verifiedTrackonTrackingEndpoint, fetchTrackonTracking } from "./trackon-tracking";
+import { employeeWorkspaceOriginSlug, workspaceIdentityMatches } from "../../lib/auth/workspace-host-policy";
+import { changeAuthenticatedPassword } from "./password-change";
 import { CLIENT_CHARGE_PREFIX, COURIER_GST_CODE, COURIER_MIN_WEIGHT_CODE, COURIER_DIVISOR_CODE, COLOADER_WAREHOUSE_PREFIX, SOURCE_REVIEW_RULES, courierChargePrefix, resolveClientChargeOverrides, validateClientChargeOverrides } from "./client-charge-overrides";
 import { accountOdaRules, calculatePssRate, clientOdaMinimumOverride, DEFAULT_ODA_MINIMUM, defaultRateRows, ODA_CLIENT_OVERRIDE_RULE, validOdaMinimum, normalizeLegacySharedB2BMinimum, standardB2BRiskCharges, usesStandardB2BFreightFloor, type ChargeRule, type PricingAccount } from "./pricing-engine";
 import { canonicalDelhiveryWarehouseName, delhiveryFacilityMatches, isVerifiedDelhiveryWarehouse } from "./warehouse-identity";
@@ -126,11 +128,12 @@ type DelhiveryServiceabilityResult = {
 };
 
 function allowedOrigins(env: Env) { return new Set((env.ALLOWED_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean)); }
-function originAllowed(request: Request, env: Env) { const origin = request.headers.get("Origin"); return !origin || allowedOrigins(env).has(origin); }
+function isApprovedBrowserOrigin(origin: string, env: Env) { return allowedOrigins(env).has(origin) || employeeWorkspaceOriginSlug(origin) !== null; }
+function originAllowed(request: Request, env: Env) { const origin = request.headers.get("Origin"); return !origin || isApprovedBrowserOrigin(origin, env); }
 function corsHeaders(request: Request, env: Env): HeadersInit {
   const origin = request.headers.get("Origin");
   const headers: Record<string, string> = { "access-control-allow-headers": "Authorization, Content-Type, Idempotency-Key, X-Webhook-Signature, X-Delhivery-Webhook-Token", "access-control-allow-methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS", "access-control-max-age": "86400", "x-content-type-options": "nosniff", "x-frame-options": "DENY", "referrer-policy": "no-referrer", vary: "Origin" };
-  if (origin && allowedOrigins(env).has(origin)) headers["access-control-allow-origin"] = origin;
+  if (origin && isApprovedBrowserOrigin(origin, env)) headers["access-control-allow-origin"] = origin;
   return headers;
 }
 function withCors(request: Request, env: Env, headers: HeadersInit = {}) { return { ...corsHeaders(request, env), ...headers }; }
@@ -5744,6 +5747,20 @@ const worker = {
     if (!url.pathname.startsWith("/v1/")) return error("NOT_FOUND", "Not found", 404, id, headers);
     const auth = await authenticate(request, env);
     if (!auth) return error("AUTHENTICATION_REQUIRED", "Authentication required", 401, id, headers);
+    const workspaceSlug = employeeWorkspaceOriginSlug(request.headers.get("Origin"));
+    if (workspaceSlug) {
+      // Existing global bearer/API authentication still applies. Origin is only
+      // an additional workspace restriction, never proof of employee identity.
+      if (auth.kind !== "user" || auth.system || !auth.userId || !auth.accessToken || !auth.roles.has("employee")) return error("WORKSPACE_ACCESS_DENIED", "This employee workspace is not assigned to your account", 403, id, headers);
+      try {
+        const [context, employees] = await Promise.all([
+          supabaseRpc<unknown>(env, "get_auth_context", auth.accessToken),
+          supabaseGet<unknown>(env, `employee_profiles?user_id=eq.${encodeURIComponent(auth.userId)}&select=user_id,workspace_slug,employment_status`, auth.accessToken),
+        ]);
+        if (employees.length !== 1 || !workspaceIdentityMatches(workspaceSlug, auth.userId, context, employees[0])) return error("WORKSPACE_ACCESS_DENIED", "This employee workspace is not assigned to your account", 403, id, headers);
+      } catch { return error("WORKSPACE_ACCESS_UNAVAILABLE", "Employee workspace access could not be verified", 503, id, headers); }
+    }
+    if (url.pathname === "/v1/auth/password-change" && request.method === "POST") return changeAuthenticatedPassword(request, env, auth, id, headers);
     if (auth.kind === "api" && auth.apiKeyId && auth.clientId) {
       ctx.waitUntil(Promise.all([
         env.DB.prepare("UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?").bind(auth.apiKeyId).run(),

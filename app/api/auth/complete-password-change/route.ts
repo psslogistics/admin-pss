@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
+import { getRecoveryActor } from "@/lib/auth/recovery-actor";
 
+const headers = { "Cache-Control": "private, no-store" };
+// Compatibility with older UI only. Never clear the flag independently of a
+// successful password update. The new reset route completes and verifies both.
 export async function POST() {
-  const supabase = await createClient();
-  const claimsResult = await supabase.auth.getClaims();
-  if (!claimsResult.data?.claims?.sub) return NextResponse.json({ error: "You must be signed in." }, { status: 401 });
-  const { error } = await supabase.rpc("complete_password_change");
-  if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-  return NextResponse.json({ ok: true });
+  const actor = await getRecoveryActor();
+  if (!actor.ok) return NextResponse.json({ error: actor.error }, { status: actor.status, headers });
+  if (actor.profile.must_change_password !== false) return NextResponse.json({ error: "Complete the password update from the reset screen first." }, { status: 409, headers });
+  return NextResponse.json({ ok: true }, { headers });
 }

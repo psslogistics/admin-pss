@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths:
       - 'worker/**'
+      - 'lib/auth/workspace-host-policy.ts'
       - 'package-lock.json'
       - 'package.json'
       - '.github/workflows/deploy-worker.yml'
@@ -27,6 +28,22 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Verify employee workspace access and password change
+        timeout-minutes: 5
+        run: |
+          node --experimental-strip-types --test worker/tools/employee-workspace-policy.test.mjs worker/tools/employee-workspace-origin-http.test.mjs worker/tools/employee-recovery-proof.test.mjs worker/tools/password-change-http.test.mjs
+          node worker/tools/admin-api-auth-inventory.mjs
+      - name: Verify actual Employee workspace routes using isolated loopback services
+        timeout-minutes: 10
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:18791
+          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: synthetic-local-publishable
+          NEXT_PUBLIC_PSS_API_URL: http://127.0.0.1:18792
+          SUPABASE_SERVICE_ROLE_KEY: synthetic-local-service
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          npm exec -- next build --webpack
+          node worker/tools/employee-workspace-next-http.test.mjs
       - name: Verify provider weight reconciliation
         run: npm run test:provider-weight
       - name: Verify shipment billing reconciliation

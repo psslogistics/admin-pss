@@ -1,35 +1,26 @@
-const workspaceSlugPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const reservedWorkspaceSlugs = new Set(["www", "api", "employee", "client", "admin", "master", "auth"]);
+import { classifyWorkspaceHost, type WorkspaceHost } from "./workspace-host-policy";
+export { normalizeWorkspaceSlug, workspaceHost, SHARED_EMPLOYEE_SIGN_IN } from "./workspace-host-policy";
 
-export function workspaceRootDomain() {
-  return (process.env.NEXT_PUBLIC_WORKSPACE_ROOT_DOMAIN || "psslogistics.in").toLowerCase().replace(/^\.+|\.+$/g, "");
+export function classifyRequestHost(authority: string | null | undefined): WorkspaceHost {
+  return classifyWorkspaceHost(authority, [process.env.VERCEL_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL, process.env.VERCEL_BRANCH_URL]);
 }
 
-export function employeePortalHost() {
-  return (process.env.NEXT_PUBLIC_EMPLOYEE_PORTAL_HOST || `employee.${workspaceRootDomain()}`).toLowerCase();
-}
-
-export function normalizeWorkspaceSlug(value: unknown) {
-  const slug = String(value ?? "").trim().toLowerCase();
-  return workspaceSlugPattern.test(slug) && !reservedWorkspaceSlugs.has(slug) ? slug : null;
-}
-
-export function workspaceHost(value: unknown) {
-  const slug = normalizeWorkspaceSlug(value);
-  return slug ? `${slug}.${workspaceRootDomain()}` : null;
-}
-
-export function isEmployeePortalHost(hostname: string) {
-  return hostname.toLowerCase().split(":")[0] === employeePortalHost();
-}
-
-export function authCookieDomain(hostname: string) {
-  const host = hostname.toLowerCase().split(":")[0];
-  const root = workspaceRootDomain();
-  return host === root || host.endsWith(`.${root}`) ? `.${root}` : undefined;
+/** Existing shared-domain sessions retain their legacy scope; unique workspaces
+ * use a distinct host-only cookie storage key. They never consume a shared root
+ * cookie or another employee's workspace session. */
+export function authCookieOptions(authority: string, secure: boolean) {
+  if (classifyWorkspaceHost(authority).kind === "workspace") {
+    return { name: "__Host-pss-employee-auth", path: "/", sameSite: "lax" as const, secure: true };
+  }
+  const hostname = authority.toLowerCase().split(":")[0];
+  const root = "psslogistics.in";
+  return { ...(hostname === root || hostname.endsWith(`.${root}`) ? { domain: `.${root}` } : {}), sameSite: "lax" as const, secure };
 }
 
 export function safeNextPath(value: string | null) {
-  if (!value || !value.startsWith("/") || value.startsWith("//")) return "/dashboard";
+  if (!value || !value.startsWith("/") || value.startsWith("//") || /[\\\x00-\x1f\x7f]/.test(value)) return "/dashboard";
+  try {
+    if (new URL(value, "https://workspace.invalid").origin !== "https://workspace.invalid") return "/dashboard";
+  } catch { return "/dashboard"; }
   return value;
 }
