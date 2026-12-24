@@ -7,6 +7,7 @@ import { accountOdaRules, calculatePssRate, clientOdaMinimumOverride, DEFAULT_OD
 import { canonicalDelhiveryWarehouseName, delhiveryFacilityMatches, isVerifiedDelhiveryWarehouse } from "./warehouse-identity";
 import { evaluateDelhiveryServiceability, serviceabilityCacheKey } from "./serviceability";
 import { providerManagedShipmentFields } from "./shipment-protection";
+import { uploadShipmentDocument, readPincodeSourceBytes } from "./document-upload";
 import { canReadProviderAccountPoliciesForPickup, shapeProviderAccountsForPickup } from "./pickup-account-access";
 import { alternateDelhiveryB2bBase, delhiveryFreightBreakupUrl, resolveDelhiveryCostReference } from "./provider-cost-lookup";
 import { ticketUpdatePermissions } from "./ticket-update-policy";
@@ -7874,7 +7875,7 @@ const worker = {
         const shipmentOwner = await env.DB.prepare("SELECT client_id FROM shipments WHERE id = ? LIMIT 1").bind(shipmentId).first<{ client_id: string }>();
         if (!shipmentOwner || shipmentOwner.client_id !== clientId) return error("NOT_FOUND", "Shipment not found", 404, id, headers);
         const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
-        const endpoint = "POST /v1/documents"; const existing = await idempotentResponse(env, idempotencyKey, clientId, endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
+        if (idempotencyKey.length > 128) return error("IDEMPOTENCY_KEY_INVALID", "Idempotency-Key must be 1 to 128 characters", 400, id, headers);
         if (encoded.length > 14 * 1024 * 1024) return error("PAYLOAD_TOO_LARGE", "Document is too large", 413, id, headers);
         const base64 = encoded.includes(",") ? encoded.slice(encoded.indexOf(",") + 1) : encoded;
         if (!/^[A-Za-z0-9+/]*={0,2}$/.test(base64) || base64.length % 4 === 1) return error("VALIDATION_ERROR", "File content is not valid base64", 400, id, headers);
@@ -7882,17 +7883,13 @@ const worker = {
         try { binary = atob(base64); } catch { return error("VALIDATION_ERROR", "File content is not valid base64", 400, id, headers); }
         const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0)); if (bytes.byteLength > 10 * 1024 * 1024) return error("PAYLOAD_TOO_LARGE", "Document is larger than 10 MB", 413, id, headers);
         if (!documentSignatureMatches(contentType, bytes)) return error("VALIDATION_ERROR", "File content does not match the declared document type", 400, id, headers);
-        const documentId = crypto.randomUUID(); const objectKey = `clients/${clientId}/shipments/${shipmentId}/${documentId}-${name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-        await env.FILES.put(objectKey, bytes, { httpMetadata: { contentType } });
-        try {
-          await env.DB.prepare("INSERT INTO shipment_documents (id, shipment_id, client_id, object_key, original_filename, content_type, file_size_bytes, uploaded_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind(documentId, shipmentId, clientId, objectKey, name, contentType, bytes.byteLength, auth.userId ?? `api:${clientId}`).run();
-        } catch (caught) {
-          await env.FILES.delete(objectKey).catch(() => undefined);
-          throw caught;
-        }
-        await audit(env, ctx, auth, id, "document.created", "document", documentId, { client_id: clientId, shipment_id: shipmentId });
-        const serialized = JSON.stringify({ ok: true, data: { id: documentId, shipment_id: shipmentId, name, size: bytes.byteLength }, request_id: id }); await saveIdempotent(env, idempotencyKey, clientId, endpoint, 201, serialized, requestHash);
-        return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
+        const result=await uploadShipmentDocument(env,{clientId,shipmentId,name,contentType,bytes,key:idempotencyKey,requestHash,actorId:auth.userId ?? `api:${clientId}`,requestId:id});
+        if(result.serialized!==undefined)return new Response(result.serialized,{status:result.status,headers:{...headers,"content-type":"application/json"}});
+        const uploadErrorCode=result.code??"DOCUMENT_UPLOAD_UNCONFIRMED",uploadErrorMessage=result.message??"Document upload could not be confirmed. Retry with the same Idempotency-Key.";
+        // A conflicting payload or unexpected object is not a retryable busy
+        // condition. Exact replays instead get a bounded Retry-After hint.
+        if(["IDEMPOTENCY_KEY_REUSED","DOCUMENT_OBJECT_CONFLICT"].includes(uploadErrorCode))return json({ok:false,error:{code:uploadErrorCode,category:"request",message:uploadErrorMessage,user_safe_message:uploadErrorMessage,technical_message:uploadErrorMessage,request_id:id,retryable:false,stale_data:false},request_id:id},result.status,headers);
+        return error(uploadErrorCode,uploadErrorMessage,result.status,id,result.retryAfter?{...headers,"retry-after":result.retryAfter,"access-control-expose-headers":"Retry-After"}:headers);
       }
       const documentMatch = route.match(/^\/documents\/([^/]+)$/);
       if (documentMatch && request.method === "GET") {
@@ -9330,10 +9327,13 @@ const worker = {
         if (!hasRole(auth, ["super_admin"]) || !hasScope(auth, "pricing.manage")) return error("FORBIDDEN", "Pricing management permission required", 403, id, headers);
         const dataset = await env.DB.prepare("SELECT id, source_filename, status FROM delhivery_b2b_pincode_datasets WHERE id = ? LIMIT 1").bind(pincodeDatasetSource[1]).first<{ id: string; source_filename: string; status: string }>();
         if (!dataset || dataset.status !== "staging") return error("NOT_FOUND", "Staging pincode dataset not found", 404, id, headers);
-        const contentType = request.headers.get("content-type") ?? "text/csv"; const contentLength = Number(request.headers.get("content-length") ?? 0);
-        if (contentLength > 25 * 1024 * 1024) return error("PAYLOAD_TOO_LARGE", "The source file must be 25 MB or smaller", 413, id, headers);
+        const contentType = request.headers.get("content-type") ?? "text/csv";
+        let sourceBytes:Uint8Array;
+        try { sourceBytes=await readPincodeSourceBytes(request,25 * 1024 * 1024); }
+        catch(caught){ if(caught instanceof Error && caught.message==="PAYLOAD_TOO_LARGE")return error("PAYLOAD_TOO_LARGE","The source file must be 25 MB or smaller",413,id,headers); return error("INVALID_REQUEST_BODY","The source file could not be read",400,id,headers); }
+        if(!sourceBytes.byteLength)return error("VALIDATION_ERROR","The source file must not be empty",400,id,headers);
         const safeFilename = dataset.source_filename.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-160) || "source.csv"; const objectKey = `data-imports/delhivery-b2b-pincode/${dataset.id}/${safeFilename}`;
-        await env.FILES.put(objectKey, request.body, { httpMetadata: { contentType }, customMetadata: { datasetId: dataset.id, uploadedBy: auth.userId ?? "system" } });
+        await env.FILES.put(objectKey,sourceBytes,{ httpMetadata: { contentType }, customMetadata: { datasetId: dataset.id, uploadedBy: auth.userId ?? "system" } });
         await env.DB.prepare("UPDATE delhivery_b2b_pincode_datasets SET source_object_key = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(objectKey, dataset.id).run();
         return json({ ok: true, data: { id: dataset.id, source_object_key: objectKey } }, 200, headers);
       }
