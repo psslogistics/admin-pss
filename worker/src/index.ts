@@ -9,7 +9,7 @@ import { canonicalDelhiveryWarehouseName, delhiveryFacilityMatches, isVerifiedDe
 import { evaluateDelhiveryServiceability, serviceabilityCacheKey } from "./serviceability";
 import { providerManagedShipmentFields } from "./shipment-protection";
 import { uploadShipmentDocument, readPincodeSourceBytes } from "./document-upload";
-import { rateBucketForPath } from "./rate-limit-paths";
+import { rateBucketForPath, KNOWN_STATIC_RATE_PATHS } from "./rate-limit-paths";
 import { canReadProviderAccountPoliciesForPickup, shapeProviderAccountsForPickup } from "./pickup-account-access";
 import { alternateDelhiveryB2bBase, delhiveryFreightBreakupUrl, resolveDelhiveryCostReference } from "./provider-cost-lookup";
 import { ticketUpdatePermissions } from "./ticket-update-policy";
@@ -107,6 +107,7 @@ const isTestFlag = (value: unknown) => value === true || value === false || valu
 const testFlagNumber = (value: unknown) => value === true || value === 1 || value === "1" ? 1 : 0;
 const error = (code: string, message: string, status: number, requestId: string, headers: HeadersInit = {}, technicalMessage = message) => { const normalized = code.toUpperCase(); const category = status === 401 ? "auth" : status === 403 ? "permission" : normalized.includes("CONFIG") || normalized.includes("CREDENTIAL") ? "configuration" : normalized.includes("PROVIDER") || normalized.includes("DELHIVERY") ? "provider" : status >= 500 ? "server" : status === 408 || status === 429 ? "network" : "request"; const retryable = status === 408 || status === 409 || status === 429 || status >= 500 || category === "provider"; return json({ ok: false, error: { code, category, message, user_safe_message: message, technical_message: technicalMessage, provider_code: category === "provider" ? code : undefined, request_id: requestId, retryable, stale_data: false }, request_id: requestId }, status, headers); };
 const isD1QuotaError = (message: string) => /D1_ERROR: Your account has exceeded D1's free tier daily row (read|write) limit/i.test(message);
+const safeUnexpectedRouteLabel = (path: string) => KNOWN_STATIC_RATE_PATHS.some(route=>route===path)?path:"dynamic-or-unmatched";
 const requestId = (request: Request) => request.headers.get("cf-ray") ?? crypto.randomUUID();
 const userAuthInFlight = new Map<string, Promise<Auth | null>>();
 const userAuthCache = new Map<string, { expiresAt: number; value: Auth | null }>();
@@ -10512,9 +10513,15 @@ const worker = {
       if(message==="PAYLOAD_TOO_LARGE")return error("PAYLOAD_TOO_LARGE","Payload too large",413,id,headers);
       if(message==="INVALID_JSON_OBJECT")return error("VALIDATION_ERROR","JSON body must be an object",400,id,headers);
       if(message==="INVALID_JSON"||message==="INVALID_REQUEST_BODY")return error(message,message==="INVALID_JSON"?"Invalid JSON body":"Request body could not be read",400,id,headers);
-      console.error(JSON.stringify({ request_id: id, error: message, route }));
-      if (isD1QuotaError(message)) return error("DATABASE_QUOTA_EXCEEDED", "Production data is temporarily unavailable because the database daily limit has been reached. Upgrade the Cloudflare Workers plan or retry after the UTC quota reset.", 503, id, headers);
-      return error("INTERNAL_ERROR", "Request failed", 500, id, headers, message);
+      // Unexpected database/upstream exceptions may contain private rows,
+      // connection details or response bodies. Preserve the correlation ID
+      // and a bounded operator reason, never the raw exception or path IDs.
+      const quotaExceeded=isD1QuotaError(message);
+      const safeRoute=safeUnexpectedRouteLabel(route);
+      const safeReason=quotaExceeded?"database_quota_exceeded":/^D1_ERROR:/i.test(message)?"unexpected_database_error":"unexpected_internal_error";
+      console.error(JSON.stringify({request_id:id,error:quotaExceeded?"DATABASE_QUOTA_EXCEEDED":"INTERNAL_ERROR",reason:safeReason,route:safeRoute}));
+      if (quotaExceeded) return error("DATABASE_QUOTA_EXCEEDED", "Production data is temporarily unavailable because the database daily limit has been reached. Upgrade the Cloudflare Workers plan or retry after the UTC quota reset.", 503, id, headers);
+      return error("INTERNAL_ERROR", "Request failed", 500, id, headers, "Unexpected internal error. Share the request ID with support.");
     }
   },
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {

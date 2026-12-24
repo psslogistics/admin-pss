@@ -26,5 +26,7 @@ jobs:
         run: npm ci
       - name: Verify atomic rate admission and route inventory
         run: node --experimental-strip-types --test worker/tools/atomic-rate-limit-http.test.mjs worker/tools/rate-limit-paths-contract.test.mjs
+      - name: Verify unexpected internal error redaction
+        run: node --experimental-strip-types --test worker/tools/generic-error-redaction-http.test.mjs
       - name: Verify staged safety and recovery without deployment credentials
         run: node pilot/run.mjs

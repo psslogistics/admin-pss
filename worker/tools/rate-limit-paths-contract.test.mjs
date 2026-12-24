@@ -18,7 +18,7 @@ test("rate-path recognition covers every static and dynamic dispatcher shape",as
   if(ts.isCallExpression(n)){
    const expr=n.expression;
    if(ts.isPropertyAccessExpression(expr)){const target=expr.expression,method=expr.name.text;if(route(target)&&method==="match")pattern(n.arguments[0]);else if(method==="test"&&n.arguments.length===1&&route(n.arguments[0]))pattern(target);else if(route(target)){assert.ok(["endsWith","slice"].includes(method),"Unhandled route method: "+n.getText(source));internalUses.push(n.getText(source))}else if(n.arguments.some(route))assert.fail("Unhandled route passed to member call: "+n.getText(source));}
-   else if(n.arguments.some(route))assert.ok(["rateBucketForPath","handleReportEmailSchedules"].includes(expr.getText(source)),"New route delegation; review recognized routes: "+n.getText(source));
+   else if(n.arguments.some(route))assert.ok(["rateBucketForPath","handleReportEmailSchedules","safeUnexpectedRouteLabel"].includes(expr.getText(source)),"New route delegation; review recognized routes: "+n.getText(source));
   }
   if(ts.isVariableDeclaration(n)&&n.name.getText(source)==="collectionRoutes"){assert.ok(n.initializer&&ts.isObjectLiteralExpression(n.initializer),"collection route map changed");for(const prop of n.initializer.properties){assert.ok(ts.isPropertyAssignment(prop)&&ts.isStringLiteral(prop.name),"computed collection route");paths.add(prop.name.text)}}
   if(ts.isElementAccessExpression(n)&&route(n.argumentExpression))assert.equal(n.expression.getText(source),"collectionRoutes","new dynamic route dispatch");
