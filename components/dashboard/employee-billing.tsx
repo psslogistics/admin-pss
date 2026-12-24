@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { FileText, RefreshCw, Search } from "lucide-react";
 import { getPssErrorDetails, pssApi, type PssErrorDetails } from "@/lib/pss-api";
 import { useEmployee } from "@/components/dashboard/employee-provider";
+import { employeeFinanceScopeKey, validateEmployeeFinanceRegister } from "@/lib/employee-finance-register";
 import { formatEmployeeBillingAmount as formatAmount, isEmployeeBillingPageOutOfRange, validateEmployeeBillingPage, type BillingPage } from "@/lib/employee-billing-page";
 
 type BillingRecord = {
@@ -27,8 +28,13 @@ type BillingRecord = {
 };
 
 export default function EmployeeBilling() {
-  const { getVisibleClients } = useEmployee();
-  const clients = getVisibleClients();
+  const { profile, can, getVisibleClients } = useEmployee();
+  if (!can("admin.billing.view")) return null;
+  return <EmployeeBillingRegister key={employeeFinanceScopeKey(profile.id, profile.assignedClientIds)} assignedClientIds={profile.assignedClientIds} clients={getVisibleClients()} />;
+}
+
+function EmployeeBillingRegister({ assignedClientIds, clients }: { assignedClientIds: readonly string[]; clients: ReturnType<ReturnType<typeof useEmployee>["getVisibleClients"]> }) {
+  const [scope] = useState(assignedClientIds);
   const [rows, setRows] = useState<BillingRecord[]>([]);
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
@@ -39,26 +45,26 @@ export default function EmployeeBilling() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<PssErrorDetails | null>(null);
 
-  const start = () => { setLoading(true); setError(null); };
+  const start = () => { setLoading(true); setError(null); setRows([]); };
   const reload = () => { start(); setRefresh((value) => value + 1); };
   useEffect(() => {
     let active = true;
     const params = new URLSearchParams({ limit: "50", offset: String(offset) });
     if (search) params.set("billing_search", search);
     if (selectedClient) params.set("billing_client", selectedClient);
-    void pssApi<BillingPage<BillingRecord>>(`/v1/billing?${params}`)
+    void pssApi<BillingPage<BillingRecord>>(`/v1/billing?${params}`, { cache: "no-store" })
       .then((payload) => {
         if (!active) return;
-        const page = validateEmployeeBillingPage(payload, offset, Boolean(search || selectedClient));
+        const page = validateEmployeeFinanceRegister(validateEmployeeBillingPage(payload, offset, Boolean(search || selectedClient)), offset, 50, scope, selectedClient);
         setRows(page.data);
         setPagination(page.pagination);
       })
       .catch((caught) => {
-        if (active) setError(getPssErrorDetails(caught, "Billing records are temporarily unavailable."));
+        if (active) { setRows([]); setError(getPssErrorDetails(caught, "Billing records are temporarily unavailable.")); }
       })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [offset, refresh, search, selectedClient]);
+  }, [offset, refresh, search, selectedClient, scope]);
 
   const moveTo = (next: number) => {
     if (next === offset || loading) return;

@@ -16,7 +16,7 @@ export function validateEmployeeBillingPage<T>(payload: BillingPage<T>, offset: 
 }
 
 export function formatEmployeeBillingAmount(value?: number | string | null, currency?: string) {
-  if (value == null || (typeof value === "string" && !value.trim())) return "Amount pending";
+  if ((typeof value !== "number" && typeof value !== "string") || (typeof value === "string" && !value.trim())) return "Amount pending";
   const amount = Number(value);
   if (!Number.isFinite(amount)) return "Amount pending";
   return `${currency || "INR"} ${amount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
