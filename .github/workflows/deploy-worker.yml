@@ -31,7 +31,7 @@ jobs:
       - name: Verify employee workspace access and password change
         timeout-minutes: 5
         run: |
-          node --experimental-strip-types --test worker/tools/employee-workspace-policy.test.mjs worker/tools/employee-workspace-origin-http.test.mjs worker/tools/employee-recovery-proof.test.mjs worker/tools/password-change-http.test.mjs
+          node --experimental-strip-types --test worker/tools/employee-workspace-policy.test.mjs worker/tools/employee-workspace-origin-http.test.mjs worker/tools/employee-recovery-proof.test.mjs worker/tools/password-change-http.test.mjs worker/tools/bounded-request-body-http.test.mjs
           node worker/tools/admin-api-auth-inventory.mjs
       - name: Verify actual Employee workspace routes using isolated loopback services
         timeout-minutes: 10
@@ -82,6 +82,9 @@ jobs:
       - name: Verify scoped Trackon tracking transport and HTTP contract
         timeout-minutes: 5
         run: node --experimental-strip-types --test worker/tools/trackon-tracking.test.mjs
+      - name: Verify document upload idempotency and bounded dataset source
+        timeout-minutes: 5
+        run: node --experimental-strip-types --test worker/tools/document-upload-concurrency-http.test.mjs
       - name: Repair known invoice-reference migration drift
         run: >-
           npx wrangler d1 execute psslogisticsdatabase --remote
