@@ -27,13 +27,24 @@ export function recordedShipmentWeight(row: { total_weight_kg?: number; weight_o
   const valid = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0;
   return valid(row.weight_override_kg) ? row.weight_override_kg! : valid(row.total_weight_kg) ? row.total_weight_kg! : null;
 }
-export function ticketSla(ticket: { status: string; createdAt: string }, now = Date.now()) {
-  if (ticket.status === "Escalated") return { state: "Escalated" as const, label: "Escalated to Super Admin" };
+// D1 timestamps without an explicit offset are UTC, not the browser's timezone.
+function utcTicketTimestamp(value: string) {
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value) ? value.replace(" ", "T") + "Z" : value;
+  return Date.parse(normalized);
+}
+export function ticketSla(ticket: { status: string; createdAt: string; priority?: string; slaDueAt?: string | null; escalationState?: string }, now = Date.now()) {
   if (ticket.status === "Resolved" || ticket.status === "Closed") return { state: "Healthy" as const, label: ticket.status };
-  const created = Date.parse(ticket.createdAt);
-  if (!Number.isFinite(created)) return { state: "Healthy" as const, label: "SLA date unavailable" };
-  const age = Math.max(0, now - created), remaining = Math.max(0, 86400000 - age);
-  const state = age >= 86400000 ? "Escalated" as const : age >= 64800000 ? "Due soon" as const : "Healthy" as const;
+  if (ticket.status === "Escalated" || ticket.escalationState?.toLowerCase() === "escalated") return { state: "Escalated" as const, label: "Escalated to Super Admin" };
+  if (ticket.escalationState?.toLowerCase() === "overdue") return { state: "Escalated" as const, label: "SLA exceeded — escalation due" };
+  const hours = ticket.priority === "Urgent" ? 4 : ticket.priority === "High" ? 8 : 24;
+  const created = utcTicketTimestamp(ticket.createdAt);
+  // Older callers may omit the deadline; a persisted null explicitly means
+  // no verified deadline exists. Never replace a persisted deadline.
+  const deadline = ticket.slaDueAt === undefined ? created + hours * 3600000 : ticket.slaDueAt ? utcTicketTimestamp(ticket.slaDueAt) : NaN;
+  if (!Number.isFinite(deadline)) return { state: "Due soon" as const, label: "SLA date unavailable" };
+  const remaining = Math.max(0, deadline - now);
+  const duration = Number.isFinite(created) && deadline > created ? deadline - created : hours * 3600000;
+  const state = now >= deadline ? "Escalated" as const : remaining <= duration / 4 ? "Due soon" as const : "Healthy" as const;
   return { state, label: state === "Escalated" ? "SLA exceeded — escalation due" : `${Math.floor(remaining / 3600000)}h ${Math.floor((remaining % 3600000) / 60000)}m remaining` };
 }
 

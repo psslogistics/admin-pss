@@ -11,7 +11,7 @@ export type EmployeeActivity = { id: string; title: string; detail: string; time
 export type DemoNotification = { id: string; title: string; detail: string; tone: "warning" | "info" | "success"; read: boolean; href?: string };
 export type AssignedClient = { id: string; name: string; contact: string; location: string; shipments: number; status: string; lastActivity: string };
 export type DemoShipment = { id: string; route: string; status: string; eta: string; clientId: string };
-export type DemoTicket = { id: string; clientId: string; title: string; description: string; status: TicketStatus; priority: "Urgent" | "High" | "Normal"; createdAt: string; messages: { id: string; author: string; body: string; time: string }[] };
+export type DemoTicket = { id: string; clientId: string; title: string; description: string; status: TicketStatus; priority: "Urgent" | "High" | "Normal"; createdAt: string; slaDueAt?: string | null; escalationState?: string; messages: { id: string; author: string; body: string; time: string }[] };
 export type EmployeeSettings = { emailNotifications: boolean; taskReminders: boolean; compactLayout: boolean };
 
 // Runtime operational records are loaded from Supabase and the Worker. These

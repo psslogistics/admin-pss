@@ -7985,7 +7985,7 @@ const worker = {
           ndr_cases: "id, shipment_id, client_id, reason, attempt, deadline, status, assigned_to_user_id, created_at, updated_at",
           activity_events: "id, actor_user_id, client_id, shipment_id, action, entity_type, entity_id, created_at",
           return_shipments: internalSummaryView ? "id, shipment_id, client_id, reason, status, provider_reference, created_at, updated_at" : "id, shipment_id, client_id, reason, status, created_at, updated_at",
-          support_tickets: "id, client_id, shipment_id, assigned_to_user_id, title, description, priority, status, created_at, updated_at",
+          support_tickets: "id, client_id, shipment_id, assigned_to_user_id, title, description, priority, status, sla_due_at, escalation_state, created_at, updated_at",
           notifications: "id, recipient_user_id, client_id, shipment_id, category, title, message, type, is_read, created_at",
           tasks: "id, client_id, shipment_id, title, description, priority, status, assigned_to_user_id, due_at, created_at, updated_at",
         };
@@ -8186,7 +8186,7 @@ const worker = {
         const where = `${clientClause}${visibilityClause}`;
         const params = auth.system ? [] : [...auth.clientIds];
         const [page, aggregate] = await Promise.all([
-          env.DB.prepare(`SELECT * FROM support_tickets WHERE ${where} ORDER BY CASE WHEN lower(COALESCE(status, '')) NOT IN ('resolved', 'closed') AND (lower(COALESCE(status, '')) = 'escalated' OR lower(COALESCE(escalation_state, '')) IN ('escalated', 'overdue') OR (sla_due_at IS NOT NULL AND datetime(sla_due_at) < datetime('now'))) THEN 0 WHEN lower(COALESCE(status, '')) NOT IN ('resolved', 'closed') AND sla_due_at IS NOT NULL AND datetime(sla_due_at) <= datetime('now', '+1 day') THEN 1 WHEN lower(COALESCE(status, '')) NOT IN ('resolved', 'closed') AND (assigned_to_user_id IS NULL OR trim(assigned_to_user_id) = '') THEN 2 ELSE 3 END, CASE WHEN sla_due_at IS NULL THEN '9999-12-31 23:59:59' ELSE sla_due_at END ASC, updated_at DESC LIMIT ? OFFSET ?`).bind(...params, limit + 1, offset).all<Record<string, unknown>>(),
+          env.DB.prepare(`SELECT * FROM support_tickets WHERE ${where} ORDER BY CASE WHEN lower(COALESCE(status, '')) NOT IN ('resolved', 'closed') AND (lower(COALESCE(status, '')) = 'escalated' OR lower(COALESCE(escalation_state, '')) IN ('escalated', 'overdue') OR (sla_due_at IS NOT NULL AND datetime(sla_due_at) < datetime('now'))) THEN 0 WHEN lower(COALESCE(status, '')) NOT IN ('resolved', 'closed') AND sla_due_at IS NOT NULL AND datetime(sla_due_at) <= datetime('now', '+1 day') THEN 1 WHEN lower(COALESCE(status, '')) NOT IN ('resolved', 'closed') AND (assigned_to_user_id IS NULL OR trim(assigned_to_user_id) = '') THEN 2 ELSE 3 END, CASE WHEN sla_due_at IS NULL THEN '9999-12-31 23:59:59' ELSE sla_due_at END ASC, updated_at DESC, id ASC LIMIT ? OFFSET ?`).bind(...params, limit + 1, offset).all<Record<string, unknown>>(),
           env.DB.prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN lower(COALESCE(status, '')) NOT IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS open_count, SUM(CASE WHEN lower(COALESCE(status, '')) IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS resolved_count, SUM(CASE WHEN lower(COALESCE(status, '')) NOT IN ('resolved', 'closed') AND ${TICKET_ATTENTION_SQL} THEN 1 ELSE 0 END) AS attention_count, SUM(CASE WHEN lower(COALESCE(status, '')) NOT IN ('resolved', 'closed') AND (assigned_to_user_id IS NULL OR trim(assigned_to_user_id) = '') THEN 1 ELSE 0 END) AS unassigned_count FROM support_tickets WHERE ${where}`).bind(...params).first<Record<string, number | null>>(),
         ]);
         const data = page.results.slice(0, limit);
@@ -8715,6 +8715,21 @@ const worker = {
         if (!hasScope(auth, "tickets.read")) return error("FORBIDDEN", "Ticket read permission required", 403, id, headers);
         const ticket = await env.DB.prepare("SELECT client_id FROM support_tickets WHERE id = ? LIMIT 1").bind(ticketMessages[1]).first<{ client_id: string }>();
         if (!ticket || !canAccessClient(auth, ticket.client_id)) return error("NOT_FOUND", "Ticket not found", 404, id, headers);
+        // Preserve the legacy ascending, 500-row response. The paginated
+        // workspace opts in to newest-first reads so a long thread never hides
+        // its newest replies behind legacy history.
+        if (url.searchParams.has("limit") || url.searchParams.has("offset")) {
+          const rawLimit = url.searchParams.get("limit") ?? "100";
+          const rawOffset = url.searchParams.get("offset") ?? "0";
+          const limit = Number(rawLimit), offset = Number(rawOffset);
+          if (!/^\d+$/.test(rawLimit) || !/^\d+$/.test(rawOffset) || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0 || offset > 100000) return error("VALIDATION_ERROR", "Invalid ticket message pagination", 400, id, headers);
+          const [messages, aggregate] = await env.DB.batch<Record<string, unknown>>([
+            env.DB.prepare("SELECT id, ticket_id, author_user_id, body AS message, created_at FROM support_messages WHERE ticket_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?").bind(ticketMessages[1], limit + 1, offset),
+            env.DB.prepare("SELECT COUNT(*) AS total FROM support_messages WHERE ticket_id = ?").bind(ticketMessages[1]),
+          ]);
+          const data = messages.results.slice(0, limit);
+          return json({ ok: true, data, pagination: { limit, offset, next_offset: offset + data.length, total: Number(aggregate.results[0]?.total ?? 0), has_more: messages.results.length > limit } }, 200, headers);
+        }
         const messages = await env.DB.prepare("SELECT id, ticket_id, author_user_id, body AS message, created_at FROM support_messages WHERE ticket_id = ? ORDER BY created_at ASC LIMIT 500").bind(ticketMessages[1]).all();
         return json({ ok: true, data: messages.results }, 200, headers);
       }
@@ -8727,14 +8742,31 @@ const worker = {
         const endpoint = `POST /v1/tickets/${ticketMessages[1]}/messages`; const existing = await idempotentResponse(env, idempotencyKey, ticket.client_id, endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
         const messageId = crypto.randomUUID();
         const serialized = JSON.stringify({ ok: true, data: { id: messageId, ticket_id: ticketMessages[1] }, request_id: id });
+        // Client UI disallows replies after closure. Preserve already accepted
+        // idempotent responses above, and leave staff and issued API scopes unchanged.
+        // The check is in the atomic D1 batch so closing a ticket while a new
+        // reply is in flight cannot claim a success response without the message.
+        const clientWebReply = auth.kind === "user" && auth.audience === "client" && !hasRole(auth, ["employee", "admin", "super_admin"]);
+        const openClientTicket = "EXISTS (SELECT 1 FROM support_tickets WHERE id = ? AND client_id = ? AND lower(COALESCE(status, '')) NOT IN ('resolved', 'closed'))";
         try {
-          await env.DB.batch([
+          const results = await env.DB.batch([
             // Remove only this expired key and claim the response before mutating.
             env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(idempotencyKey,ticket.client_id,endpoint),
-            env.DB.prepare("INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))").bind(idempotencyKey, ticket.client_id, endpoint, requestHash, 201, serialized),
-            env.DB.prepare("INSERT INTO support_messages (id, ticket_id, author_user_id, body) VALUES (?, ?, ?, ?)").bind(messageId, ticketMessages[1], auth.userId ?? `api:${ticket.client_id}`, payload.message.trim()),
-            env.DB.prepare("UPDATE support_tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(ticketMessages[1]),
+            clientWebReply
+              ? env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) SELECT ?, ?, ?, ?, ?, ?, datetime('now', '+24 hours') WHERE ${openClientTicket}`).bind(idempotencyKey, ticket.client_id, endpoint, requestHash, 201, serialized, ticketMessages[1], ticket.client_id)
+              : env.DB.prepare("INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))").bind(idempotencyKey, ticket.client_id, endpoint, requestHash, 201, serialized),
+            clientWebReply
+              ? env.DB.prepare(`INSERT INTO support_messages (id, ticket_id, author_user_id, body) SELECT ?, ?, ?, ? WHERE ${openClientTicket}`).bind(messageId, ticketMessages[1], auth.userId ?? `api:${ticket.client_id}`, payload.message.trim(), ticketMessages[1], ticket.client_id)
+              : env.DB.prepare("INSERT INTO support_messages (id, ticket_id, author_user_id, body) VALUES (?, ?, ?, ?)").bind(messageId, ticketMessages[1], auth.userId ?? `api:${ticket.client_id}`, payload.message.trim()),
+            env.DB.prepare(`UPDATE support_tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?${clientWebReply ? " AND lower(COALESCE(status, '')) NOT IN ('resolved', 'closed')" : ""}`).bind(ticketMessages[1]),
           ]);
+          if (clientWebReply && (results[1]?.meta?.changes ?? 0) !== 1) {
+            // A concurrent successful replay can have committed immediately
+            // before closure and before our conditional insert.
+            const raced = await idempotentResponse(env, idempotencyKey, ticket.client_id, endpoint, requestHash);
+            if (raced) return new Response(raced.response_body, { status: raced.response_status, headers: { ...headers, "content-type": "application/json" } });
+            return error("TICKET_CLOSED", "Resolved or closed tickets cannot receive new replies. Open a new support ticket instead.", 409, id, headers);
+          }
         } catch (cause) {
           // A concurrent request may have committed the same atomic write.
           // Return its response (or a payload conflict) rather than another 500.
