@@ -1,3 +1,4 @@
+import { parseIntegrationPage, integrationPageQuery, shapeIntegrationPage } from "./integration-workspace";
 import { CLIENT_CHARGE_PREFIX, COURIER_GST_CODE, COURIER_MIN_WEIGHT_CODE, COURIER_DIVISOR_CODE, COLOADER_WAREHOUSE_PREFIX, SOURCE_REVIEW_RULES, courierChargePrefix, resolveClientChargeOverrides, validateClientChargeOverrides } from "./client-charge-overrides";
 import { accountOdaRules, calculatePssRate, clientOdaMinimumOverride, DEFAULT_ODA_MINIMUM, defaultRateRows, ODA_CLIENT_OVERRIDE_RULE, validOdaMinimum, normalizeLegacySharedB2BMinimum, standardB2BRiskCharges, usesStandardB2BFreightFloor, type ChargeRule, type PricingAccount } from "./pricing-engine";
 import { canonicalDelhiveryWarehouseName, delhiveryFacilityMatches, isVerifiedDelhiveryWarehouse } from "./warehouse-identity";
@@ -6262,6 +6263,19 @@ const worker = {
         await audit(env, ctx, auth, id, "provider_account.updated", "provider_account", account.id, { ...Object.fromEntries(updates),client_id:account.client_id });
         return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
       }
+      if (route === "/integration-workspace" && request.method === "GET") {
+        // Master only. Never broaden any source's existing metadata permission.
+        if (!auth.system) return error("FORBIDDEN", "Only organization administrators may view the integration workspace", 403, id, headers);
+        const input = parseIntegrationPage(url.searchParams);
+        if (!input) return error("VALIDATION_ERROR", "Invalid integration workspace page parameters", 400, id, headers);
+        const scope = input.kind === "keys" ? "api_keys.read" : input.kind === "webhooks" ? "webhooks.read" : "integrations.read";
+        if (!hasScope(auth, scope)) return error("FORBIDDEN", "Integration visibility permission required", 403, id, headers);
+        const query = integrationPageQuery(input);
+        const rows = await env.DB.prepare(query.sql).bind(...query.args).all<Record<string, unknown>>();
+        return json({ ok: true, ...shapeIntegrationPage(rows.results, query.time), request_id: id }, 200, withCors(request, env, { "cache-control": "no-store" }));
+      }
+
+
       if (route === "/integration-requests" && request.method === "GET") {
         if (!hasScope(auth, "integrations.read")) return error("FORBIDDEN", "Integration visibility permission required", 403, id, headers);
         const rows = auth.system
