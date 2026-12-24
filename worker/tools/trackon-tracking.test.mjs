@@ -1,0 +1,197 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
+import { build } from "esbuild";
+import { parseTrackonAccountCredential, verifiedTrackonTrackingEndpoint, parseTrackonTrackingResponse, fetchTrackonTracking } from "../src/trackon-tracking.ts";
+
+const root = new URL("../", import.meta.url);
+const credential={userId:"fixture-user",password:"fixture-pass",appKey:"fixture-key"};
+const SECRET=JSON.stringify(credential);
+const endpoint="https://trackon-fixture.invalid/verified-tracking";
+const verified={TRACKON_TRACKING_CONTRACT_VERIFIED:"true",TRACKON_TRACKING_URL:endpoint,TRACKON_TRACKING_VERIFIED_ACCOUNT:"D22808"};
+const AWB="00012345";
+const DATE="2026-12-20T04:05:00Z";
+const TRACKED={AWBNo:AWB,success:true,history:[{status:"Booked",eventTime:"2026-12-19T14:05:00+05:30",city:"Delhi"},{status:"In transit",eventTime:DATE,city:"Noida"}]};
+const providerJson=()=>Response.json(TRACKED);
+const parse=(v)=>parseTrackonTrackingResponse(v,AWB,credential,Date.parse("2026-12-24T00:00:00Z"));
+test("only explicit verified HTTPS operator endpoint and exact account credentials are accepted",()=>{
+ for(const url of ["http://trackon-fixture.invalid/verified-tracking","https://127.0.0.1/x","https://localhost/x","https://user:pass@trackon-fixture.invalid/x","https://trackon-fixture.invalid/x?token=secret","https://trackon-fixture.invalid/x#fragment","not a URL"])assert.equal(verifiedTrackonTrackingEndpoint({...verified,TRACKON_TRACKING_URL:url}),null,url);
+ assert.equal(verifiedTrackonTrackingEndpoint({...verified,TRACKON_TRACKING_CONTRACT_VERIFIED:"false"}),null);
+ assert.equal(verifiedTrackonTrackingEndpoint(verified).href,endpoint);
+ for(const value of [undefined,"", "{}", "{", '{"UserID":"u","Pass":123,"AppKey":"a"}','{"userId":"u","UserID":"other","password":"p","appKey":"a"}']) assert.equal(parseTrackonAccountCredential(value),null);
+ assert.deepEqual(parseTrackonAccountCredential(SECRET),credential);
+ assert.deepEqual(parseTrackonAccountCredential(JSON.stringify({UserID:"fixture-user",Pass:"fixture-pass",AppKey:"fixture-key"})),credential);
+});
+test("strict scan times, exact AWB, normalized status, no arbitrary description passthrough",()=>{
+ const result=parse(TRACKED);assert.equal(result.events.length,2);assert.deepEqual(result.events.map(e=>e.status),["booked","in_transit"]);
+ assert.equal(result.events[0].eventTime,"2026-12-19T08:35:00.000Z");
+ const echo=parse({...TRACKED,history:[{status:"In transit",eventTime:DATE,city:credential.password,description:credential.appKey}]});assert.equal(echo.events[0].location,"");assert.ok(!JSON.stringify(echo).includes(credential.appKey));
+ const invalid=[
+  {history:TRACKED.history},{...TRACKED,AWBNo:"another"}, {...TRACKED,history:[{...TRACKED.history[0],AWBNo:"foreign"}]},
+  {...TRACKED,AWBNo:12345},
+  [{AWBNo:AWB},{status:"Delivered",eventTime:DATE}],
+  {...TRACKED,history:[{status:"Delivered",eventTime:"2026-12-20T24:00:00Z"}]},
+  {...TRACKED,success:false}, {...TRACKED,error:{message:"bad"}}, {...TRACKED,status:"Unauthorized"},
+  {...TRACKED,history:[{status:"status code unconfirmed",eventTime:DATE}]},
+  {...TRACKED,history:[{status:"Delivered",eventTime:"2026-12-20T04:05:00"}]},
+  {...TRACKED,history:[{status:"Delivered",eventTime:"2026-02-30T04:05:00Z"}]},
+  {...TRACKED,history:[{status:"Delivered",eventTime:"2030-01-01T00:00:00Z"}]},
+  {...TRACKED,history:[{status:"Delivered",eventTime:DATE},{status:"In transit",eventTime:DATE}]},
+  {...TRACKED,history:[{status:"Delivered"}]},
+  "html",[]];
+ for(const v of invalid)assert.ok(parse(v).code,JSON.stringify(v));
+});
+test("redirects are rejected, credentials are URL-encoded using legacy contract, bounded transport and no raw provider/error contents",async()=>{
+ const e=verifiedTrackonTrackingEndpoint(verified);
+ let calls=0;const mock=async(url,init)=>{calls++;const u=new URL(url);assert.equal(u.origin,"https://trackon-fixture.invalid");assert.equal(u.searchParams.get("AWBNo"),AWB);assert.equal(u.searchParams.get("AppKey"),credential.appKey);assert.equal(u.searchParams.get("userID"),credential.userId);assert.equal(u.searchParams.get("Password"),credential.password);assert.equal(init.method,"GET");assert.equal(init.redirect,"error");return providerJson();};
+ assert.equal((await fetchTrackonTracking(e,credential,AWB,50,mock)).ok,true);assert.equal(calls,1);
+ for(const [response,code] of [
+  [new Response("login",{headers:{"content-type":"text/html"}}),"TRACKON_INVALID_RESPONSE"],
+  [new Response("{",{headers:{"content-type":"application/json"}}),"TRACKON_INVALID_RESPONSE"],
+  [new Response(credential.password,{status:401}),"TRACKON_AUTH_FAILED"],
+  [new Response(credential.password,{status:429}),"TRACKON_THROTTLED"],
+  [new Response(credential.password,{status:503}),"TRACKON_HTTP_ERROR"],
+  [new Response("",{status:302,headers:{Location:"https://untrusted.invalid"}}),"TRACKON_HTTP_ERROR"],
+  [new Response("x".repeat(512*1024+1),{headers:{"content-type":"application/json"}}),"TRACKON_RESPONSE_TOO_LARGE"]]){
+   const r=await fetchTrackonTracking(e,credential,AWB,100,async()=>response);assert.equal(r.code,code);assert.ok(!JSON.stringify(r).includes(credential.password));
+ }
+ const bad=await fetchTrackonTracking(e,credential,AWB,100,async()=>{throw Error("Secret URL "+credential.password)});assert.equal(bad.code,"TRACKON_REQUEST_FAILED");assert.ok(!JSON.stringify(bad).includes(credential.password));
+ assert.equal((await fetchTrackonTracking(e,credential,AWB,5,()=>new Promise(()=>{}))).code,"TRACKON_TIMEOUT");
+ const bodyTimeout=await fetchTrackonTracking(e,credential,AWB,5,async()=>new Response(new ReadableStream({pull(){return new Promise(()=>{});}}),{headers:{"content-type":"application/json"}}));assert.equal(bodyTimeout.code,"TRACKON_TIMEOUT");
+});
+
+const source=new URL("src/index.ts",root);
+const bundle=await build({stdin:{contents:(await readFile(source,"utf8"))+"\nexport { providerRequest };",loader:"ts",resolveDir:fileURLToPath(new URL(".",source))},bundle:true,format:"esm",platform:"node",write:false,logLevel:"silent"});
+const {default:worker,providerRequest}=await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
+class D1 {
+ constructor(){this.sql=new DatabaseSync(":memory:");}
+ prepare(query){const db=this.sql;const bind=(...values)=>({bind,first:async()=>db.prepare(query).get(...values)??null,all:async()=>({results:db.prepare(query).all(...values)}),run:()=>({success:true,meta:{changes:Number(db.prepare(query).run(...values).changes)}})});return bind();}
+ async batch(statements){if(this.beforeBatch){const f=this.beforeBatch;this.beforeBatch=null;f();}this.sql.exec("BEGIN");try{const result=statements.map(s=>s.run());this.sql.exec("COMMIT");return result;}catch(e){this.sql.exec("ROLLBACK");throw e;}}
+}
+async function fixture(t){
+ const db=new D1();t.after(()=>db.sql.close());
+ db.sql.exec(await readFile(new URL("schema.sql",root),"utf8"));
+ db.sql.exec(await readFile(new URL("migrations/20260917_production_contract.sql",root),"utf8"));
+ db.sql.exec(await readFile(new URL("migrations/20260919_provider_accounts.sql",root),"utf8"));
+ db.sql.exec(await readFile(new URL("migrations/20260924_trackon_provider.sql",root),"utf8"));
+ db.sql.exec(await readFile(new URL("migrations/20260925_provider_account_client_policies.sql",root),"utf8"));
+ db.sql.exec(await readFile(new URL("migrations/20261105_provider_account_readiness.sql",root),"utf8"));
+ for(const col of ["pss_reference","lr_number","master_awb","box_awbs_json","provider_booking_id","provider_pickup_id","weight_source","weight_override_kg","weight_updated_at","dimensions_json"])db.sql.exec("ALTER TABLE shipments ADD COLUMN "+col+" TEXT;");
+ db.sql.exec(await readFile(new URL("migrations/20261014_fujiyama_tracking_refresh.sql",root),"utf8"));
+ db.sql.exec("CREATE TABLE pricing_provider_costs(shipment_id,provider_status);");
+ const insert=db.sql.prepare("INSERT INTO provider_accounts(id,provider,account_name,credential_secret_name,client_id,status,activation_status,available_for_clients,booking_enabled,tracking_enabled,quotes_enabled,created_by_user_id) VALUES (?,'trackon',?,?,?,'active','ready',1,1,1,1,'fixture')");
+ insert.run("account-one","D22808","TRACKON_CREDENTIALS_JSON_FIXTURE",null);insert.run("foreign-account","OTHER","TRACKON_CREDENTIALS_JSON_FOREIGN","client-b");
+ db.sql.exec("INSERT INTO provider_account_client_policies(provider_account_id,client_id,enabled) VALUES ('account-one','client-a',1),('foreign-account','client-b',1)");
+ const sh=db.sql.prepare("INSERT INTO shipments(id,client_id,provider_account_id,provider,tracking_number,provider_reference,status) VALUES (?,?,?,'trackon',?,?,'booked')");
+ sh.run("own","client-a","account-one",AWB,AWB);sh.run("foreign","client-b","foreign-account",AWB,AWB);
+ const keys={client:"fixture-api-own",foreign:"fixture-api-foreign",noScope:"fixture-api-no-scope",quote:"fixture-api-quote"};
+ for(const [k,v] of Object.entries(keys)){
+  const c=k==="foreign"?"client-b":"client-a";
+  db.sql.prepare("INSERT INTO api_keys(id,client_id,name,key_prefix,key_hash,environment,status,created_by_user_id) VALUES(?,?,?,'fixture',?,'test','active','fixture')").run(k,c,k,createHash("sha256").update(v).digest("hex"));
+  if(k!=="noScope")db.sql.prepare("INSERT INTO api_key_scopes(api_key_id,scope) VALUES (?,?)").run(k,k==="quote"?"quotes.create":"tracking.read");
+ }
+ const authContexts={master:{roles:[{role_code:"super_admin",scope:"system"}],active_client_ids:[],audience:"system",permissions:[]},reader:{roles:[{role_code:"employee",scope:"employee"}],active_client_ids:["client-a"],audience:"employee",permissions:[{permission_key:"admin.tracking.view"}]},refresher:{roles:[{role_code:"employee",scope:"employee"}],active_client_ids:["client-a"],audience:"employee",permissions:[{permission_key:"admin.tracking.view"},{permission_key:"admin.tracking.refresh"}]}};
+ const env={DB:db,SUPABASE_URL:"https://isolated.supabase.invalid",SUPABASE_PUBLISHABLE_KEY:"synthetic-publishable",ENABLE_PROVIDER_CALLS:"true",ENVIRONMENT:"staging",...verified,TRACKON_CREDENTIALS_JSON_FIXTURE:SECRET,TRACKON_CREDENTIALS_JSON_FOREIGN:SECRET,TRACKON_CREDENTIALS_JSON:SECRET};
+ let calls=0,reply=providerJson;
+ const originalFetch=globalThis.fetch;
+ t.after(()=>{globalThis.fetch=originalFetch;});
+ globalThis.fetch=async(input,init)=>{
+   const url=new URL(String(input));
+   if(url.origin==="https://isolated.supabase.invalid"&&url.pathname==="/rest/v1/rpc/get_auth_context"){
+     const bearer=new Headers(init?.headers).get("authorization")?.replace(/^Bearer /i,"");
+     const c=authContexts[bearer];return Response.json(c?{...c,user_id:"fixture-"+bearer,profile_status:"active",employment_status:"active"}:{});
+   }
+   if(url.origin==="https://isolated.supabase.invalid"&&url.pathname==="/rest/v1/client_accounts")return Response.json([{id:"client-a",status:"active"}]);
+   assert.equal(url.origin,"https://trackon-fixture.invalid","No real carrier call or endpoint guessing");assert.equal(url.pathname,"/verified-tracking");assert.equal(url.searchParams.get("AWBNo"),AWB);assert.equal(init.redirect,"error");calls++;return reply();
+ };
+ const ctx={waitUntil(){},passThroughOnException(){}};
+ const get=async (path="shipments/own/tracking",actor="client")=>{
+  const headers=actor===null?{}:keys[actor]?{authorization:"ApiKey "+keys[actor]}:{authorization:"Bearer "+actor};
+  const res=await worker.fetch(new Request("https://isolated.test/"+(path.startsWith("public/")?path:"v1/"+path),{headers}),env,ctx);return {status:res.status,body:await res.json()};
+ };
+ const own=()=>db.sql.prepare("SELECT * FROM shipments WHERE id='own'").get();
+ const eventCount=()=>Number(db.sql.prepare("SELECT count(*) AS n FROM tracking_events WHERE shipment_id='own'").get().n);
+ const integration=()=>db.sql.prepare("SELECT status,error_code,error_message,attempt_count FROM integration_requests ORDER BY rowid DESC LIMIT 1").get();
+ return {db,env,get,own,eventCount,integration,setReply:f=>{reply=f;},calls:()=>calls};
+}
+test("actual authenticated Worker GET tracking: tenant binding, account policy, no credential fallback, no false readiness",async t=>{
+ const f=await fixture(t);
+ assert.equal((await f.get(undefined,null)).status,401);
+ assert.equal((await f.get(undefined,"noScope")).status,403);
+ assert.equal((await f.get(undefined,"foreign")).status,404);
+ assert.equal((await f.get("shipments/foreign/tracking","client")).status,404);
+ assert.equal(f.calls(),0);
+ f.env.TRACKON_TRACKING_CONTRACT_VERIFIED="false";
+ const disabled=await f.get();assert.equal(disabled.status,200,JSON.stringify(disabled));assert.equal(disabled.body.provider_status,"not_configured");
+ const cap=await f.get("provider-capabilities","master");assert.equal(cap.status,200,JSON.stringify(cap));assert.equal(cap.body.data.trackon.configured,false);assert.equal(cap.body.data.trackon.enabled,false);assert.deepEqual(cap.body.data.trackon.capabilities,[]);
+ const cc=await f.get("client-courier-capabilities","quote");assert.equal(cc.status,200,JSON.stringify(cc));assert.equal(cc.body.data.trackon.available_for_client,false);assert.equal(cc.body.data.trackon.booking_enabled,false);
+ f.env.TRACKON_TRACKING_CONTRACT_VERIFIED="true";
+ f.db.sql.prepare("UPDATE provider_account_client_policies SET enabled=0").run();
+ assert.equal((await f.get()).body.provider_status,"disabled");
+ f.db.sql.prepare("UPDATE provider_account_client_policies SET enabled=1").run();
+ f.db.sql.prepare("UPDATE shipments SET provider_account_id=NULL WHERE id='own'").run();
+ assert.equal((await f.get()).body.provider_status,"disabled");
+ f.db.sql.prepare("UPDATE shipments SET provider_account_id='account-one' WHERE id='own'").run();
+ delete f.env.TRACKON_CREDENTIALS_JSON_FIXTURE;
+ assert.equal((await f.get()).body.provider_status,"not_configured","global fallback secret cannot be used");
+ f.env.TRACKON_CREDENTIALS_JSON_FIXTURE=SECRET;
+ f.env.TRACKON_TRACKING_URL="http://trackon-fixture.invalid/verified-tracking";
+ assert.equal((await f.get()).body.provider_status,"not_configured");
+ f.env.TRACKON_TRACKING_URL=endpoint;
+ assert.equal((await f.get("shipments/own/tracking?refresh=1","reader")).body.provider_status,"not_requested");
+ for(const op of ["shipments","labels","pickups","quotes","serviceability"]){
+  const result=await providerRequest(f.env,"trackon",op,{shipment_id:"own",provider_account_id:"account-one",tracking_number:AWB},"test", "client-a");
+  assert.equal(result.status,"unsupported",op);
+ }
+ const arbitrary=await providerRequest(f.env,"trackon","tracking",{tracking_number:AWB},"test");assert.equal(arbitrary.status,"disabled");
+ const unknown=await f.get("public/track?reference=unknown&provider=trackon",null);assert.equal(unknown.status,200,JSON.stringify(unknown));assert.equal(unknown.body.data,null);
+ const ambiguous=await f.get("public/track?reference="+AWB+"&provider=trackon",null);assert.equal(ambiguous.status,200,JSON.stringify(ambiguous));assert.equal(ambiguous.body.data,null);
+ // A correctly formed but unsupported Trackon webhook must not update a
+ // shipment or store a raw payload. The fixture supplies a synthetic secret.
+ f.env.TRACKON_WEBHOOK_SECRET="synthetic-webhook";
+ const hook=await worker.fetch(new Request("https://isolated.test/v1/webhooks/trackon",{method:"POST",headers:{"x-trackon-webhook-token":"synthetic-webhook","content-type":"application/json"},body:JSON.stringify({AWBNo:AWB,status:"Delivered"})}),f.env,{waitUntil(){}});
+ assert.equal(hook.status,503);assert.equal(f.db.sql.prepare("SELECT count(*) AS n FROM webhook_events WHERE provider='trackon'").get().n,0);
+ assert.equal(f.calls(),0);assert.equal(f.eventCount(),0);
+ const active=await f.get("provider-capabilities","master");assert.equal(active.body.data.trackon.enabled,true);assert.deepEqual(active.body.data.trackon.capabilities,["tracking"]);
+ const live=await f.get("client-courier-capabilities","quote");assert.equal(live.body.data.trackon.tracking_enabled,true);assert.equal(live.body.data.trackon.booking_enabled,false);assert.equal(live.body.data.trackon.rate_enabled,false);assert.equal(live.body.data.trackon.label_enabled,false);
+});
+test("successful panel/API refresh persists exact dated events, idempotency and no financial/provider-account mutation",async t=>{
+ const f=await fixture(t);
+ const original=f.own();
+ const response=await f.get("shipments/own/tracking?refresh=1","refresher");assert.equal(response.status,200,JSON.stringify(response));assert.equal(response.body.provider_status,"accepted");assert.equal(response.body.data.length,2);assert.equal(f.eventCount(),2);
+ assert.equal(f.own().status,"in_transit");assert.equal(f.own().provider_account_id,original.provider_account_id);assert.equal(f.own().tracking_number,original.tracking_number);assert.equal(f.own().total_weight_kg,original.total_weight_kg);assert.equal(f.own().edd,original.edd);assert.equal(f.integration().status,"succeeded");
+ assert.equal(f.db.sql.prepare("SELECT status FROM shipments WHERE id='foreign'").get().status,"booked");
+ assert.equal((await f.get()).body.provider_status,"accepted");assert.equal(f.eventCount(),2);
+ const concurrent=await Promise.all([f.get(),f.get()]);assert.deepEqual(concurrent.map(r=>r.body.provider_status),["accepted","accepted"]);assert.equal(f.eventCount(),2);
+ assert.ok(!JSON.stringify(response).includes(credential.password));
+ f.setReply(()=>Response.json({AWBNo:AWB,status:"Delivered",eventTime:"2026-12-21T06:22:00Z"}));assert.equal((await f.get()).body.provider_status,"accepted");assert.equal(f.own().status,"delivered");assert.equal(f.own().delivered_at,"2026-12-21T06:22:00.000Z");
+ f.setReply(providerJson);const stale=await f.get();assert.equal(stale.body.provider_status,"failed");assert.equal(f.own().status,"delivered");assert.equal(f.integration().error_code,"TRACKON_STALE_RESPONSE");assert.equal(f.eventCount(),3);
+});
+test("login HTML, malformed data, mismatch and upstream errors preserve status and last success; safe later retry",async t=>{
+ const f=await fixture(t);
+ assert.equal((await f.get()).body.provider_status,"accepted");
+ const original=f.own(), n=f.eventCount();
+ for(const [reply,code] of [
+  [()=>new Response("login "+credential.password,{headers:{"content-type":"text/html"}}),"TRACKON_INVALID_RESPONSE"],
+  [()=>Response.json({...TRACKED,AWBNo:"foreign-awb"}),"TRACKON_REFERENCE_MISMATCH"],
+  [()=>Response.json({AWBNo:AWB,success:false,status:"Delivered",eventTime:DATE,error:credential.password}),"TRACKON_INVALID_RESPONSE"],
+  [()=>new Response("x"+credential.password,{status:401}),"TRACKON_AUTH_FAILED"],
+  [()=>new Response("x"+credential.password,{status:500}),"TRACKON_HTTP_ERROR"],
+  [()=>{throw Error("raw secret "+credential.password)},"TRACKON_REQUEST_FAILED"]]){
+  f.setReply(reply);const r=await f.get();assert.equal(r.status,200,JSON.stringify(r));assert.equal(r.body.provider_status,"failed");assert.ok(!JSON.stringify(r).includes(credential.password));
+  assert.equal(f.integration().error_code,code);assert.equal(f.integration().status,"failed");assert.equal(f.integration().attempt_count,1);
+  assert.ok(!JSON.stringify(f.integration()).includes(credential.password));assert.equal(f.own().status,original.status);assert.equal(f.own().provider_last_success_at,original.provider_last_success_at);assert.equal(f.eventCount(),n);
+ }
+ f.setReply(providerJson);assert.equal((await f.get()).body.provider_status,"accepted");assert.equal(f.eventCount(),n);assert.equal(f.own().provider_last_error_code,null);
+});
+test("revoked assignment while carrier request or DB batch is in flight cannot persist cross-tenant events",async t=>{
+ const f=await fixture(t);
+ f.setReply(()=>{f.db.sql.prepare("UPDATE provider_account_client_policies SET enabled=0 WHERE client_id='client-a'").run();return providerJson();});
+ const revoked=await f.get();assert.equal(revoked.body.provider_status,"failed");assert.equal(f.eventCount(),0);assert.equal(f.own().status,"booked");
+ f.db.sql.prepare("UPDATE provider_account_client_policies SET enabled=1 WHERE client_id='client-a'").run();f.setReply(providerJson);
+ f.db.beforeBatch=()=>{f.db.sql.prepare("UPDATE shipments SET provider_account_id='foreign-account' WHERE id='own'").run();};
+ const raced=await f.get();assert.equal(raced.body.provider_status,"failed");assert.equal(f.eventCount(),0);assert.equal(f.own().status,"booked");
+});

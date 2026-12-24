@@ -1,4 +1,5 @@
 import { parseIntegrationPage, integrationPageQuery, shapeIntegrationPage } from "./integration-workspace";
+import { parseTrackonAccountCredential, verifiedTrackonTrackingEndpoint, fetchTrackonTracking } from "./trackon-tracking";
 import { CLIENT_CHARGE_PREFIX, COURIER_GST_CODE, COURIER_MIN_WEIGHT_CODE, COURIER_DIVISOR_CODE, COLOADER_WAREHOUSE_PREFIX, SOURCE_REVIEW_RULES, courierChargePrefix, resolveClientChargeOverrides, validateClientChargeOverrides } from "./client-charge-overrides";
 import { accountOdaRules, calculatePssRate, clientOdaMinimumOverride, DEFAULT_ODA_MINIMUM, defaultRateRows, ODA_CLIENT_OVERRIDE_RULE, validOdaMinimum, normalizeLegacySharedB2BMinimum, standardB2BRiskCharges, usesStandardB2BFreightFloor, type ChargeRule, type PricingAccount } from "./pricing-engine";
 import { canonicalDelhiveryWarehouseName, delhiveryFacilityMatches, isVerifiedDelhiveryWarehouse } from "./warehouse-identity";
@@ -56,6 +57,8 @@ export interface Env extends Omit<Cloudflare.Env, "SUPABASE_PUBLISHABLE_KEY" | "
   TRACKON_WEBHOOK_SECRET?: string;
   TRACKON_BOOKING_URL?: string;
   TRACKON_TRACKING_URL?: string;
+  TRACKON_TRACKING_CONTRACT_VERIFIED?: string;
+  TRACKON_TRACKING_VERIFIED_ACCOUNT?: string;
   TRACKON_LABEL_URL?: string;
   TRACKON_ENABLE_SHIPMENT_CREATION?: string;
   TRACKON_ENABLE_PICKUP_CREATION?: string;
@@ -1061,7 +1064,8 @@ function providerAccountConfigured(env: Env, secretName: string) {
 }
 
 function providerAccountEligibility(env: Env, row: Record<string, unknown>): ProviderAccountEligibility {
-  const configured = providerAccountConfigured(env, String(row.credential_secret_name ?? ""));
+  const trackon = row.provider === "trackon";
+  const configured = trackon ? Boolean(trackonConfiguredAccount(env,row.account_name,row.credential_secret_name)) : providerAccountConfigured(env, String(row.credential_secret_name ?? ""));
   const policyExists = row.policy_exists === true || Number(row.policy_exists ?? 0) === 1;
   const policyEnabled = Number(row.policy_enabled ?? 0) === 1;
   const blockers: string[] = [];
@@ -1071,13 +1075,14 @@ function providerAccountEligibility(env: Env, row: Record<string, unknown>): Pro
   if (Number(row.available_for_clients ?? 0) !== 1) blockers.push("not_available_for_clients");
   if (!policyExists || !policyEnabled) blockers.push("client_policy_not_enabled");
   if (Number(row.booking_enabled ?? 0) !== 1) blockers.push("booking_not_enabled");
+  if(trackon) { blockers.push("trackon_booking_not_verified"); if(!configured) blockers.push("trackon_tracking_contract_unverified"); }
   if (String(row.health_status ?? "unknown") === "error") blockers.push("provider_health_error");
   return {
     id: String(row.id ?? ""), provider: String(row.provider ?? ""), account_name: String(row.account_name ?? ""),
     account_type: String(row.account_type ?? ""), client_id: row.client_id ? String(row.client_id) : null,
     status: String(row.status ?? ""), activation_status: String(row.activation_status ?? "pending_verification"),
     available_for_clients: Number(row.available_for_clients ?? 0), booking_enabled: Number(row.booking_enabled ?? 0),
-    tracking_enabled: Number(row.tracking_enabled ?? 0), quotes_enabled: Number(row.quotes_enabled ?? 0),
+    tracking_enabled: trackon && (!configured || String(env.ENABLE_PROVIDER_CALLS)!=="true") ? 0 : Number(row.tracking_enabled ?? 0), quotes_enabled: trackon ? 0 : Number(row.quotes_enabled ?? 0),
     health_status: String(row.health_status ?? "unknown"), policy_exists: policyExists, policy_enabled: policyEnabled,
     configured, blockers,
   };
@@ -2967,71 +2972,6 @@ async function persistProviderWeight(env: Env, shipmentId: string, clientId: str
   return true;
 }
 
-function trackonCredentials(env: Env, accountCredential?: string) {
-  const raw = accountCredential ?? (env as unknown as Record<string, unknown>).TRACKON_CREDENTIALS_JSON;
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const userId = String(parsed.userId ?? parsed.UserID ?? "").trim();
-    const password = String(parsed.password ?? parsed.Pass ?? "").trim();
-    const appKey = String(parsed.appKey ?? parsed.AppKey ?? "").trim();
-    return userId && password && appKey ? { userId, password, appKey } : null;
-  } catch { return null; }
-}
-
-function trackonTrackingUrl(endpoint: string, trackingNumber: string, credentials: { userId: string; password: string; appKey: string }) {
-  const url = new URL(endpoint);
-  url.searchParams.set("AWBNo", trackingNumber);
-  url.searchParams.set("AppKey", credentials.appKey);
-  url.searchParams.set("userID", credentials.userId);
-  url.searchParams.set("Password", credentials.password);
-  return url.toString();
-}
-
-function trackonLabelUrl(endpoint: string, trackingNumber: string, credentials: { userId: string; password: string; appKey: string }) {
-  const url = new URL(endpoint);
-  url.searchParams.set("AWBNo", trackingNumber);
-  url.searchParams.set("Appkey", credentials.appKey);
-  url.searchParams.set("userId", credentials.userId);
-  url.searchParams.set("password", credentials.password);
-  return url.toString();
-}
-
-function trackonPayload(payload: Record<string, unknown>, credentials: { userId: string; password: string; appKey: string }) {
-  const origin = payload.origin_address && typeof payload.origin_address === "object" ? payload.origin_address as Record<string, unknown> : {};
-  const destination = payload.destination_address && typeof payload.destination_address === "object" ? payload.destination_address as Record<string, unknown> : {};
-  return {
-    Appkey: credentials.appKey,
-    userId: credentials.userId,
-    password: credentials.password,
-    SerialNo: String(payload.serial_no ?? payload.serialNo ?? "1"),
-    RefNo: String(payload.ref_no ?? payload.order_id ?? payload.invoice_reference ?? payload.invoice_number ?? ""),
-    ActionType: "Book",
-    CustomerCode: String(payload.customer_code ?? ""),
-    ClientName: String(payload.consignee ?? destination.name ?? "Consignee"),
-    AddressLine1: String(destination.address_line1 ?? destination.address ?? payload.destination ?? ""),
-    AddressLine2: String(destination.address_line2 ?? ""),
-    City: String(destination.city ?? ""),
-    PinCode: String(destination.pincode ?? destination.pin_code ?? payload.destination_pincode ?? ""),
-    MobileNo: String(destination.phone ?? payload.consignee_phone ?? ""),
-    Email: String(destination.email ?? ""),
-    DocType: String(payload.doc_type ?? "N"),
-    TypeOfService: String(payload.service_type ?? "Surface"),
-    Weight: String(payload.total_weight_kg ?? payload.weight ?? ""),
-    InvoiceValue: String(payload.declared_value ?? payload.invoice_value ?? "0"),
-    NoOfPieces: String(payload.pieces ?? "1"),
-    Remark: String(payload.remark ?? ""),
-    PickupCustCode: String(payload.pickup_customer_code ?? ""),
-    PickupCustName: String(origin.name ?? payload.origin ?? "PSS Logistics"),
-    PickupAddr: String(origin.address_line1 ?? origin.address ?? payload.origin ?? ""),
-    PickupCity: String(origin.city ?? ""),
-    PickupState: String(origin.state ?? ""),
-    PickupPincode: String(origin.pincode ?? origin.pin_code ?? payload.origin_pincode ?? ""),
-    PickupPhone: String(origin.phone ?? payload.pickup_phone ?? ""),
-    ServiceType: String(payload.service_type ?? "Standard"),
-  };
-}
-
 function xpressbeesCredentials(raw?: string) {
   if (!raw) return null;
   try {
@@ -3308,8 +3248,99 @@ function providerPaymentFlags(value: Record<string, unknown> | null | undefined)
   return flags;
 }
 
+
+type TrackonShipment = { id: string; client_id: string; provider_account_id: string; tracking_number: string | null; provider_reference: string | null; status: string; credential_secret_name: string; account_name: string };
+function trackonConfiguredAccount(env: Env, name: unknown, secretName: unknown) {
+  if (!verifiedTrackonTrackingEndpoint(env) || typeof name !== "string" || name !== env.TRACKON_TRACKING_VERIFIED_ACCOUNT || typeof secretName !== "string" || !/^TRACKON_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/.test(secretName)) return null;
+  return parseTrackonAccountCredential((env as unknown as Record<string, unknown>)[secretName]);
+}
+
+type ScopedTrackonResult = { enabled:boolean; status:"unsupported"|"not_configured"|"disabled"|"invalid_request"|"failed"|"accepted"; reason?:string; error?:string; error_code?:string; providerStatus?:number; normalized_status?:string; provider_account_id?:string; tracking_events?:Array<{status:string;location:string;description:string;event_time:string;source:string}>; artifact?:undefined };
+async function scopedTrackonTracking(env: Env, operation: string, payload: Record<string, unknown>, requestIdValue: string, clientId?: string, timeoutMsOverride?: number): Promise<ScopedTrackonResult> {
+  // The legacy booking/label/pickup contracts have not been approved for live
+  // operation. This tracking rollout may not activate those operations, even if
+  // an older env flag was accidentally left on.
+  if (operation !== "tracking") return { enabled: false, status: "unsupported" as const, reason: "Trackon only supports verified read-only tracking; use its portal for other operations" };
+  const endpoint=verifiedTrackonTrackingEndpoint(env);
+  if (!endpoint || !env.TRACKON_TRACKING_VERIFIED_ACCOUNT) return { enabled: false, status: "not_configured" as const, reason: "Trackon HTTPS tracking contract and account are awaiting provider verification" };
+  const shipmentId=typeof payload.shipment_id==="string"?payload.shipment_id.trim():"";
+  const accountId=providerAccountId(payload);
+  // Public unimported AWBs, arbitrary IDs, missing assignments and global
+  // fallback credentials must never be submitted to an account-backed lookup.
+  if (!clientId || !shipmentId || !accountId) return { enabled: false, status: "disabled" as const, reason: "Trackon live tracking requires a stored client shipment and its exact courier account" };
+  const scopeQuery=`SELECT s.id,s.client_id,s.provider_account_id,s.tracking_number,s.provider_reference,s.status,pa.credential_secret_name,pa.account_name
+    FROM shipments s JOIN provider_accounts pa ON pa.id=s.provider_account_id
+    JOIN provider_account_client_policies p ON p.provider_account_id=pa.id AND p.client_id=s.client_id
+    WHERE s.id=? AND s.client_id=? AND s.provider_account_id=? AND s.provider='trackon' AND pa.provider='trackon'
+      AND (pa.client_id IS NULL OR pa.client_id=s.client_id) AND pa.status='active' AND pa.activation_status='ready'
+      AND pa.available_for_clients=1 AND pa.tracking_enabled=1 AND p.enabled=1 LIMIT 1`;
+  const loadShipment=()=>env.DB.prepare(scopeQuery).bind(shipmentId,clientId,accountId).first<TrackonShipment>();
+  const shipment=await loadShipment();
+  if(!shipment) return { enabled: false, status: "disabled" as const, reason: "Trackon shipment or client courier policy is unavailable" };
+  const credentials=trackonConfiguredAccount(env,shipment.account_name,shipment.credential_secret_name);
+  if(!credentials) return { enabled: false, status: "not_configured" as const, reason: "Trackon verified account credential is missing or invalid" };
+  const reference=String(shipment.tracking_number||shipment.provider_reference||"").trim();
+  if(!/^[A-Za-z0-9_-]{1,128}$/.test(reference)) return { enabled: false, status: "invalid_request" as const, reason: "A valid stored Trackon AWB is required" };
+  const integrationId=crypto.randomUUID();
+  await env.DB.prepare("INSERT INTO integration_requests (id,provider,client_id,operation,provider_request_id,status,attempt_count) VALUES (?,'trackon',?,'tracking',?,'pending',1)").bind(integrationId,clientId,requestIdValue).run();
+  const result=await fetchTrackonTracking(endpoint,credentials,reference,timeoutMsOverride??5000);
+  const latestShipment=await loadShipment();
+  const sameScope=Boolean(latestShipment&&latestShipment.credential_secret_name===shipment.credential_secret_name&&latestShipment.account_name===shipment.account_name&&latestShipment.tracking_number===shipment.tracking_number&&latestShipment.provider_reference===shipment.provider_reference);
+  // Recheck after the await and repeat the same authorization predicate in
+  // every write. Revoked/retargeted accounts cannot receive old network results.
+  const guard=`EXISTS (SELECT 1 FROM shipments s JOIN provider_accounts pa ON pa.id=s.provider_account_id
+    JOIN provider_account_client_policies p ON p.provider_account_id=pa.id AND p.client_id=s.client_id
+    WHERE s.id=? AND s.client_id=? AND s.provider_account_id=? AND s.provider='trackon' AND pa.provider='trackon'
+      AND (pa.client_id IS NULL OR pa.client_id=s.client_id) AND pa.status='active' AND pa.activation_status='ready'
+      AND pa.available_for_clients=1 AND pa.tracking_enabled=1 AND p.enabled=1 AND pa.account_name=? AND pa.credential_secret_name=?
+      AND s.tracking_number IS ? AND s.provider_reference IS ?)`;
+  const guardArgs=[shipmentId,clientId,accountId,shipment.account_name,shipment.credential_secret_name,shipment.tracking_number,shipment.provider_reference];
+  const fail=async(code:string,httpStatus:number)=>{
+    const message=code==="TRACKON_SCOPE_CHANGED"?"Trackon account assignment changed during tracking; no result applied":code==="TRACKON_STALE_RESPONSE"?"Trackon returned older tracking data; current state retained":"Trackon live tracking could not be verified; current state retained";
+    await env.DB.batch([
+      env.DB.prepare("UPDATE integration_requests SET status='failed',error_code=?,error_message=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(code,message,integrationId),
+      env.DB.prepare(`UPDATE shipments SET provider_last_attempt_at=CURRENT_TIMESTAMP,provider_last_error_code=?,provider_last_error_message=? WHERE id=? AND client_id=? AND ${guard}`).bind(code,message,shipmentId,clientId,...guardArgs)
+    ]);
+    return {enabled:true,status:"failed" as const,providerStatus:httpStatus,error:message,error_code:code};
+  };
+  if(!sameScope||!latestShipment)return fail("TRACKON_SCOPE_CHANGED",result.httpStatus);
+  if(!result.ok)return fail(result.code,result.httpStatus);
+  const latest=result.events[result.events.length-1];
+  const previous=await env.DB.prepare("SELECT MAX(julianday(event_time)) AS last_scan FROM tracking_events WHERE shipment_id=?").bind(shipmentId).first<{last_scan:number|null}>();
+  const previousTime=previous?.last_scan;
+  const newestTime=Date.parse(latest.eventTime)/86400000+2440587.5;
+  if(previousTime!=null&&newestTime+0.00000001<previousTime)return fail("TRACKON_STALE_RESPONSE",result.httpStatus);
+  const currentStatus=latestShipment.status.toLowerCase();
+  const safeTransition=currentStatus!=="cancelled"&&(validProviderShipmentTransition(currentStatus,latest.status)||(currentStatus==="created"&&latest.status==="booked"));
+  const statements:D1PreparedStatement[]=[];
+  if(safeTransition&&currentStatus!==latest.status){
+    statements.push(env.DB.prepare(`UPDATE shipments SET status=?, delivered_at=CASE WHEN ?='delivered' THEN COALESCE(delivered_at,?) ELSE delivered_at END, updated_at=CURRENT_TIMESTAMP
+      WHERE id=? AND client_id=? AND status=? AND ${guard}
+      AND NOT EXISTS (SELECT 1 FROM tracking_events WHERE shipment_id=? AND julianday(event_time)>=julianday(?))`).bind(latest.status,latest.status,latest.eventTime,shipmentId,clientId,latestShipment.status,...guardArgs,shipmentId,latest.eventTime));
+  }
+  // SQL NOT EXISTS inside an atomic D1 batch makes repeated and concurrent
+  // reads idempotent without a new uniqueness migration on historical events.
+  for(const event of result.events){
+    statements.push(env.DB.prepare(`INSERT INTO tracking_events (id,shipment_id,status,location,description,created_by_user_id,event_time,created_at)
+      SELECT ?,?,?,?,?, 'provider:trackon',?,CURRENT_TIMESTAMP WHERE ${guard}
+      AND NOT EXISTS(SELECT 1 FROM tracking_events WHERE shipment_id=? AND created_by_user_id='provider:trackon'
+        AND julianday(event_time)=julianday(?) AND (status<>? OR COALESCE(location,'')=?))`).bind(crypto.randomUUID(),shipmentId,event.status,event.location,event.description,event.eventTime,...guardArgs,shipmentId,event.eventTime,event.status,event.location));
+  }
+  statements.push(env.DB.prepare(`UPDATE shipments SET provider_last_attempt_at=CURRENT_TIMESTAMP,provider_last_error_code=NULL,provider_last_error_message=NULL,provider_last_success_at=CURRENT_TIMESTAMP WHERE id=? AND client_id=? AND ${guard}`).bind(shipmentId,clientId,...guardArgs));
+  statements.push(env.DB.prepare(`UPDATE integration_requests SET status=CASE WHEN ${guard} THEN 'succeeded' ELSE 'failed' END,
+    error_code=CASE WHEN ${guard} THEN NULL ELSE 'TRACKON_SCOPE_CHANGED' END,updated_at=CURRENT_TIMESTAMP WHERE id=?`).bind(...guardArgs,...guardArgs,integrationId));
+  await env.DB.batch(statements);
+  const final=await loadShipment();
+  if(!final||final.credential_secret_name!==shipment.credential_secret_name||final.account_name!==shipment.account_name||final.tracking_number!==shipment.tracking_number||final.provider_reference!==shipment.provider_reference) return {enabled:true,status:"failed" as const,providerStatus:result.httpStatus,error:"Trackon scope changed; refresh the assigned shipment",error_code:"TRACKON_SCOPE_CHANGED"};
+  // Stored shipment status remains authoritative when an otherwise valid
+  // response contains historical events or a disallowed terminal transition.
+  return {enabled:true,status:"accepted" as const,providerStatus:result.httpStatus,normalized_status:final.status,provider_account_id:accountId,tracking_events:result.events.map(e=>({status:e.status,location:e.location,description:e.description,event_time:e.eventTime,source:"provider:trackon"}))};
+}
+
 async function providerRequest(env: Env, provider: CourierProvider, operation: string, payload: Record<string, unknown>, requestIdValue: string, clientId?: string, idempotencyKey?: string, timeoutMsOverride?: number) {
   if (String(env.ENABLE_PROVIDER_CALLS) !== "true") return { enabled: false, status: "disabled" as const };
+  // Trackon must never enter the older generic provider adapters.
+  if (provider === "trackon") return scopedTrackonTracking(env, operation, payload, requestIdValue, clientId, timeoutMsOverride);
   if (provider === "delhivery" && await isProviderTestDoubleEnabled(env, clientId)) {
     const testResult = providerTestDouble(operation, payload);
     if (testResult) return testResult;
@@ -3328,9 +3359,6 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   if (provider === "ekart" && operation === "pickups") return { enabled: false, status: "unsupported" as const, reason: "Ekart pickup contract is not verified" };
   if (provider === "ekart" && String(env.EKART_ENABLE_PROVIDER_CALLS) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "Ekart is configured but disabled until the agreed provider scope is approved" };
   if (provider === "ekart" && operation !== "tracking" && operation !== "shipments") return { enabled: false, status: "unsupported" as const, reason: "Ekart operation is not supported" };
-  if (provider === "trackon" && operation === "shipments" && String(env.TRACKON_ENABLE_SHIPMENT_CREATION) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "Trackon shipment creation is safety-disabled until live billing approval" };
-  if (provider === "trackon" && operation === "pickups") return { enabled: false, status: "unsupported" as const, reason: "Trackon pickup contract is not verified; use the provider portal until Trackon confirms the endpoint" };
-  if (provider === "trackon" && !new Set(["tracking", "shipments", "labels"]).has(operation)) return { enabled: false, status: "unsupported" as const, reason: "Trackon operation is not supported" };
   if (provider === "xpressbees" && operation === "shipments" && String(env.XPRESSBEES_ENABLE_SHIPMENT_CREATION) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "XpressBees shipment creation is safety-disabled until live billing approval" };
   if (provider === "xpressbees" && operation === "pickups" && String(env.XPRESSBEES_ENABLE_PICKUP_CREATION) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "XpressBees pickup creation is safety-disabled until live operations approval" };
   if (provider === "xpressbees" && operation === "serviceability" && !env.XPRESSBEES_SERVICEABILITY_URL) return { enabled: false, status: "not_configured" as const, reason: "XpressBees serviceability endpoint is not configured" };
@@ -3394,7 +3422,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   const useDelhiveryB2b = resolvedDelhiveryB2b || defaultAccountIsB2b;
   const base = provider === "delhivery"
     ? useDelhiveryB2b ? String(env.DELHIVERY_B2B_API_BASE_URL ?? "https://ltl-clients-api.delhivery.com") : env.DELHIVERY_API_BASE_URL
-    : provider === "ekart" ? env.EKART_API_BASE_URL : provider === "trackon" ? env.TRACKON_API_BASE_URL : provider === "xpressbees" ? env.XPRESSBEES_API_BASE_URL : env.RIVIGO_API_BASE_URL;
+    : provider === "ekart" ? env.EKART_API_BASE_URL : provider === "xpressbees" ? env.XPRESSBEES_API_BASE_URL : env.RIVIGO_API_BASE_URL;
   if (clientId && requestedAccountId && !account) return { enabled: false, status: "disabled" as const, reason: "The selected courier account is not enabled for this client" };
   if (account && (account.activation_status !== "ready" || Number(account.available_for_clients) !== 1 || (operation === "shipments" && Number(account.booking_enabled) !== 1) || (operation === "tracking" && Number(account.tracking_enabled) !== 1) || (operation === "quotes" && Number(account.quotes_enabled) !== 1))) return { enabled: false, status: "not_configured" as const, reason: `Provider account '${account.account_name}' is not ready for ${operation}` };
   if (provider === "delhivery" && !account) return { enabled: false, status: "not_configured" as const, reason: defaultDelhiveryAccountName ? `The configured Delhivery account '${defaultDelhiveryAccountName}' is not active` : "A Delhivery account must be selected before booking" };
@@ -3402,9 +3430,8 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   const configuredCredential = provider === "delhivery" ? env.DELHIVERY_API_TOKEN : provider === "ekart" ? env.EKART_API_KEY : provider === "xpressbees" ? env.XPRESSBEES_CREDENTIALS_JSON : provider === "rivigo" ? env.RIVIGO_CREDENTIALS_JSON : undefined;
   const credential = account ? (typeof secretBag[account.credential_secret_name] === "string" ? String(secretBag[account.credential_secret_name]) : undefined) : configuredCredential;
   const parsedDelhiveryCredential = provider === "delhivery" ? delhiveryB2bCredential(credential) : null;
-  const trackon = provider === "trackon" ? trackonCredentials(env, credential) : null;
   const rivigo = provider === "rivigo" ? rivigoCredentials(env, credential) : null;
-  if (!base || (provider === "trackon" ? !trackon : provider === "rivigo" ? !rivigo : !credential)) return { enabled: false, status: "not_configured" as const };
+  if (!base || (provider === "rivigo" ? !rivigo : !credential)) return { enabled: false, status: "not_configured" as const };
   const providerDefaultTimeoutMs = provider === "delhivery" && operation === "shipments" ? 30000 : provider === "delhivery" && operation === "labels" ? 3000 : 10000;
   const providerTimeoutMs = Math.min(timeoutMsOverride ?? providerDefaultTimeoutMs, providerDefaultTimeoutMs);
   const delhiveryB2bAccountName = canonicalDelhiveryAccountName(account?.account_name ?? defaultDelhiveryAccountName);
@@ -3506,7 +3533,6 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
       : undefined;
   const headers: Record<string, string> = { "content-type": "application/json", "x-request-id": requestIdValue };
   if (authorization) headers.Authorization = authorization;
-  if (provider === "trackon") headers["x-trackon-app-key"] = trackon!.appKey;
   if (provider === "xpressbees") headers.Authorization = `Bearer ${xpressToken}`;
   if (provider === "rivigo") { headers.Authorization = `Bearer ${rivigoToken}`; headers.appUuid = rivigo!.appUuid; }
   const ekartCreate = provider === "ekart" && operation === "shipments" ? ekartCreatePayload(payload) : null;
@@ -3602,14 +3628,8 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   const delhiveryLabelBase = provider === "delhivery" && operation === "labels"
     ? labelVariant.endsWith("_alt") ? delhiveryAlternateB2bBase : delhiveryB2bDocsBase()
     : base;
-  const trackonUrl = provider === "trackon" ? operation === "tracking" ? env.TRACKON_TRACKING_URL : operation === "shipments" ? env.TRACKON_BOOKING_URL : env.TRACKON_LABEL_URL : undefined;
-  if (provider === "trackon" && !trackonUrl) return { enabled: false, status: "not_configured" as const, reason: `Trackon ${operation} endpoint is not configured` };
   const url = provider === "delhivery" && operation === "pickup_status"
     ? `https://one.delhivery.com/web/api/forward_orders/shipments/${encodeURIComponent(String(payload.pickup_id ?? ""))}/get_pickup_request`
-    : provider === "trackon" && operation === "tracking"
-    ? trackonTrackingUrl(trackonUrl!, trackingNumber, trackon!)
-    : provider === "trackon" && operation === "labels"
-      ? trackonLabelUrl(trackonUrl!, trackingNumber, trackon!)
       : provider === "delhivery" && operation === "labels"
         ? labelVariant === "ucp"
           ? "https://ucp-egw.delhivery.com/101/api/v1/doc/label/print"
@@ -3666,7 +3686,8 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
         ? `${base.replace(/\/$/, "")}/operations/booking`
       : provider === "rivigo" && operation === "cancellations"
         ? `${base.replace(/\/$/, "")}/operations/booking/cancel?bookingId=${encodeURIComponent(String(payload.booking_id ?? payload.provider_reference ?? ""))}`
-      : trackonUrl!;
+      : "";
+  if(!url)throw new Error("Provider endpoint is not mapped for this operation");
   const labelCallbackToken = provider === "delhivery" && operation === "labels" && (payload.label_api_variant === "pdf" || payload.label_api_variant === "pdf_alt") && typeof payload.shipment_id === "string"
     ? crypto.randomUUID()
     : null;
@@ -3729,9 +3750,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
         : provider === "delhivery" && operation === "labels" && (payload.label_api_variant === "pdf_form" || payload.label_api_variant === "pdf_form_alt")
           ? `lrnum=${encodeURIComponent(trackingNumber)}&size=${encodeURIComponent(delhiveryLabelApiSize(String(payload.label_size ?? "a4")))}&label_size=${encodeURIComponent(String(payload.label_size ?? "a4"))}`
         : provider === "delhivery" && ["tracking", "freight_charges", "shipment_status", "serviceability", "serviceability_route", "pickup_status", "pickup_slots", "labels", "lr_copy", "document"].includes(operation) ? ""
-        : operation === "tracking" ? JSON.stringify({ Appkey: trackon!.appKey, userId: trackon!.userId, password: trackon!.password, AWBNo: trackingNumber })
-          : operation === "shipments" ? JSON.stringify(trackonPayload(payload, trackon!))
-            : JSON.stringify({ Appkey: trackon!.appKey, userId: trackon!.userId, password: trackon!.password, AWBNo: trackingNumber });
+        : "";
   if (provider === "delhivery" && operation === "shipments" && !useDelhiveryB2b) headers["content-type"] = "application/x-www-form-urlencoded";
   if (provider === "delhivery" && operation === "shipments" && useDelhiveryB2b) delete headers["content-type"];
   let response: Response | null = null; let lastError = "provider_request_failed";
@@ -3747,9 +3766,9 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
     if (persistIntegration) await env.DB.prepare("UPDATE integration_requests SET attempt_count = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(attempt + 1, integrationId).run();
     try {
       // XpressBees documents tracking as POST even though it is a read-only
-      // lookup. Keep the generic GET behavior for Delhivery/Trackon tracking,
+      // lookup. Keep the generic GET behavior for Delhivery tracking,
       // but send the XpressBees AWB body with POST to avoid provider HTTP 405.
-       const isGet = (["tracking", "freight_charges", "shipment_status", "serviceability", "serviceability_route", "pickup_slots", "labels", "lr_copy", "document"].includes(operation) && provider !== "xpressbees" && provider !== "rivigo" && !(provider === "delhivery" && operation === "labels" && ["ucp", "pdf", "pdf_alt", "pdf_form", "pdf_form_alt"].includes(labelVariant))) || (provider === "trackon" && operation === "labels");
+       const isGet = (["tracking", "freight_charges", "shipment_status", "serviceability", "serviceability_route", "pickup_slots", "labels", "lr_copy", "document"].includes(operation) && provider !== "xpressbees" && provider !== "rivigo" && !(provider === "delhivery" && operation === "labels" && ["ucp", "pdf", "pdf_alt", "pdf_form", "pdf_form_alt"].includes(labelVariant)));
       const method = provider === "rivigo" && operation === "cancellations" ? "DELETE" : provider === "rivigo" && operation === "updates" ? "PUT" : isGet ? "GET" : "POST";
       if (provider === "delhivery" && operation === "labels" && (payload.label_api_variant === "pdf_form" || payload.label_api_variant === "pdf_form_alt")) headers["content-type"] = "application/x-www-form-urlencoded";
       if (provider === "delhivery" && operation === "labels" && payload.label_api_variant === "ucp") {
@@ -4112,14 +4131,6 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
       return { enabled: true, status: "failed" as const, providerStatus: response.status, error: failure };
     }
     if (createdReference) await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), box_awbs_json = COALESCE(?, box_awbs_json), provider_booking_id = COALESCE(?, provider_booking_id), provider_sync_status = 'confirmed', status = CASE WHEN status='created' THEN 'booked' ELSE status END, tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(provider_reference, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(useDelhiveryB2b ? b2bLrReference : null, useDelhiveryB2b ? b2bAwbReference : null, useDelhiveryB2b && b2bAwbReference ? JSON.stringify([b2bAwbReference]) : null, providerBookingId, createdReference, providerReference, payload.shipment_id, clientId).run();
-  }
-  if (response.ok && provider === "trackon" && operation === "shipments" && clientId && typeof payload.shipment_id === "string") {
-    const createdReference = findProviderReference(parsedProviderBody, new Set(["docketno", "docket_no", "awbno", "awb"])) ?? responseBody.match(/Docket\s*No\.\s*:\s*([A-Za-z0-9]+)/i)?.[1] ?? null;
-    if (createdReference) await env.DB.prepare("UPDATE shipments SET tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(provider_reference, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(createdReference, createdReference, payload.shipment_id, clientId).run();
-  }
-  if (response.ok && provider === "trackon" && operation === "labels") {
-    const labelUrl = findProviderReference(parsedProviderBody, new Set(["fileurl", "file_url"]));
-    return { enabled: true, status: labelUrl ? "accepted" as const : "failed" as const, providerStatus: response.status, label_url: labelUrl, error: labelUrl ? undefined : "Trackon did not return a label URL" };
   }
   if (response.ok && provider === "delhivery" && ["labels", "lr_copy", "document"].includes(operation)) {
     let artifact: unknown = null;
@@ -4516,7 +4527,7 @@ async function safeProviderRequest(env: Env, provider: CourierProvider, operatio
   try {
     return await providerRequest(env, provider, operation, payload, requestIdValue, clientId, idempotencyKey, timeoutMsOverride);
   } catch (caught) {
-    const message = caught instanceof Error ? caught.message.slice(0, 500) : "provider_request_failed";
+    const message = provider === "trackon" ? "Trackon request failed; current tracking history retained" : caught instanceof Error ? caught.message.slice(0, 500) : "provider_request_failed";
     const cronReadOperations = new Set(["tracking", "document", "shipment_status", "serviceability", "serviceability_route", "pickup_status", "pickup_slots", "freight_charges"]);
     const persistIntegration = !(requestIdValue.startsWith("cron:") && cronReadOperations.has(operation));
     if (persistIntegration) {
@@ -5345,6 +5356,10 @@ async function fujiyamaBookingResponse(env: Env, clientId: string, serialized: s
 }
 
 async function handleProviderWebhook(request: Request, env: Env, provider: "delhivery" | "ekart" | "trackon", requestIdValue: string, headers: HeadersInit) {
+  // The generic legacy webhook lookup is not Trackon-account scoped. Do not
+  // accept or store its body until an independently verified webhook contract
+  // can bind events to the exact tenant and courier account.
+  if (String(provider)==="trackon") return error("TRACKON_WEBHOOK_NOT_VERIFIED","Trackon webhook contract is not yet verified",503,requestIdValue,headers);
   const rawBody = await request.text();
   if (rawBody.length > 1024 * 1024) return error("PAYLOAD_TOO_LARGE", "Webhook payload is too large", 413, requestIdValue, headers);
   if (!await verifyWebhook(request, env, provider, rawBody)) return error("INVALID_SIGNATURE", "Webhook signature is invalid", 401, requestIdValue, headers);
@@ -5647,7 +5662,9 @@ const worker = {
       type PublicShipment = { id: string; client_id: string; tracking_number: string | null; lr_number: string | null; provider_reference: string | null; provider: string | null; provider_account_id: string | null; status: string; edd: string | null; delivered_at: string | null; updated_at: string | null };
       // Resolve PSS, courier, and provider references in one indexed read so
       // public tracking does not pay for up to three sequential D1 round trips.
-      const shipment = await env.DB.prepare("SELECT id, client_id, tracking_number, lr_number, provider_reference, provider, provider_account_id, status, edd, delivered_at, updated_at FROM shipments WHERE id = ? OR tracking_number = ? OR lr_number = ? OR provider_reference = ? LIMIT 1").bind(reference, reference, reference, reference).first<PublicShipment>();
+      const matches = await env.DB.prepare("SELECT id, client_id, tracking_number, lr_number, provider_reference, provider, provider_account_id, status, edd, delivered_at, updated_at FROM shipments WHERE id = ? OR tracking_number = ? OR lr_number = ? OR provider_reference = ? LIMIT 2").bind(reference, reference, reference, reference).all<PublicShipment>();
+      if(matches.results.length>1&&matches.results.some(candidate=>candidate.provider==="trackon"))return json({ok:true,data:null,status:"not_found",request_id:id},200,withCors(request,env,{"cache-control":"private, no-store"}));
+      const shipment=matches.results[0]??null;
       if (shipment) {
         const events = await env.DB.prepare("SELECT status, location, description, created_by_user_id, event_time FROM tracking_events WHERE shipment_id = ? ORDER BY event_time ASC LIMIT 50").bind(shipment.id).all();
         if (shipment.provider === "delhivery" && shipment.provider_account_id) {
@@ -5912,7 +5929,7 @@ const worker = {
         const clientId = requireClient(auth, requestedClient);
         if (!clientId || !canAccessClient(auth, clientId)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
         const rows = await env.DB.prepare(`
-          SELECT pa.provider, pa.capabilities_json, pa.credential_secret_name
+          SELECT pa.provider, pa.capabilities_json, pa.credential_secret_name, pa.account_name, pa.tracking_enabled
             FROM provider_accounts pa
             LEFT JOIN provider_account_client_policies p
               ON p.provider_account_id = pa.id AND p.client_id = ?
@@ -5921,25 +5938,25 @@ const worker = {
              AND COALESCE(p.enabled, 0) = 1
              AND pa.activation_status = 'ready'
              AND pa.available_for_clients = 1
-             AND pa.quotes_enabled = 1
-           ORDER BY pa.provider`).bind(clientId, clientId, clientId).all<{ provider: string; capabilities_json: string | null; credential_secret_name: string | null }>();
+             AND (pa.quotes_enabled = 1 OR (pa.provider='trackon' AND pa.tracking_enabled=1))
+           ORDER BY pa.provider`).bind(clientId, clientId, clientId).all<{ provider: string; capabilities_json: string | null; credential_secret_name: string | null; account_name: string; tracking_enabled: number }>();
         const recentRequests = await env.DB.prepare("SELECT provider, status, error_code, updated_at FROM integration_requests WHERE provider IN ('delhivery', 'ekart', 'trackon', 'xpressbees', 'rivigo') ORDER BY updated_at DESC, id DESC").all<{ provider: CourierProvider; status: string; error_code: string | null; updated_at: string | null }>();
         const secretBag = env as unknown as Record<string, unknown>;
         const configured = (provider: string) => {
           const credentials: Record<string, string[]> = {
             delhivery: ["DELHIVERY_API_BASE_URL", "DELHIVERY_API_TOKEN"],
             ekart: ["EKART_API_BASE_URL", "EKART_API_KEY"],
-            trackon: ["TRACKON_API_BASE_URL", "TRACKON_CREDENTIALS_JSON"],
             xpressbees: ["XPRESSBEES_API_BASE_URL", "XPRESSBEES_CREDENTIALS_JSON"],
             rivigo: ["RIVIGO_API_BASE_URL", "RIVIGO_CREDENTIALS_JSON"],
           };
           return (credentials[provider] ?? []).every((key) => typeof secretBag[key] === "string" && String(secretBag[key]).trim().length > 0);
         };
         const displayNames: Record<string, string> = { delhivery: "Delhivery", ekart: "Ekart", trackon: "Trackon", xpressbees: "XpressBees", rivigo: "Rivigo" };
-        const providerRows = new Map<string, { capabilities: Set<string>; accountCount: number; secretNames: Set<string> }>();
+        const providerRows = new Map<string, { capabilities: Set<string>; accountCount: number; secretNames: Set<string>; trackonReady: boolean }>();
         for (const row of rows.results) {
           const provider = row.provider.toLowerCase();
-          const current = providerRows.get(provider) ?? { capabilities: new Set<string>(), accountCount: 0, secretNames: new Set<string>() };
+          const current = providerRows.get(provider) ?? { capabilities: new Set<string>(), accountCount: 0, secretNames: new Set<string>(),trackonReady:false };
+          if(provider==="trackon"&&Number(row.tracking_enabled)===1&&trackonConfiguredAccount(env,row.account_name,row.credential_secret_name))current.trackonReady=true;
           current.accountCount += 1;
           if (typeof row.credential_secret_name === "string" && row.credential_secret_name.trim()) current.secretNames.add(row.credential_secret_name.trim());
           try { for (const capability of JSON.parse(String(row.capabilities_json ?? "[]"))) if (typeof capability === "string") current.capabilities.add(capability.toLowerCase()); } catch { /* use legacy defaults below */ }
@@ -5951,9 +5968,9 @@ const worker = {
           // Older active accounts predate capability metadata. Keep their existing
           // operational behavior until an administrator explicitly supplies flags.
           const legacyDefaults = record.capabilities.size === 0;
-          const supports = (name: string) => legacyDefaults || record.capabilities.has(name);
+          const supports = (name: string) => provider==="trackon"?name==="tracking"&&record.trackonReady:legacyDefaults || record.capabilities.has(name);
           const capabilities = ["booking", "tracking", "labels", "rates"].filter((name) => supports(name === "booking" ? "shipment_creation" : name === "rates" ? "quotes" : name));
-          const providerConfigured = record.secretNames.size > 0 ? [...record.secretNames].some((secretName) => typeof secretBag[secretName] === "string" && String(secretBag[secretName]).trim().length > 0) : configured(provider);
+          const providerConfigured = provider==="trackon"?record.trackonReady:record.secretNames.size > 0 ? [...record.secretNames].some((secretName) => typeof secretBag[secretName] === "string" && String(secretBag[secretName]).trim().length > 0) : configured(provider);
           const providerCallsEnabled = String(env.ENABLE_PROVIDER_CALLS) === "true";
           const availableForClient = providerConfigured && providerCallsEnabled;
           return [provider, {
@@ -5982,8 +5999,10 @@ const worker = {
         const ekartCallsEnabled = String(env.EKART_ENABLE_PROVIDER_CALLS) === "true";
         const delhiveryWebhookConfigured = Boolean(env.DELHIVERY_WEBHOOK_SECRET);
         const ekartWebhookConfigured = Boolean(env.EKART_WEBHOOK_SECRET);
-        const trackonConfigured = Boolean(env.TRACKON_API_BASE_URL && env.TRACKON_CREDENTIALS_JSON);
-        const trackonWebhookConfigured = Boolean(env.TRACKON_WEBHOOK_SECRET);
+        const trackonEndpoint = verifiedTrackonTrackingEndpoint(env);
+        const trackonAccount = trackonEndpoint && env.TRACKON_TRACKING_VERIFIED_ACCOUNT ? await env.DB.prepare("SELECT account_name,credential_secret_name FROM provider_accounts WHERE provider='trackon' AND account_name=? AND status='active' AND activation_status='ready' AND available_for_clients=1 AND tracking_enabled=1 LIMIT 1").bind(env.TRACKON_TRACKING_VERIFIED_ACCOUNT).first<{account_name:string;credential_secret_name:string}>() : null;
+        const trackonConfigured = Boolean(trackonAccount && trackonConfiguredAccount(env,trackonAccount.account_name,trackonAccount.credential_secret_name));
+        const trackonWebhookConfigured = false; // Inbound Trackon contract is not verified or tenant-scoped.
         const xpressbeesConfigured = Boolean(env.XPRESSBEES_API_BASE_URL && env.XPRESSBEES_CREDENTIALS_JSON);
         const rivigoConfigured = Boolean(env.RIVIGO_API_BASE_URL && env.RIVIGO_CREDENTIALS_JSON);
         const rivigoCallsEnabled = String((env as unknown as Record<string, unknown>).RIVIGO_ENABLE_PROVIDER_CALLS) === "true";
@@ -6012,7 +6031,7 @@ const worker = {
         return json({ ok: true, data: {
           delhivery: { ...providerHealth("delhivery"), configured: delhiveryConfigured, enabled: callsEnabled && delhiveryConfigured, webhook_configured: delhiveryWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!delhiveryConfigured ? ["provider_credentials_missing"] : []), ...(!delhiveryWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", ...(delhiveryWebhookConfigured ? ["scan_webhooks", "document_webhooks"] : [])] },
           ekart: { ...providerHealth("ekart"), configured: ekartConfigured, enabled: callsEnabled && ekartConfigured && ekartCallsEnabled, webhook_configured: ekartWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!ekartConfigured ? ["provider_credentials_missing"] : []), ...(ekartCallsEnabled ? [] : ["disabled_by_agreed_scope"]), ...(!ekartWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", "shipment_creation", ...(ekartWebhookConfigured ? ["webhooks"] : [])] },
-          trackon: { ...providerHealth("trackon"), configured: trackonConfigured, enabled: callsEnabled && trackonConfigured, webhook_configured: trackonWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!trackonConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(!trackonWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", "labels", ...(trackonWebhookConfigured ? ["webhooks"] : [])] },
+          trackon: { ...providerHealth("trackon"), configured: trackonConfigured, enabled: callsEnabled && trackonConfigured, webhook_configured: trackonWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!trackonEndpoint ? ["trackon_https_tracking_contract_unverified"] : []), ...(!trackonConfigured ? ["trackon_verified_account_or_credentials_missing"] : []), "trackon_booking_labels_pickup_not_verified","trackon_webhook_contract_unverified"], capabilities: [...(callsEnabled && trackonConfigured ? ["tracking"] : []), ...(trackonWebhookConfigured ? ["webhooks"] : [])] },
           xpressbees: { ...providerHealth("xpressbees"), configured: xpressbeesConfigured, enabled: callsEnabled && xpressbeesConfigured, webhook_configured: false, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!xpressbeesConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(!env.XPRESSBEES_SERVICEABILITY_URL ? ["serviceability_endpoint_missing"] : [])], capabilities: ["tracking", "quotes", ...(env.XPRESSBEES_SERVICEABILITY_URL ? ["serviceability"] : [])] },
           rivigo: { ...providerHealth("rivigo"), configured: rivigoConfigured, enabled: callsEnabled && rivigoCallsEnabled && rivigoConfigured, webhook_configured: rivigoWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!rivigoConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(rivigoCallsEnabled ? [] : ["disabled_by_go_live_gate"]), ...(!rivigoWebhookConfigured ? ["webhook_app_identity_missing"] : [])], capabilities: ["tracking", "serviceability", "shipment_creation", "shipment_update", "shipment_cancellation", ...(rivigoWebhookConfigured ? ["event_webhooks"] : [])] },
         } }, 200, headers);
@@ -6055,11 +6074,11 @@ const worker = {
         };
         const providerAccounts = rows.results.map((row) => {
           const record = row as Record<string, unknown>;
-          const isConfigured = configured(record);
+          const isConfigured = record.provider === "trackon" ? Boolean(trackonConfiguredAccount(env,record.account_name,record.credential_secret_name)) : configured(record);
           const safeRow = { ...record };
           delete safeRow.credential_secret_name;
           const eligibility = providerAccountEligibility(env, record);
-          return { ...safeRow, capabilities: (() => { try { return JSON.parse(String(record.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, eligible_for_pickup: String(record.status) === "active" && (String(record.client_id ?? "") === clientId || Boolean(Number(record.policy_enabled))) && isConfigured && String(record.activation_status) === "ready" && String(record.health_status) !== "error", explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
+          return { ...safeRow, capabilities: (() => { try { return JSON.parse(String(record.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, eligible_for_pickup: record.provider !== "trackon" && String(record.status) === "active" && (String(record.client_id ?? "") === clientId || Boolean(Number(record.policy_enabled))) && isConfigured && String(record.activation_status) === "ready" && String(record.health_status) !== "error", explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
         });
         return json({ ok: true, data: shapeProviderAccountsForPickup(providerAccounts, pickupOnly) }, 200, headers);
       }
@@ -7471,7 +7490,8 @@ const worker = {
               provider_account_id: providerAccountId,
             }, id, shipment.client_id);
           }
-          const providerResult = provider ? await safeProviderRequest(env, provider, "tracking", { shipment_id: String(shipment.id), tracking_number: shipment.tracking_number, lr_number: shipment.lr_number, provider_reference: shipment.provider_reference, provider_account_id: providerAccountId }, id, shipment.client_id) : { enabled: false, status: "not_requested" as const };
+          const trackonRefreshDenied = provider === "trackon" && auth.audience === "employee" && !hasScope(auth,"tracking.refresh");
+          const providerResult = trackonRefreshDenied ? {enabled:false,status:"not_requested" as const} : provider ? await safeProviderRequest(env, provider, "tracking", { shipment_id: String(shipment.id), tracking_number: shipment.tracking_number, lr_number: shipment.lr_number, provider_reference: shipment.provider_reference, provider_account_id: providerAccountId }, id, shipment.client_id) : { enabled: false, status: "not_requested" as const };
           // safeProviderRequest persists a new normalized event before returning.
           // Read the timeline after that provider call so the Client receives the
           // picked-up/in-transit event in the same response.
