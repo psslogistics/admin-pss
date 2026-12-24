@@ -1,12 +1,20 @@
 import { NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
-import { createClient } from '@/lib/supabase/server';
+import { getRecoveryActor } from '@/lib/auth/recovery-actor';
+import { issueRecoveryProof, validRecoveryProof, RECOVERY_COOKIE } from '@/lib/auth/recovery-marker';
 
+const headers = { 'Cache-Control': 'private, no-store' };
 export async function GET(request: Request) {
-  const supabase = await createClient(); const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return NextResponse.json({ allowed: false }, { status: 401 });
+  const actor = await getRecoveryActor();
+  if (!actor.ok) return NextResponse.json({ allowed: false, error: actor.error }, { status: actor.status, headers });
   const required = new URL(request.url).searchParams.get('required') === '1';
-  if (required) { const { data: profile } = await supabase.from('profiles').select('must_change_password').eq('id', user.id).maybeSingle(); if (profile?.must_change_password !== true) return NextResponse.json({ allowed: false }, { status: 403 }); }
-  else if ((await cookies()).get('pss_password_recovery')?.value !== '1') return NextResponse.json({ allowed: false }, { status: 401 });
-  return NextResponse.json({ allowed: true });
+  const secret = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (required) {
+    if (actor.profile.must_change_password !== true) return NextResponse.json({ allowed: false, error: 'Password setup is not required.' }, { status: 403, headers });
+  } else if (!validRecoveryProof(secret, (await cookies()).get(RECOVERY_COOKIE)?.value, actor, 'recovery-cookie')) {
+    return NextResponse.json({ allowed: false, error: 'Open the secure reset link sent to your email.' }, { status: 401, headers });
+  }
+  const contextToken = issueRecoveryProof(secret, actor, required ? 'required-submit' : 'recovery-submit');
+  if (!contextToken) return NextResponse.json({ allowed: false, error: 'Password reset is temporarily unavailable.' }, { status: 503, headers });
+  return NextResponse.json({ allowed: true, contextToken }, { headers });
 }
