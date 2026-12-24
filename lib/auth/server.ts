@@ -1,13 +1,18 @@
 import { redirect } from 'next/navigation'
 import { cache } from 'react'
+import { headers } from 'next/headers'
+import { classifyRequestHost } from '@/lib/auth/workspace-routing'
+import { workspaceIdentityMatches } from '@/lib/auth/workspace-host-policy'
 import { createClient } from '@/lib/supabase/server'
 
 const getEmployeeAccess = cache(async () => {
+  const host = classifyRequestHost((await headers()).get('host'));
+  if (host.kind === 'invalid') redirect('/access-denied?reason=workspace');
   const supabase = await createClient(); const claimsResult = await supabase.auth.getClaims(); const userId = claimsResult.data?.claims?.sub;
   if (!userId) redirect('/sign-in');
   const [{ data, error: profileError }, { data: employeeProfile, error: employeeProfileError }, { data: assignments, error: assignmentsError }, { data: authContext, error: authContextError }, { data: employeeAssignments, error: employeeAssignmentsError }] = await Promise.all([
     supabase.from('profiles').select('id,email,display_name,status,must_change_password').eq('id', userId).maybeSingle(),
-    supabase.from('employee_profiles').select('employee_code,workspace_slug,employment_status').eq('user_id', userId).maybeSingle(),
+    supabase.from('employee_profiles').select('user_id,employee_code,workspace_slug,employment_status').eq('user_id', userId).maybeSingle(),
     supabase.from('user_roles').select('is_active,role_id').eq('user_id', userId),
     supabase.rpc('get_auth_context'),
     supabase.from('employee_client_assignments').select('client_id,client_accounts(id,legal_name,status)').eq('employee_user_id', userId).eq('is_active', true),
@@ -22,6 +27,7 @@ const getEmployeeAccess = cache(async () => {
   if (!hasSystemRole) {
     if (!employeeProfile || employeeProfile.employment_status !== 'active') redirect('/access-denied?reason=employee-inactive');
   }
+  if (host.kind === 'workspace' && !workspaceIdentityMatches(host.slug, userId, authContext, employeeProfile)) redirect('/access-denied?reason=workspace');
   if (data.must_change_password === true) redirect('/reset-password?required=1');
   const activeRoleIds = (assignments ?? []).filter((assignment) => assignment.is_active === true).map((assignment) => assignment.role_id);
   const { data: directRolePermissions, error: directRolePermissionsError } = activeRoleIds.length
