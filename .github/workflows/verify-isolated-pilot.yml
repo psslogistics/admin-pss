@@ -24,5 +24,7 @@ jobs:
           cache: npm
       - name: Install locked dependencies
         run: npm ci
+      - name: Verify atomic rate admission and route inventory
+        run: node --experimental-strip-types --test worker/tools/atomic-rate-limit-http.test.mjs worker/tools/rate-limit-paths-contract.test.mjs
       - name: Verify staged safety and recovery without deployment credentials
         run: node pilot/run.mjs

@@ -9,6 +9,7 @@ import { canonicalDelhiveryWarehouseName, delhiveryFacilityMatches, isVerifiedDe
 import { evaluateDelhiveryServiceability, serviceabilityCacheKey } from "./serviceability";
 import { providerManagedShipmentFields } from "./shipment-protection";
 import { uploadShipmentDocument, readPincodeSourceBytes } from "./document-upload";
+import { rateBucketForPath } from "./rate-limit-paths";
 import { canReadProviderAccountPoliciesForPickup, shapeProviderAccountsForPickup } from "./pickup-account-access";
 import { alternateDelhiveryB2bBase, delhiveryFreightBreakupUrl, resolveDelhiveryCostReference } from "./provider-cost-lookup";
 import { ticketUpdatePermissions } from "./ticket-update-policy";
@@ -639,10 +640,15 @@ async function idempotentResponse(env: Env, key: string | null, clientId: string
 }
 async function saveIdempotent(env: Env, key: string, clientId: string, endpoint: string, responseStatus: number, body: string, requestHash: string) { await env.DB.prepare("INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))").bind(key, clientId, endpoint, requestHash, responseStatus, body).run(); }
 async function rateLimitExceeded(env: Env, key: string, limit: number) {
-  const windowStart = Math.floor(Date.now() / 60000);
-  await env.DB.prepare("INSERT INTO request_rate_limits (rate_key, window_start, request_count) VALUES (?, ?, 1) ON CONFLICT(rate_key) DO UPDATE SET window_start = CASE WHEN request_rate_limits.window_start = excluded.window_start THEN request_rate_limits.window_start ELSE excluded.window_start END, request_count = CASE WHEN request_rate_limits.window_start = excluded.window_start THEN request_rate_limits.request_count + 1 ELSE 1 END").bind(key, windowStart).run();
-  const current = await env.DB.prepare("SELECT request_count FROM request_rate_limits WHERE rate_key = ? LIMIT 1").bind(key).first<{ request_count: number }>();
-  return Number(current?.request_count ?? limit + 1) > limit;
+  const windowStart=Math.floor(Date.now()/60000);
+  // RETURNING belongs to this atomic admission, not a later read of another
+  // request's count. Saturated and stale-window requests do not update the row.
+  const admitted=await env.DB.prepare(`INSERT INTO request_rate_limits(rate_key,window_start,request_count) VALUES(?,?,1)
+    ON CONFLICT(rate_key) DO UPDATE SET window_start=excluded.window_start,request_count=CASE WHEN request_rate_limits.window_start=excluded.window_start THEN request_rate_limits.request_count+1 ELSE 1 END
+    WHERE excluded.window_start>=request_rate_limits.window_start AND (excluded.window_start>request_rate_limits.window_start OR request_rate_limits.request_count<?)
+    RETURNING request_count`).bind(key,windowStart,limit).first<{request_count:number}>();
+  const count=Number(admitted?.request_count);
+  return !Number.isFinite(count)||count<1||count>limit;
 }
 async function rateLimited(env: Env, request: Request, auth: Auth, route: string) {
   const identity = auth.userId ?? auth.clientId ?? request.headers.get("CF-Connecting-IP") ?? "anonymous";
@@ -5788,16 +5794,18 @@ const worker = {
       } catch { return error("WORKSPACE_ACCESS_UNAVAILABLE", "Employee workspace access could not be verified", 503, id, headers); }
     }
     if (url.pathname === "/v1/auth/password-change" && request.method === "POST") return changeAuthenticatedPassword(request, env, auth, id, headers);
-    if (auth.kind === "api" && auth.apiKeyId && auth.clientId) {
+    const recordAdmittedApiUsage=()=>{
+      if (auth.kind !== "api" || !auth.apiKeyId || !auth.clientId) return;
       ctx.waitUntil(Promise.all([
         env.DB.prepare("UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?").bind(auth.apiKeyId).run(),
         env.DB.prepare("INSERT INTO api_key_usage (id, api_key_id, client_id, endpoint, method, status_code, bytes_in, bytes_out, request_id) VALUES (?, ?, ?, ?, ?, NULL, ?, 0, ?)").bind(crypto.randomUUID(), auth.apiKeyId, auth.clientId, url.pathname, request.method, Number(request.headers.get("content-length") ?? 0), id).run(),
       ]).then(() => undefined).catch(() => undefined));
-    }
+    };
     // Keep the development-billing monitor isolated from the normal D1
     // schema bootstrap path. Opening this page must not itself add quota
     // reads or trigger operational work.
     if (url.pathname === "/v1/platform/cloudflare-usage" && request.method === "GET") {
+      recordAdmittedApiUsage();
       if (!hasRole(auth, ["super_admin"])) return error("FORBIDDEN", "Only Super Admin may view development billing usage", 403, id, headers);
       const data = await readCloudflareD1Usage(env);
       return json({ ok: true, data, request_id: id }, 200, withCors(request, env, { "cache-control": "private, max-age=60" }));
@@ -5805,10 +5813,17 @@ const worker = {
     // Strip only the `/v1` prefix and preserve the leading slash expected by route matchers.
     let route = url.pathname.slice(3);
     try {
+      const ratePath=rateBucketForPath(route);
+      const limited = route === "/pricing/quotes" && request.method === "POST" ? pricingPreviewRateLimited(request, auth) : await rateLimited(env, request, auth, ratePath);
+      if (limited) return new Response(JSON.stringify({ ok: false, error: { code: "RATE_LIMITED", message: "Too many requests" }, request_id: id }), { status: 429, headers: { ...headers, "content-type": "application/json", "retry-after": "60" } });
+      // Preserve per-request usage records for admitted authenticated requests
+      // (including downstream 4xx/5xx); do not create durable telemetry or
+      // update last-used for each repeated rate-denied attempt.
+      recordAdmittedApiUsage();
+      // The real dispatcher remains authoritative; an inventory error must
+      // never turn an otherwise valid handler into an unconditional 404.
       await ensureShipmentInvoiceReferenceSchema(env);
       await ensureWalletShipmentLinkSchema(env);
-      const limited = route === "/pricing/quotes" && request.method === "POST" ? pricingPreviewRateLimited(request, auth) : await rateLimited(env, request, auth, route);
-      if (limited) return new Response(JSON.stringify({ ok: false, error: { code: "RATE_LIMITED", message: "Too many requests" }, request_id: id }), { status: 429, headers: { ...headers, "content-type": "application/json", "retry-after": "60" } });
       if (route === "/me" && request.method === "GET") return json({ ok: true, authenticated: true, user_id: auth.userId, client_id: auth.clientId, client_ids: [...auth.clientIds], audience: auth.audience, roles: [...auth.roles], permissions: [...auth.permissions], system: auth.system }, 200, withCors(request, env));
       if (route === "/employee/session/revoke" && request.method === "POST") {
         if (auth.kind !== "user" || auth.audience !== "employee" || !auth.userId || !auth.accessToken) return error("FORBIDDEN", "Employee session revocation is not allowed", 403, id, headers);
