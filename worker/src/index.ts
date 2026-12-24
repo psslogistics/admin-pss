@@ -1,5 +1,6 @@
 import { parseIntegrationPage, integrationPageQuery, shapeIntegrationPage } from "./integration-workspace";
 import { employeeWorkspaceOriginSlug, workspaceIdentityMatches } from "../../lib/auth/workspace-host-policy";
+import { changeAuthenticatedPassword } from "./password-change";
 import { CLIENT_CHARGE_PREFIX, COURIER_GST_CODE, COURIER_MIN_WEIGHT_CODE, COURIER_DIVISOR_CODE, COLOADER_WAREHOUSE_PREFIX, SOURCE_REVIEW_RULES, courierChargePrefix, resolveClientChargeOverrides, validateClientChargeOverrides } from "./client-charge-overrides";
 import { accountOdaRules, calculatePssRate, clientOdaMinimumOverride, DEFAULT_ODA_MINIMUM, defaultRateRows, ODA_CLIENT_OVERRIDE_RULE, validOdaMinimum, normalizeLegacySharedB2BMinimum, standardB2BRiskCharges, usesStandardB2BFreightFloor, type ChargeRule, type PricingAccount } from "./pricing-engine";
 import { canonicalDelhiveryWarehouseName, delhiveryFacilityMatches, isVerifiedDelhiveryWarehouse } from "./warehouse-identity";
@@ -5742,6 +5743,7 @@ const worker = {
         if (employees.length !== 1 || !workspaceIdentityMatches(workspaceSlug, auth.userId, context, employees[0])) return error("WORKSPACE_ACCESS_DENIED", "This employee workspace is not assigned to your account", 403, id, headers);
       } catch { return error("WORKSPACE_ACCESS_UNAVAILABLE", "Employee workspace access could not be verified", 503, id, headers); }
     }
+    if (url.pathname === "/v1/auth/password-change" && request.method === "POST") return changeAuthenticatedPassword(request, env, auth, id, headers);
     if (auth.kind === "api" && auth.apiKeyId && auth.clientId) {
       ctx.waitUntil(Promise.all([
         env.DB.prepare("UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?").bind(auth.apiKeyId).run(),
