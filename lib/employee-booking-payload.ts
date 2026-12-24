@@ -22,11 +22,21 @@ export const bookingDocumentType = (file: File) => {
   return name.endsWith(".pdf") ? "application/pdf" : /\.jpe?g$/.test(name) ? "image/jpeg" : name.endsWith(".png") ? "image/png" : null;
 };
 const positive = (value: string) => Number.isFinite(Number(value)) && Number(value) > 0;
-const addressComplete = (party: PartyAddress) => Boolean(party.address.trim() && party.city.trim() && party.state.trim() && /^\d{6}$/.test(party.pincode.trim()) && /^\d{10}$/.test(party.phone.replace(/\D/g, "").slice(-10)));
+export function normalizeEmployeeBookingPhone(value: string) {
+  const raw = value.trim();
+  // Accept a local ten-digit number or explicitly Indian country prefix.
+  // For other countries or extensions, do not silently route the last ten digits.
+  if (!/^\+?[0-9() -]+$/.test(raw)) return "";
+  const digits = raw.replace(/[() +\-]/g, "");
+  if (raw.startsWith("+")) return /^91\d{10}$/.test(digits) ? digits.slice(2) : "";
+  return /^\d{10}$/.test(digits) ? digits : /^91\d{10}$/.test(digits) ? digits.slice(2) : "";
+}
+const addressComplete = (party: PartyAddress) => Boolean(party.address.trim() && party.city.trim() && party.state.trim() && /^\d{6}$/.test(party.pincode.trim()) && normalizeEmployeeBookingPhone(party.phone));
+
 export function validateEmployeeBooking(b: EmployeeBookingInput): string | null {
   if (!b.providerAccountId) return "Select a booking-ready courier account.";
   if (!b.invoiceReference.trim() || b.invoiceReference.trim().length > 80) return "Enter the invoice reference (up to 80 characters).";
-  if (!b.consignor.trim() || !b.consignee.trim() || !addressComplete(b.consignorAddress) || !addressComplete(b.consigneeAddress) || !b.origin.trim() || b.origin.length > 500 || !b.destination.trim() || b.destination.length > 500 || !b.description.trim() || b.description.length > 500) return "Complete both addresses, names, route and description.";
+  if (!b.consignor.trim() || !b.consignee.trim() || !addressComplete(b.consignorAddress) || !addressComplete(b.consigneeAddress) || !b.origin.trim() || b.origin.length > 500 || !b.destination.trim() || b.destination.length > 500 || !b.description.trim() || b.description.length > 500) return "Complete both addresses, names, route and description, including valid ten-digit Indian contact numbers.";
   const count = validPieceCount(b.pieces);
   if (!count || !positive(b.weight) || Number(b.weight) > 100000 || !positive(b.value)) return "Enter valid shipment weight, value and 1–10,000 whole boxes.";
   const required = b.dimensionMode === "same" ? 1 : count;
@@ -56,5 +66,5 @@ export async function buildEmployeeBookingPayload(clientId: string,b: ShipmentBo
   if(!q.quote_id || q.client_id!==clientId || q.provider_account_id!==b.providerAccountId || !Number.isFinite(q.total) || q.total<=0 || !Number.isFinite(q.chargeableWeightKg) || q.chargeableWeightKg<=0) throw new EmployeeBookingValidationError("The reviewed quote does not match this client and courier. Request a fresh quote.");
   const invoice_documents=await Promise.all(b.invoices.map(encodeDocument));
   const eway=Number(b.value)>=50000 ? {e_waybill_no:b.ewayNumber.trim(),eway_document:await encodeDocument(b.ewayDocument!)} : {};
-  return {client_id:clientId,provider:"delhivery",provider_account_id:b.providerAccountId,order_id:b.invoiceReference.trim(),invoice_reference:b.invoiceReference.trim(),description:b.description.trim(),total_weight_kg:Number(b.weight),dimensions:dimensionsOf(b),declared_value:Number(b.value),pieces:Number(b.pieces),origin:b.origin.trim(),destination:b.destination.trim(),origin_address:{line:b.consignorAddress.address,city:b.consignorAddress.city,state:b.consignorAddress.state,pincode:b.consignorAddress.pincode,name:b.consignor,phone:b.consignorAddress.phone},destination_address:{line:b.consigneeAddress.address,city:b.consigneeAddress.city,state:b.consigneeAddress.state,pincode:b.consigneeAddress.pincode,name:b.consignee,phone:b.consigneeAddress.phone},consignor:b.consignor,consignee:b.consignee,invoice_documents,pricing_quote_id:q.quote_id,...commercial(b),...eway};
+  return {client_id:clientId,provider:"delhivery",provider_account_id:b.providerAccountId,order_id:b.invoiceReference.trim(),invoice_reference:b.invoiceReference.trim(),description:b.description.trim(),total_weight_kg:Number(b.weight),dimensions:dimensionsOf(b),declared_value:Number(b.value),pieces:Number(b.pieces),origin:b.origin.trim(),destination:b.destination.trim(),origin_address:{line:b.consignorAddress.address,city:b.consignorAddress.city,state:b.consignorAddress.state,pincode:b.consignorAddress.pincode,name:b.consignor,phone:normalizeEmployeeBookingPhone(b.consignorAddress.phone)},destination_address:{line:b.consigneeAddress.address,city:b.consigneeAddress.city,state:b.consigneeAddress.state,pincode:b.consigneeAddress.pincode,name:b.consignee,phone:normalizeEmployeeBookingPhone(b.consigneeAddress.phone)},consignor:b.consignor,consignee:b.consignee,invoice_documents,pricing_quote_id:q.quote_id,...commercial(b),...eway};
 }

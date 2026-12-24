@@ -17,3 +17,39 @@ export function buildEmployeePickupPayload(clientId:string, form:PickupFormState
   const email=form.contactEmail.trim();if(email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))throw Error("Enter a valid contact email.");
   return {client_id:clientId,provider:"delhivery",provider_account_id:account.id,warehouse_id:warehouse.id,selection_mode:"manifested",shipment_ids:selected,requested_date:form.date,requested_time_slot:form.window,pickup_address:[warehouse.address,warehouse.city,warehouse.state,warehouse.pincode,"India"].join(", "),pickup_line:warehouse.address,city:warehouse.city,state:warehouse.state,pincode:warehouse.pincode,country:"India",contact_name:form.contactName.trim(),contact_phone:phone,contact_email:email||undefined,notes:form.notes.trim().slice(0,2000)};
 }
+
+/** The current Worker returns candidate identities from its verified warehouse/client query.
+ * Older responses omit client/provider/account columns; when supplied, they must match the request.
+ * Never treat a malformed response as successful "no availability".
+ */
+export function validateEmployeePickupAvailability(
+  slotResponse: { data?: { dates?: PickupSlot[] } },
+  candidateResponse: { data?: PickupCandidate[] },
+  clientId: string,
+  accountId: string,
+) {
+  const dates = slotResponse?.data?.dates;
+  const candidates = candidateResponse?.data;
+  const bad = () => Object.assign(new Error("Pickup availability could not be verified. Reload availability before scheduling."), { status: 400 });
+  if (!Array.isArray(dates) || !Array.isArray(candidates)) throw bad();
+  const datesSeen = new Set<string>();
+  for (const row of dates) {
+    if (!row || typeof row.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(row.date) ||
+      !Number.isFinite(Date.parse(row.date + "T00:00:00Z")) ||
+      new Date(row.date + "T00:00:00Z").toISOString().slice(0, 10) !== row.date ||
+      datesSeen.has(row.date) || !Array.isArray(row.slots) ||
+      new Set(row.slots).size !== row.slots.length || row.slots.some(slot => typeof slot !== "string" || !slot.trim())) throw bad();
+    datesSeen.add(row.date);
+  }
+  const ids = new Set<string>();
+  for (const row of candidates) {
+    if (!row || typeof row.id !== "string" || !row.id.trim() || ids.has(row.id) ||
+      typeof row.awb !== "string" || !row.awb.trim() ||
+      ("client_id" in row && row.client_id !== clientId) ||
+      ("provider" in row && row.provider !== "delhivery") ||
+      ("provider_account_id" in row && row.provider_account_id !== accountId) ||
+      (row.pss_reference != null && typeof row.pss_reference !== "string")) throw bad();
+    ids.add(row.id);
+  }
+  return { dates: dates.filter(row => row.slots.length), candidates };
+}
