@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { usePathname } from "next/navigation";
 import { summaryCollectionsForPath, ticketStatus, ticketPriority, ticketSla, dueDateInput } from "@/lib/employee-workspace-state";
 import { fetchEmployeeTaskPages, fetchEmployeeTicketPages, fetchEmployeeTicketMessagePages, type TaskCoverage } from "@/lib/employee-task-pagination";
+import { createNotificationReadRequests } from "@/lib/employee-notifications";
 import { createTicketSubmission } from "@/lib/ticket-submission";
 import { createClient } from "@/lib/supabase/client";
 import { isAdminPermission, type PermissionKey } from "@/lib/admin-permissions";
@@ -12,7 +13,7 @@ import { getPssErrorDetails, pssApi } from "@/lib/pss-api";
 
 type EmployeeState = { employeeId: string; profile: DemoEmployee; tasks: EmployeeTask[]; tickets: DemoTicket[]; notifications: DemoNotification[]; activity: EmployeeActivity[]; settings: EmployeeSettings; shipments: DemoShipment[] };
 type InitialIdentity = { id: string; name: string; email: string; employeeId: string; workspace: string; role: string; assignedClientIds?: string[]; assignedClients?: AssignedClient[] };
-type EmployeeContextValue = EmployeeState & { hydrated: boolean; taskCoverage: TaskCoverage | null; ticketCoverage: TaskCoverage | null; bootstrapError: string; ticketMessagesError: string; employees: DemoEmployee[]; clients: AssignedClient[]; can: (permission: PermissionKey) => boolean; loadTicketMessages: (id: string) => Promise<{ error?: string; warning?: string }>; saveTask: (task: EmployeeTask) => Promise<{ error?: string }>; updateTask: (id: string, patch: Partial<EmployeeTask>) => Promise<{ error?: string }>; saveTicket: (ticket: DemoTicket, idempotencyKey: string) => Promise<{ error?: string }>; updateTicket: (id: string, patch: Partial<DemoTicket>) => Promise<{ error?: string }>; replyToTicket: (id: string, body: string) => Promise<{ error?: string }>; markNotificationRead: (id: string) => Promise<{ error?: string }>; markAllNotificationsRead: () => Promise<{ error?: string }>; addActivity: (title: string, detail: string, tone?: EmployeeActivity["tone"]) => Promise<{ error?: string }>; updateSettings: (patch: Partial<EmployeeSettings>) => Promise<{ error?: string }>; updateProfile: (patch: Partial<Pick<DemoEmployee, "name" | "phone">>) => Promise<{ error?: string }>; getVisibleClients: () => AssignedClient[]; getVisibleTickets: () => DemoTicket[] };
+type EmployeeContextValue = EmployeeState & { hydrated: boolean; taskCoverage: TaskCoverage | null; ticketCoverage: TaskCoverage | null; bootstrapError: string; ticketMessagesError: string; employees: DemoEmployee[]; clients: AssignedClient[]; can: (permission: PermissionKey) => boolean; loadTicketMessages: (id: string) => Promise<{ error?: string; warning?: string }>; saveTask: (task: EmployeeTask) => Promise<{ error?: string }>; updateTask: (id: string, patch: Partial<EmployeeTask>) => Promise<{ error?: string }>; saveTicket: (ticket: DemoTicket, idempotencyKey: string) => Promise<{ error?: string }>; updateTicket: (id: string, patch: Partial<DemoTicket>) => Promise<{ error?: string }>; replyToTicket: (id: string, body: string) => Promise<{ error?: string }>; markNotificationRead: (id: string) => Promise<{ error?: string }>; addActivity: (title: string, detail: string, tone?: EmployeeActivity["tone"]) => Promise<{ error?: string }>; updateSettings: (patch: Partial<EmployeeSettings>) => Promise<{ error?: string }>; updateProfile: (patch: Partial<Pick<DemoEmployee, "name" | "phone">>) => Promise<{ error?: string }>; getVisibleClients: () => AssignedClient[]; getVisibleTickets: () => DemoTicket[] };
 const emptyProfile: DemoEmployee = { id: "authenticated", name: "Authenticated employee", initials: "AE", role: "Employee", email: "", employeeId: "", workspace: "", assignedClientIds: [], permissions: [], panelRole: "admin" };
 const actionError = (error: unknown, fallback: string) => getPssErrorDetails(error, fallback).message;
 const defaultState = (): EmployeeState => ({ employeeId: emptyProfile.id, profile: emptyProfile, tasks: [], tickets: [], notifications: [], activity: [], settings: initialSettings, shipments: [] });
@@ -37,6 +38,7 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
   const [taskCoverage, setTaskCoverage] = useState<TaskCoverage | null>(null);
   const [ticketCoverage, setTicketCoverage] = useState<TaskCoverage | null>(null);
   const replySubmission = useRef(createTicketSubmission());
+  const notificationRead = useRef(createNotificationReadRequests());
   const messageLoads = useRef(new Map<string, symbol>());
   const [loadedCollections, setLoadedCollections] = useState("");
   const hydrated = loadedCollections === loadKey;
@@ -210,8 +212,14 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
     } catch (error) { return { error: actionError(error, "Reply could not be sent.") }; }
     finally { replySubmission.current.finish(signature, accepted); }
   }, [commit, state.employeeId]);
-  const markNotificationRead = useCallback(async (id: string) => { try { await pssApi(`/v1/notifications/${id}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ is_read: true }) }); commit((current) => ({ ...current, notifications: current.notifications.map((item) => item.id === id ? { ...item, read: true } : item) })); return {}; } catch (error) { return { error: actionError(error, "Notification status could not be updated.") }; } }, [commit]);
-  const markAllNotificationsRead = useCallback(async () => { try { await Promise.all(state.notifications.filter((item) => !item.read).map((item) => pssApi(`/v1/notifications/${item.id}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ is_read: true }) }))); commit((current) => ({ ...current, notifications: current.notifications.map((item) => ({ ...item, read: true })) })); return {}; } catch (error) { return { error: actionError(error, "Notification statuses could not be updated.") }; } }, [commit, state.notifications]);
+  const markNotificationRead = useCallback(async (id: string) => {
+    const employeeId = state.employeeId;
+    try {
+      await notificationRead.current(employeeId, id, key => pssApi(`/v1/notifications/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "Idempotency-Key": key }, body: JSON.stringify({ is_read: true }) }));
+      commit(current => current.employeeId !== employeeId ? current : ({ ...current, notifications: current.notifications.map(item => item.id === id ? { ...item, read: true } : item) }));
+      return {};
+    } catch (error) { return { error: actionError(error, "Notification status could not be confirmed.") }; }
+  }, [commit, state.employeeId]);
   const updateSettings = useCallback(async (patch: Partial<EmployeeSettings>) => {
     const next = { ...state.settings, ...patch };
     try {
@@ -234,7 +242,7 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
     commit((current) => ({ ...current, profile: { ...current.profile, ...patch, initials: initials(patch.name ?? current.profile.name) } }));
     return {};
   }, [commit]);
-  const value = useMemo<EmployeeContextValue>(() => ({ ...state, hydrated, taskCoverage, ticketCoverage, bootstrapError, ticketMessagesError, employees: [], clients, can: (permission) => state.profile.permissions.includes(permission), loadTicketMessages, saveTask, updateTask, saveTicket, updateTicket, replyToTicket, markNotificationRead, markAllNotificationsRead, addActivity, updateSettings, updateProfile, getVisibleClients: () => clients, getVisibleTickets: () => state.tickets.filter((ticket) => state.profile.assignedClientIds.includes(ticket.clientId)) }), [state, hydrated, taskCoverage, ticketCoverage, bootstrapError, ticketMessagesError, clients, loadTicketMessages, saveTask, updateTask, saveTicket, updateTicket, replyToTicket, markNotificationRead, markAllNotificationsRead, addActivity, updateSettings, updateProfile]);
+  const value = useMemo<EmployeeContextValue>(() => ({ ...state, hydrated, taskCoverage, ticketCoverage, bootstrapError, ticketMessagesError, employees: [], clients, can: (permission) => state.profile.permissions.includes(permission), loadTicketMessages, saveTask, updateTask, saveTicket, updateTicket, replyToTicket, markNotificationRead, addActivity, updateSettings, updateProfile, getVisibleClients: () => clients, getVisibleTickets: () => state.tickets.filter((ticket) => state.profile.assignedClientIds.includes(ticket.clientId)) }), [state, hydrated, taskCoverage, ticketCoverage, bootstrapError, ticketMessagesError, clients, loadTicketMessages, saveTask, updateTask, saveTicket, updateTicket, replyToTicket, markNotificationRead, addActivity, updateSettings, updateProfile]);
   return <EmployeeContext.Provider value={value}>{children}</EmployeeContext.Provider>;
 }
 export function useEmployee() { const value = useContext(EmployeeContext); if (!value) throw new Error("useEmployee must be used inside EmployeeProvider"); return value; }

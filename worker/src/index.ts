@@ -7956,7 +7956,9 @@ const worker = {
               ? await env.DB.prepare("SELECT COUNT(*) AS count FROM notifications WHERE is_read = 0").first<{ count: number }>()
               : clientIds.length
                 ? await env.DB.prepare(`SELECT COUNT(*) AS count FROM notifications WHERE is_read = 0 AND (client_id IN (${clientPlaceholders}) OR recipient_user_id = ?)${notificationFilter.sql}`).bind(...clientIds, auth.userId ?? "", ...notificationFilter.params).first<{ count: number }>()
-                : { count: 0 }
+                : auth.kind === "user" && auth.audience === "employee" && auth.userId
+                  ? await env.DB.prepare("SELECT COUNT(*) AS count FROM notifications WHERE is_read = 0 AND recipient_user_id = ?").bind(auth.userId).first<{ count: number }>()
+                  : { count: 0 }
             : { count: 0 };
           const data = {
             shipments: delayedShipments,
@@ -8016,6 +8018,7 @@ const worker = {
         if (includeCollection("notifications") && hasScope(auth, "notifications.read")) {
           if (auth.system) entries.push({ key: "notifications", statement: env.DB.prepare("SELECT id, recipient_user_id, client_id, shipment_id, category, title, message, type, is_read, created_at FROM notifications ORDER BY created_at DESC LIMIT 100") });
           else if (auth.clientIds.size) entries.push({ key: "notifications", statement: env.DB.prepare(`SELECT id, recipient_user_id, client_id, shipment_id, category, title, message, type, is_read, created_at FROM notifications WHERE (client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) OR recipient_user_id = ?) ORDER BY created_at DESC LIMIT 100`).bind(...auth.clientIds, auth.userId ?? "") });
+          else if (auth.kind === "user" && auth.audience === "employee" && auth.userId) entries.push({ key: "notifications", statement: env.DB.prepare("SELECT id, recipient_user_id, client_id, shipment_id, category, title, message, type, is_read, created_at FROM notifications WHERE recipient_user_id = ? ORDER BY created_at DESC, id DESC LIMIT 100").bind(auth.userId) });
         }
         if (includeCollection("tasks") && hasScope(auth, "tasks.read")) {
           if (auth.system) entries.push({ key: "tasks", statement: env.DB.prepare("SELECT id, client_id, shipment_id, title, description, priority, status, assigned_to_user_id, due_at, created_at, updated_at FROM tasks ORDER BY due_at ASC LIMIT 100") });
@@ -8194,7 +8197,35 @@ const worker = {
         const pagination = { limit, offset, total, next_offset: offset + data.length, has_more: page.results.length > limit, status_counts: { all: total, open: Number(aggregate?.open_count ?? 0), resolved: Number(aggregate?.resolved_count ?? 0), attention: Number(aggregate?.attention_count ?? 0), unassigned: Number(aggregate?.unassigned_count ?? 0) } };
         return json({ ok: true, data, pagination, request_id: id }, 200, headers);
       }
-      if (route === "/notifications" && request.method === "GET") { if (!hasScope(auth, "notifications.read")) return error("FORBIDDEN", "Notification read permission required", 403, id, headers); const notificationFilter = await clientNotificationCategoryFilter(env, auth); const visibility = hidesClientTestData(auth) ? " AND NOT EXISTS (SELECT 1 FROM shipments test_shipment WHERE test_shipment.id = notifications.shipment_id AND test_shipment.is_test = 1)" : ""; const rows = auth.system ? await env.DB.prepare("SELECT *, is_read, recipient_user_id FROM notifications ORDER BY created_at DESC LIMIT 100").all() : auth.clientIds.size ? await env.DB.prepare(`SELECT *, is_read, recipient_user_id FROM notifications WHERE (client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) OR recipient_user_id = ?)${visibility}${notificationFilter.sql} ORDER BY created_at DESC LIMIT 100`).bind(...auth.clientIds, auth.userId ?? "", ...notificationFilter.params).all() : { results: [] }; return json({ ok: true, data: rows.results }, 200, headers); }
+      if (route === "/notifications" && request.method === "GET") {
+        if (!hasScope(auth, "notifications.read")) return error("FORBIDDEN", "Notification read permission required", 403, id, headers);
+        const notificationFilter = await clientNotificationCategoryFilter(env, auth);
+        const visibility = hidesClientTestData(auth) ? " AND NOT EXISTS (SELECT 1 FROM shipments test_shipment WHERE test_shipment.id = notifications.shipment_id AND test_shipment.is_test = 1)" : "";
+        const clientIds = [...auth.clientIds];
+        const directRecipient = auth.kind === "user" && Boolean(auth.userId);
+        const allowDirectOnly = directRecipient && auth.audience === "employee";
+        const scopeSql = auth.system ? "1 = 1"
+          : clientIds.length ? `(client_id IN (${clientIds.map(() => "?").join(",")})${directRecipient ? " OR recipient_user_id = ?" : ""})`
+          : allowDirectOnly ? "recipient_user_id = ?" : "1 = 0";
+        const scopeParams = auth.system ? [] : clientIds.length ? [...clientIds, ...(directRecipient ? [auth.userId!] : [])] : allowDirectOnly ? [auth.userId!] : [];
+        const where = `${scopeSql}${visibility}${notificationFilter.sql}`;
+        const params = [...scopeParams, ...notificationFilter.params];
+        const paged = url.searchParams.has("limit") || url.searchParams.has("offset");
+        if (!paged) {
+          const rows = await env.DB.prepare(`SELECT *, is_read, recipient_user_id FROM notifications WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT 100`).bind(...params).all();
+          return json({ ok: true, data: rows.results }, 200, headers);
+        }
+        const rawLimit = url.searchParams.get("limit") ?? "100";
+        const rawOffset = url.searchParams.get("offset") ?? "0";
+        const limit = Number(rawLimit), offset = Number(rawOffset);
+        if (!/^\d+$/.test(rawLimit) || !/^\d+$/.test(rawOffset) || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0 || offset > 100000) return error("VALIDATION_ERROR", "Invalid notification pagination", 400, id, headers);
+        const [page, count] = await env.DB.batch<Record<string, unknown>>([
+          env.DB.prepare(`SELECT *, is_read, recipient_user_id FROM notifications WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`).bind(...params, limit + 1, offset),
+          env.DB.prepare(`SELECT COUNT(*) AS total FROM notifications WHERE ${where}`).bind(...params),
+        ]);
+        const data = page.results.slice(0, limit);
+        return json({ ok: true, data, pagination: { limit, offset, next_offset: offset + data.length, total: Number(count.results[0]?.total ?? 0), has_more: page.results.length > limit } }, 200, headers);
+      }
       const collectionRoutes: Record<string, { table: string; scope: string; order: string }> = {
         "/tickets": { table: "support_tickets", scope: "tickets.read", order: "updated_at DESC" },
         "/notifications": { table: "notifications", scope: "notifications.read", order: "created_at DESC" },
@@ -10204,8 +10235,22 @@ const worker = {
         const payload = await bodyJson(request); const requestHash = await payloadFingerprint(payload); if (typeof payload.is_read !== "boolean") return error("VALIDATION_ERROR", "is_read must be boolean", 400, id, headers);
         const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
         const scopeKey = notification.client_id ?? auth.clientId ?? auth.userId ?? "system"; const endpoint = `PATCH /v1/notifications/${notificationMatch[1]}`; const existing = await idempotentResponse(env, idempotencyKey, scopeKey, endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
-        await env.DB.prepare("UPDATE notifications SET is_read = ? WHERE id = ?").bind(payload.is_read ? 1 : 0, notification.id).run();
-        const serialized = JSON.stringify({ ok: true, data: { id: notification.id, is_read: payload.is_read }, request_id: id }); await saveIdempotent(env, idempotencyKey, scopeKey, endpoint, 200, serialized, requestHash); return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
+        const serialized = JSON.stringify({ ok: true, data: { id: notification.id, is_read: payload.is_read }, request_id: id });
+        const sameNotification = "id = ? AND client_id IS ? AND recipient_user_id = ?";
+        try {
+          const results = await env.DB.batch([
+            env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(idempotencyKey, scopeKey, endpoint),
+            env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) SELECT ?, ?, ?, ?, 200, ?, datetime('now', '+24 hours') WHERE EXISTS (SELECT 1 FROM notifications WHERE ${sameNotification})`).bind(idempotencyKey, scopeKey, endpoint, requestHash, serialized, notification.id, notification.client_id, notification.recipient_user_id),
+            env.DB.prepare(`UPDATE notifications SET is_read = ? WHERE ${sameNotification}`).bind(payload.is_read ? 1 : 0, notification.id, notification.client_id, notification.recipient_user_id),
+          ]);
+          if ((results[1]?.meta?.changes ?? 0) !== 1) return error("NOT_FOUND", "Notification changed before its read status was saved. Refresh to retry.", 404, id, headers);
+        } catch (cause) {
+          const raced = await idempotentResponse(env, idempotencyKey, scopeKey, endpoint, requestHash);
+          if (raced) return new Response(raced.response_body, { status: raced.response_status, headers: { ...headers, "content-type": "application/json" } });
+          throw cause;
+        }
+        dashboardSummaryCache.clear();
+        return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
       }
       if (route === "/api-keys" && request.method === "GET") {
         if (!hasScope(auth, "api_keys.read")) return error("FORBIDDEN", "API key read permission required", 403, id, headers);

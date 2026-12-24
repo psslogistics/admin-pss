@@ -11,7 +11,7 @@ import { Miniflare, convertV4MiniflareOptions, Log, LogLevel } from "miniflare";
 const origin = "https://pilot-panel.invalid";
 const api = "https://pss-pilot.invalid";
 const schema = (await Promise.all([
-  "schema.sql", "migrations/20260917_production_contract.sql", "migrations/20260919_provider_accounts.sql", "migrations/20260925_provider_account_client_policies.sql", "migrations/20260930_delhivery_b2b_pricing.sql", "migrations/20260930_weight_reconciliation_provider_timestamp.sql", "migrations/20261012_explicit_provider_references.sql", "migrations/20261013_shipment_weight_provenance.sql", "migrations/20261014_fujiyama_tracking_refresh.sql", "migrations/202612220002_scheduled_job_status.sql", "migrations/202612220003_report_email_schedules.sql", "migrations/202612230001_report_email_schedule_archive.sql", "migrations/202612230002_staged_invoice_uploads.sql", "migrations/202612230003_staged_invoice_booking_reservations.sql",
+  "schema.sql", "client-preferences.sql", "migrations/20260917_production_contract.sql", "migrations/20260919_provider_accounts.sql", "migrations/20260925_provider_account_client_policies.sql", "migrations/20260930_delhivery_b2b_pricing.sql", "migrations/20260930_weight_reconciliation_provider_timestamp.sql", "migrations/20261012_explicit_provider_references.sql", "migrations/20261013_shipment_weight_provenance.sql", "migrations/20261014_fujiyama_tracking_refresh.sql", "migrations/202612220002_scheduled_job_status.sql", "migrations/202612220003_report_email_schedules.sql", "migrations/202612230001_report_email_schedule_archive.sql", "migrations/202612230002_staged_invoice_uploads.sql", "migrations/202612230003_staged_invoice_booking_reservations.sql",
 ].map((file) => readFile(new URL("../worker/" + file, import.meta.url), "utf8")))).join("\n").replace("ALTER TABLE shipments ADD COLUMN provider_sync_status TEXT;", ""); // Already in the baseline.
 const [{ text: script }] = (await build({
   entryPoints: [fileURLToPath(new URL("../worker/src/index.ts", import.meta.url))],
@@ -179,6 +179,30 @@ try {
   assert.equal((await submitTicket("pilot-ticket-failure",{title:"New ticket after expiry",description:"New request after 24h"})).status,201);
   assert.equal((await first.db.prepare("SELECT COUNT(*) AS total FROM support_tickets WHERE title='New ticket after expiry'").first()).total,1);
   console.log("Ticket/reply payload conflicts, foreign-client denial, rollback, retry and expired key reuse passed.");
+  // Real Miniflare D1 notification transaction and replay, using only fixture keys.
+  await first.db.prepare("INSERT INTO api_key_scopes (api_key_id,scope) VALUES ('pilot-owner','notifications.read')").run();
+  await first.db.prepare("INSERT INTO api_key_scopes (api_key_id,scope) VALUES ('pilot-other','notifications.read')").run();
+  await first.db.prepare("INSERT INTO notifications (id,recipient_user_id,client_id,category,title,message) VALUES ('pilot-notification','fixture-recipient','pilot-a','Operations','Synthetic','Synthetic fixture')").run();
+  const markRead = (idempotencyKey, isRead = true, token = tokens[0][2]) => source.dispatchFetch(api + "/v1/notifications/pilot-notification", {
+    method: "PATCH",
+    headers: { Origin: origin, Authorization: "ApiKey " + token, "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
+    body: JSON.stringify({is_read:isRead}),
+  });
+  const markReplies = await Promise.all(Array.from({length:8},()=>markRead("pilot-notification-mark")));
+  assert.ok(markReplies.every(response=>response.status===200),JSON.stringify(markReplies.map(response=>response.status)));
+  const markPayloads = await Promise.all(markReplies.map(response=>response.json()));
+  assert.ok(markPayloads.every(row=>JSON.stringify(row)===JSON.stringify(markPayloads[0])));
+  assert.equal((await first.db.prepare("SELECT is_read FROM notifications WHERE id='pilot-notification'").first()).is_read,1);
+  assert.equal((await first.db.prepare("SELECT COUNT(*) AS total FROM idempotency_keys WHERE endpoint='PATCH /v1/notifications/pilot-notification'").first()).total,1);
+  assert.equal((await markRead("pilot-notification-mark",false)).status,409);
+  assert.equal((await markRead("pilot-notification-mark",false,tokens[1][2])).status,404);
+  const pagedNotifications = await get(source,"/v1/notifications?limit=50&offset=0",tokens[0][2]);
+  assert.equal(pagedNotifications.status,200);
+  const notifResult=await pagedNotifications.json();
+  assert.equal(notifResult.pagination.total,1);
+  assert.equal(notifResult.data[0].id,"pilot-notification");
+  console.log("Eight concurrent notification marks returned one confirmed response; one D1 idempotent record and exact read state; foreign client denied.");
+
 
 
   // Exercise the actual Miniflare R2 conditional PUT implementation, not only

@@ -77,7 +77,20 @@ export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T
       if (isSessionCachedRead(path)) {
         try { const serialized = JSON.stringify({ expiresAt: Date.now() + SESSION_CACHE_TTL_MS, value: payload }); if (serialized.length <= MAX_SESSION_CACHE_BYTES) sessionStorage.setItem(sessionKey(session.user.id, path), serialized); } catch { /* ignore quota or privacy-mode failures */ }
       }
-    } else if (mutating) { getCache.clear(); }
+    } else if (mutating) {
+      getCache.clear();
+      if (path.startsWith("/v1/notifications/")) {
+        // After a confirmed per-notification write, don't rehydrate the
+        // dashboard from its old recent-unread snapshot.
+        try {
+          const prefix = sessionKey(session.user.id, "/v1/dashboard/summary");
+          for (let i = sessionStorage.length - 1; i >= 0; i--) {
+            const key = sessionStorage.key(i);
+            if (key?.startsWith(prefix)) sessionStorage.removeItem(key);
+          }
+        } catch { /* optional browser storage */ }
+      }
+    }
     return payload;
   } catch (caught) {
     if (caught instanceof DOMException && caught.name === "AbortError") throw new PssApiError("The production API timed out. Check the Worker deployment and try again.", 408, { error: { code: "PROVIDER_TIMEOUT" } });
