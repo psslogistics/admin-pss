@@ -32,6 +32,9 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Check locked dependency security
+        timeout-minutes: 3
+        run: npm audit --audit-level=high --ignore-scripts
       - name: Verify employee workspace access and password change
         timeout-minutes: 5
         run: |
@@ -47,6 +50,7 @@ jobs:
           NEXT_TELEMETRY_DISABLED: '1'
         run: |
           npm exec -- next build --webpack
+          node pilot/ops-build-routes.mjs employee .next
           node worker/tools/employee-workspace-next-http.test.mjs
       - name: Verify provider weight reconciliation
         run: |
@@ -98,9 +102,9 @@ jobs:
         run: node --experimental-strip-types --test worker/tools/generic-error-redaction-http.test.mjs
       - name: Verify bounded provider resilience and Employee frontend readiness
         timeout-minutes: 5
-        run: node --experimental-strip-types --test worker/tools/production-readiness-resilience.test.mjs worker/tools/employee-notifications-register.test.mjs tests/employee-production-readiness.test.mjs
+        run: node --experimental-strip-types --test worker/tools/production-readiness-resilience.test.mjs worker/tools/webhook-health-hardening.test.mjs worker/tools/employee-notifications-register.test.mjs tests/employee-production-readiness.test.mjs
       - name: Verify release guard and read-only smoke logic
-        run: node --test pilot/ops-release-readiness.test.mjs pilot/ops-metrics-evidence.test.mjs pilot/ops-rollback-rehearsal.test.mjs
+        run: node --test pilot/ops-release-readiness.test.mjs pilot/ops-metrics-evidence.test.mjs pilot/ops-rollback-rehearsal.test.mjs pilot/ops-build-routes.test.mjs
       - name: Check release identity before any remote change
         id: guard_repair
         env:

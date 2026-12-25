@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
-import { randomUUID } from "node:crypto";
+import { randomUUID, webcrypto } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { SOURCE_REVIEW_RULES } from "../worker/src/client-charge-overrides.ts";
@@ -53,22 +53,37 @@ async function run() {
   const cards=new Map(), files=new Map(), audit=[];
   const admin={
     from(table) {
-      const filters={}; let pending;
+      const filters={}; let pending; let operation="read";
       return {
         select(){return this;},
         eq(key,value){filters[key]=value;return this;},
         async maybeSingle() {
           if(table==="client_accounts") return {data:filters.id===CLIENT_ID?{id:CLIENT_ID}:null};
-          if(table==="rate_cards") return {data:filters.client_id===CLIENT_ID?cards.get(filters.account_code)??null:null};
+          if(table==="rate_cards") {
+            const current=filters.client_id===CLIENT_ID?cards.get(filters.account_code)??null:null;
+            const matched=current && Object.entries(filters).every(([key,value])=>current[key]===value);
+            if(operation==="update"){
+              assert.equal(pending?.client_id,CLIENT_ID);
+              if(!matched)return {data:null};
+              const row={...current,...pending};
+              cards.set(row.account_code,row);return {data:row};
+            }
+            assert.equal(operation,"read");
+            return {data:matched?current:null};
+          }
           throw Error("Unexpected fixture table: "+table);
         },
-        upsert(row){pending=row;return this;},
+        update(row){assert.equal(table,"rate_cards");pending=row;operation="update";return this;},
+        insert(row){
+          if(table==="admin_audit_events"){audit.push(row);return Promise.resolve({});}
+          assert.equal(table,"rate_cards");pending=row;operation="insert";return this;
+        },
         async single(){
-          assert.equal(table,"rate_cards");assert.equal(pending?.client_id,CLIENT_ID);
-          const row={id:cards.get(pending.account_code)?.id??randomUUID(),...pending};
+          assert.equal(table,"rate_cards");assert.equal(operation,"insert");assert.equal(pending?.client_id,CLIENT_ID);
+          if(cards.has(pending.account_code))return {data:null,error:{code:"23505"}};
+          const row={id:randomUUID(),...pending};
           cards.set(row.account_code,row);return {data:row};
         },
-        async insert(event){assert.equal(table,"admin_audit_events");audit.push(event);return {};},
       };
     },
     storage:{from(bucket){assert.equal(bucket,"rate-cards");return {
@@ -77,7 +92,7 @@ async function run() {
     };}},
   };
   const context=vm.createContext({TextDecoder,TextEncoder,Uint8Array,ArrayBuffer,Blob,Response,DecompressionStream,File,
-    crypto:{randomUUID},NextResponse:{json:(body,init)=>respond(body,init?.status??200)},requireSuperAdmin:async()=>({userId:USER_ID}),createAdminClient:()=>admin});
+    crypto:{randomUUID,subtle:webcrypto.subtle},NextResponse:{json:(body,init)=>respond(body,init?.status??200)},requireSuperAdmin:async()=>({userId:USER_ID}),createAdminClient:()=>admin});
   vm.runInContext(code,context);
   globalThis.__PSS_PILOT_AUTH = (input) => {
     const url=new URL(String(input));
@@ -95,11 +110,20 @@ async function run() {
   function csv(zones,amount,broken=false) {
     return ["From,"+zones.join(","),...zones.map((z,i)=>[z,...zones.map((_,j)=>broken&&i===0&&j===0?"":amount)].join(","))].join("\n");
   }
-  async function uploadFixture(account,zones,amount,preview=false,broken=false){
+  async function uploadFixture(account,zones,amount,preview=false,broken=false,invalidReview=false){
     const f=new FormData();
     f.set("clientId",CLIENT_ID);f.set("accountCode",account);
-    if(preview) f.set("validateOnly","true");
+    f.set("validateOnly","true");
     f.set("file",new File([csv(zones,amount,broken)],"PSS-SYNTHETIC-"+account+".csv",{type:"text/csv"}));
+    const reviewed=await context.post({formData:async()=>f});
+    if(preview || reviewed.status!==200)return reviewed;
+    const proof=(await reviewed.json()).preview;
+    assert.match(proof.fileHash,/^[a-f0-9]{64}$/);
+    assert.match(proof.reviewFingerprint,/^[a-f0-9]{64}$/);
+    f.delete("validateOnly");
+    f.set("reviewedFileHash",invalidReview?"0".repeat(64):proof.fileHash);
+    f.set("reviewedSourceRevision",proof.sourceRevision??"none");
+    f.set("reviewedFingerprint",proof.reviewFingerprint);
     return context.post({formData:async()=>f});
   }
   try {
@@ -107,6 +131,9 @@ async function run() {
     const preview=await uploadFixture("other",standard,3,true);
     assert.equal(preview.status,200);assert.equal((await preview.json()).preview.laneCount,256);
     assert.equal(cards.size,0);assert.equal(files.size,0);
+    const unreviewed=await uploadFixture("other",standard,3,false,false,true);
+    assert.equal(unreviewed.status,409,"A different reviewed file cannot be saved");
+    assert.equal(cards.size,0);assert.equal(files.size,0);assert.equal(audit.length,0);
     const source=await uploadFixture("other",standard,3);
     assert.equal(source.status,201);const fallback=(await source.json()).rateCard;
     const exactSource=await uploadFixture("04",legacy,11);
@@ -157,7 +184,7 @@ async function run() {
     const invalid=await publish({other:fallbackMatrix.slice(0,-1)},{other:fallback.id},"local-pilot-bad");
     assert.equal(invalid.status,400);assert.deepEqual(await quote("04",version),before);
     return {ok:true,environment:"isolated loopback; temporary synthetic data",
-      checks:["256-lane preview changed nothing","Saved two synthetic source cards","Blocked combined activation without exact-courier review","Activated shared baseline, then compared and activated the exact courier without changing shared pricing","Rejected malformed source and incomplete publication","Exact-account quote was unchanged after rejection"],
+      checks:["256-lane preview changed nothing","Rejected mismatched review digest without saving","Saved two synthetic source cards using exact preview proof","Blocked combined activation without exact-courier review","Activated shared baseline, then compared and activated the exact courier without changing shared pricing","Rejected malformed source and incomplete publication","Exact-account quote was unchanged after rejection"],
       version,standardFreight:60,exactFreight:220};
   } finally {try {await worker?.restore();} finally {delete globalThis.__PSS_PILOT_AUTH;}}
 }
@@ -168,18 +195,19 @@ const ui=`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewp
 <button type="button">Run rate-card pilot</button><pre aria-live="polite">Ready.</pre></article>
 <script>const button=document.querySelector("button"),output=document.querySelector("pre");button.onclick=async()=>{button.disabled=true;output.textContent="Running...";try{const result=await fetch("/pilot",{method:"POST",headers:{"x-pss-test":"1"}});const body=await result.json();output.textContent=JSON.stringify(body,null,2);}catch(error){output.textContent=String(error);}finally{button.disabled=false;}};</script></html>`;
 const port=Number(process.env.PSS_PILOT_PORT??"8791");
-assert(Number.isInteger(port)&&port>1023&&port<65536);
+assert(Number.isInteger(port)&&(port===0||port>1023)&&port<65536);
 const server=http.createServer(async(req,res)=>{
   const send=(status,type,body)=>{res.writeHead(status,{"content-type":type,"cache-control":"no-store","x-content-type-options":"nosniff","content-security-policy":"default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'"});res.end(body);};
   const json=(status,body)=>send(status,"application/json",JSON.stringify(body));
-  if(req.headers.host!=="127.0.0.1:"+port) return json(403,{ok:false,error:"Loopback only"});
+  const boundPort=server.address().port;
+  if(req.headers.host!=="127.0.0.1:"+boundPort) return json(403,{ok:false,error:"Loopback only"});
   if(req.url==="/"&&req.method==="GET") return send(200,"text/html; charset=utf-8",ui);
   if(req.url!=="/pilot"||req.method!=="POST")return json(404,{ok:false});
-  if(req.headers.origin!=="http://127.0.0.1:"+port||req.headers["x-pss-test"]!=="1")return json(403,{ok:false,error:"Use the local pilot page"});
+  if(req.headers.origin!=="http://127.0.0.1:"+boundPort||req.headers["x-pss-test"]!=="1")return json(403,{ok:false,error:"Use the local pilot page"});
   if(busy)return json(409,{ok:false,error:"Pilot already running"});
   busy=true;
   try{const result=await run();console.log(JSON.stringify(result));json(200,result);}
   catch(error){console.error(error);json(500,{ok:false,error:error.message});}
   finally{busy=false;}
 });
-server.listen(port,"127.0.0.1",()=>console.log("PSS isolated staging: http://127.0.0.1:"+port));
+server.listen(port,"127.0.0.1",()=>console.log("PSS isolated staging: http://127.0.0.1:"+server.address().port));

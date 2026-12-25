@@ -28,15 +28,18 @@ jobs:
           cache: npm
       - name: Install locked dependencies
         run: npm ci
+      - name: Check locked dependency security
+        timeout-minutes: 3
+        run: npm audit --audit-level=high --ignore-scripts
       - name: Verify atomic rate admission and route inventory
         run: node --experimental-strip-types --test worker/tools/atomic-rate-limit-http.test.mjs worker/tools/rate-limit-paths-contract.test.mjs
       - name: Verify unexpected internal error redaction
         run: node --experimental-strip-types --test worker/tools/generic-error-redaction-http.test.mjs
       - name: Verify bounded provider resilience and Employee frontend readiness
         timeout-minutes: 5
-        run: node --experimental-strip-types --test worker/tools/production-readiness-resilience.test.mjs worker/tools/employee-notifications-register.test.mjs tests/employee-production-readiness.test.mjs
+        run: node --experimental-strip-types --test worker/tools/production-readiness-resilience.test.mjs worker/tools/webhook-health-hardening.test.mjs worker/tools/bounded-request-body-http.test.mjs worker/tools/employee-notifications-register.test.mjs tests/employee-production-readiness.test.mjs
       - name: Verify release guard and smoke logic without production access
-        run: node --test pilot/ops-release-readiness.test.mjs pilot/ops-metrics-evidence.test.mjs pilot/ops-rollback-rehearsal.test.mjs
+        run: node --test pilot/ops-release-readiness.test.mjs pilot/ops-metrics-evidence.test.mjs pilot/ops-rollback-rehearsal.test.mjs pilot/ops-build-routes.test.mjs
       - name: Verify provider receipt window
         run: node --test worker/tools/weight-reconciliation-window.test.mjs
       - name: Verify staged safety and recovery without deployment credentials

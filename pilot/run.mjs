@@ -22,7 +22,7 @@ const tasks=[
   [root,"worker/tools/test-data-visibility-acceptance.mjs"],
   [root,"worker/tools/billing-contract-acceptance.mjs"],
 ];
-if(full) tasks.push([master,"tools/rate-card-import-acceptance.mjs"],[root,"--test","worker/tools/booking-oda-invoice.test.mjs"]);
+if(full) tasks.push([master,"tools/rate-card-import-acceptance.mjs"],[root,"--test","worker/tools/booking-oda-invoice.test.mjs"],[root,"--test","pilot/staging-console-http.test.mjs"]);
 for(const [cwd,...args] of tasks){
   const result=spawnSync(process.execPath,["--experimental-strip-types",...args],{cwd,stdio:"inherit"});
   if(result.error) throw result.error;
