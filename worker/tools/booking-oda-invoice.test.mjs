@@ -329,7 +329,18 @@ for (const oda of [true, false]) {
   assert.equal(updated.line_items.find(l => l.code === "carrier_risk").amount, 80);
   assert.equal(updated.amount, oda ? 1544.62 : 659.62);
   assert.equal(updated.amendments.length, 1);
-  assert.equal((await request(endpoint, correction, true, operatorKey)).body.data.invoice_adjustment_amount, 0);
+  const firstWindow=sql.prepare("SELECT provider_weight_received_at, client_dispute_deadline_at FROM weight_reconciliations WHERE id=?").get(reconciliation.id);
+  const toIso=(value)=>new Date(value.replace(" ","T")+"Z").toISOString();
+  assert.equal(adjusted.body.data.provider_weight_received_at,toIso(firstWindow.provider_weight_received_at));
+  assert.equal(adjusted.body.data.client_dispute_deadline_at,toIso(firstWindow.client_dispute_deadline_at));
+  // A historic repeat must not move the first receipt or create a new window.
+  sql.prepare("UPDATE weight_reconciliations SET provider_weight_received_at=?, client_dispute_deadline_at=? WHERE id=?").run("2026-11-02 12:00:00","2026-11-03 12:00:00",reconciliation.id);
+  const repeated=await request(endpoint, correction, true, operatorKey);
+  assert.equal(repeated.status,200,JSON.stringify(repeated.body));
+  assert.equal(repeated.body.data.invoice_adjustment_amount,0);
+  assert.equal(repeated.body.data.provider_weight_received_at,"2026-11-02T12:00:00.000Z");
+  assert.equal(repeated.body.data.client_dispute_deadline_at,"2026-11-03T12:00:00.000Z");
+  assert.equal(sql.prepare("SELECT provider_weight_received_at FROM weight_reconciliations WHERE id=?").get(reconciliation.id).provider_weight_received_at,"2026-11-02 12:00:00");
   assert.equal((await request("billing")).body.data.find(r => r.id === record.id).amendments.length, 1);
 }
 sql.exec("UPDATE provider_accounts SET account_name='PSSBOOKSCFT10 B2BC' WHERE id='fixture-account'");

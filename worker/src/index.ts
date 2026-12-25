@@ -2981,6 +2981,13 @@ function normalizeProviderTrackingEvents(value: unknown, depth = 0): NormalizedP
     return (order[left.status] ?? -1) - (order[right.status] ?? -1);
   });
 }
+// SQLite stores UTC timestamps without an offset; preserve explicit offsets.
+function weightTimestampIso(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const normalized = value.trim().replace(" ", "T");
+  const parsed = Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized) ? normalized : normalized + "Z");
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
 async function persistProviderWeight(env: Env, shipmentId: string, clientId: string, snapshot: ProviderWeightSnapshot): Promise<boolean> {
   // A shipment can be B2C/unpriced or a priced B2B booking with a courier-
   // specific minimum. The immutable booked billable weight is the safe floor
@@ -3000,7 +3007,7 @@ async function persistProviderWeight(env: Env, shipmentId: string, clientId: str
     : effectiveShipmentWeightKg(Number(shipment.total_weight_kg ?? 0), Math.max(providerKg,Number(billed ?? 0)),bookedWeightKg);
   await env.DB.batch([
     env.DB.prepare("UPDATE shipments SET weight_override_kg = ?, weight_source = 'reconciled', weight_updated_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND COALESCE(weight_source, 'booking') <> 'manual'").bind(effectiveKg, shipmentId, clientId),
-    env.DB.prepare("UPDATE weight_reconciliations SET measured_weight_kg = COALESCE(?, measured_weight_kg), courier_billed_weight_kg = COALESCE(?, courier_billed_weight_kg), billable_weight_kg = ?, provider_weight_received_at = CURRENT_TIMESTAMP, client_dispute_deadline_at = COALESCE(client_dispute_deadline_at, datetime(CURRENT_TIMESTAMP, '+24 hours')), provider_dispute_status = CASE WHEN provider_dispute_status IN ('dispute_pending', 'recovered') THEN provider_dispute_status ELSE 'received' END, status = CASE WHEN status = 'resolved' THEN status ELSE 'measured' END, updated_at = CURRENT_TIMESTAMP WHERE shipment_id = ? AND client_id = ?").bind(snapshot.measuredKg, snapshot.chargeableKg, effectiveKg, shipmentId, clientId),
+    env.DB.prepare("UPDATE weight_reconciliations SET measured_weight_kg = COALESCE(?, measured_weight_kg), courier_billed_weight_kg = COALESCE(?, courier_billed_weight_kg), billable_weight_kg = ?, provider_weight_received_at = COALESCE(provider_weight_received_at, CURRENT_TIMESTAMP), client_dispute_deadline_at = COALESCE(client_dispute_deadline_at, datetime(COALESCE(provider_weight_received_at, CURRENT_TIMESTAMP), '+24 hours')), provider_dispute_status = CASE WHEN provider_dispute_status IN ('dispute_pending', 'recovered') THEN provider_dispute_status ELSE 'received' END, status = CASE WHEN status = 'resolved' THEN status ELSE 'measured' END, updated_at = CURRENT_TIMESTAMP WHERE shipment_id = ? AND client_id = ?").bind(snapshot.measuredKg, snapshot.chargeableKg, effectiveKg, shipmentId, clientId),
   ]);
   return true;
 }
@@ -8929,7 +8936,8 @@ const worker = {
         if (!reason) return error("VALIDATION_ERROR", "A reason is required for a weight ticket", 400, id, headers);
         const deadline = reconciliation.client_dispute_deadline_at ? { deadline_at: reconciliation.client_dispute_deadline_at } : null;
         if (!deadline?.deadline_at) return error("WEIGHT_TICKET_NOT_AVAILABLE", "The courier weight has not been received yet", 409, id, headers);
-        if (Date.parse(`${deadline.deadline_at.replace(" ", "T")}Z`) <= Date.now()) return error("WEIGHT_TICKET_WINDOW_CLOSED", "The 24-hour weight-ticket window has closed", 409, id, headers);
+        const deadlineIso = weightTimestampIso(deadline.deadline_at);
+        if (!deadlineIso || Date.parse(deadlineIso) <= Date.now()) return error("WEIGHT_TICKET_WINDOW_CLOSED", "The 24-hour weight-ticket window has closed", 409, id, headers);
         const key = request.headers.get("Idempotency-Key"); if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
         const requestHash = await payloadFingerprint(payload); const endpoint = `POST /v1/weight-reconciliation/${reconciliation.id}/ticket`; const existing = await idempotentResponse(env, key, reconciliation.client_id, endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
         const ticketId = crypto.randomUUID(); await env.DB.prepare("INSERT INTO weight_reconciliation_tickets (id, reconciliation_id, shipment_id, client_id, reason, deadline_at, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(ticketId, reconciliation.id, reconciliation.shipment_id, reconciliation.client_id, reason, deadline.deadline_at, auth.userId ?? `api:${reconciliation.client_id}`).run();
@@ -8994,7 +9002,7 @@ const worker = {
         }
         const weightDebitTransactionId = invoiceAdjustment > 0 && !creditReweigh ? crypto.randomUUID() : null;
         const statements = [
-          env.DB.prepare("UPDATE weight_reconciliations SET measured_weight_kg = ?, courier_billed_weight_kg = COALESCE(?, courier_billed_weight_kg), billable_weight_kg = ?, provider_weight_received_at = CURRENT_TIMESTAMP, client_dispute_deadline_at = COALESCE(client_dispute_deadline_at, datetime(CURRENT_TIMESTAMP, '+24 hours')), provider_dispute_status = CASE WHEN provider_dispute_status IN ('dispute_pending', 'recovered') THEN provider_dispute_status ELSE ? END, status = CASE WHEN status = 'resolved' THEN status ELSE 'measured' END, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(measured, explicitBilled, effectiveWeightKg, providerStatus, reconciliation.id),
+          env.DB.prepare("UPDATE weight_reconciliations SET measured_weight_kg = ?, courier_billed_weight_kg = COALESCE(?, courier_billed_weight_kg), billable_weight_kg = ?, provider_weight_received_at = COALESCE(provider_weight_received_at, CURRENT_TIMESTAMP), client_dispute_deadline_at = COALESCE(client_dispute_deadline_at, datetime(COALESCE(provider_weight_received_at, CURRENT_TIMESTAMP), '+24 hours')), provider_dispute_status = CASE WHEN provider_dispute_status IN ('dispute_pending', 'recovered') THEN provider_dispute_status ELSE ? END, status = CASE WHEN status = 'resolved' THEN status ELSE 'measured' END, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(measured, explicitBilled, effectiveWeightKg, providerStatus, reconciliation.id),
           env.DB.prepare("UPDATE shipments SET weight_override_kg = ?, weight_source = 'reconciled', weight_updated_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND COALESCE(weight_source, 'booking') <> 'manual'").bind(effectiveWeightKg, reconciliation.shipment_id, reconciliation.client_id),
         ];
         if (invoiceAdjustment > 0 && currentBilling && currentSnapshot && repricedQuote && amendedInvoiceAmount !== null) {
@@ -9027,8 +9035,11 @@ const worker = {
         } finally {
           if (repricedQuote) await env.DB.prepare("DELETE FROM pricing_quotes WHERE id = ?").bind(repricedQuote.id).run();
         }
+        // Return the stored window, not an invented new 24-hour deadline.
+        const recordedWindow = await env.DB.prepare("SELECT provider_weight_received_at, client_dispute_deadline_at, status, provider_dispute_status FROM weight_reconciliations WHERE id = ? AND client_id = ? LIMIT 1")
+          .bind(reconciliation.id, reconciliation.client_id).first<{ provider_weight_received_at: string | null; client_dispute_deadline_at: string | null; status: string; provider_dispute_status: string | null }>();
         await audit(env, ctx, auth, id, "provider_weight.updated", "weight_reconciliation", reconciliation.id, { client_id: reconciliation.client_id, shipment_id: reconciliation.shipment_id, measured_weight_kg: measured, courier_billed_weight_kg: courierBilled, provider_dispute_status: providerStatus, reason, actor_user_id: actor, invoice_review_required: invoiceReviewRequired });
-        return json({ ok: true, data: { reconciliation_id: reconciliation.id, shipment_id: reconciliation.shipment_id, measured_weight_kg: measured, courier_billed_weight_kg: courierBilled, billable_weight_kg: effectiveWeightKg, provider_weight_received_at: new Date().toISOString(), client_dispute_deadline_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), provider_dispute_status: providerStatus, invoice_adjustment_amount: invoiceAdjustment, invoice_review_required: invoiceReviewRequired, invoice_amount: amendedInvoiceAmount, status: "measured" } }, 200, headers);
+        return json({ ok: true, data: { reconciliation_id: reconciliation.id, shipment_id: reconciliation.shipment_id, measured_weight_kg: measured, courier_billed_weight_kg: courierBilled, billable_weight_kg: effectiveWeightKg, provider_weight_received_at: weightTimestampIso(recordedWindow?.provider_weight_received_at), client_dispute_deadline_at: weightTimestampIso(recordedWindow?.client_dispute_deadline_at), provider_dispute_status: recordedWindow?.provider_dispute_status ?? null, invoice_adjustment_amount: invoiceAdjustment, invoice_review_required: invoiceReviewRequired, invoice_amount: amendedInvoiceAmount, status: recordedWindow?.status ?? "measured" } }, 200, headers);
       }
       if (weightResolution && request.method === "POST") {
         if (!hasScope(auth, "weight_dispute.resolve")) return error("FORBIDDEN", "Weight resolution permission required", 403, id, headers);
