@@ -85,13 +85,36 @@ test("actual Worker password change supports own employee, client, and system; d
   a=fixture("employee",true,"nonce");assert.equal((await req(a)).body.error.code,"PASSWORD_CHANGE_REAUTH_REQUIRED");assert.equal(a.mutations,1);assert.equal(a.patches,0);assert.equal(a.profile.must_change_password,true);
   a=fixture("employee",true,"weak");assert.equal((await req(a)).body.error.code,"PASSWORD_CHANGE_WEAK");assert.equal(a.patches,0);
   a=fixture("employee",true,"network");let r=await req(a);assert.equal(r.status,503);assert.equal(r.body.password_changed,null);assert.equal(a.patches,0);assert.equal(a.mutations,1);
-  assert.equal((await req(a)).status,429);assert.equal(a.mutations,1);
+  const lockedRetry=await req(a);assert.equal(lockedRetry.status,429);assert.equal(lockedRetry.body.error.code,"PASSWORD_CHANGE_BUSY");assert.equal(a.mutations,1);
   a=fixture("employee",true,"malformed");r=await req(a);assert.equal(r.status,503);assert.equal(r.body.password_changed,null);assert.equal(a.patches,0);
   a=fixture("employee",true,"patch-transient");r=await req(a);assert.equal(r.status,200);assert.equal(a.mutations,1);assert.equal(a.patches,2);
   a=fixture("employee",true,"patch-lost");r=await req(a);assert.equal(r.status,200);assert.equal(a.mutations,1);assert.equal(a.patches,1);
   a=fixture("employee",true,"patch-failed");r=await req(a);assert.equal(r.status,409);assert.equal(r.body.password_changed,true);assert.equal(r.body.setup_complete,false);assert.equal(a.mutations,1);assert.equal(a.patches,2);assert.equal(a.profile.must_change_password,true);
   a=fixture("employee",true,"cas-stale");r=await req(a);assert.equal(r.status,409);assert.equal(r.body.password_changed,true);assert.equal(a.mutations,1);assert.equal(a.patches,1);assert.equal(a.profile.must_change_password,true);
   a=fixture("client",false,"flag-reasserted");r=await req(a,{required:false});assert.equal(r.status,409);assert.equal(r.body.password_changed,true);assert.equal(a.patches,0);assert.equal(a.profile.must_change_password,true);
-  a=fixture();const concurrent=await Promise.all([req(a),req(a)]);assert.deepEqual(concurrent.map(x=>x.status).sort(),[200,429]);assert.equal(a.mutations,1);assert.equal(a.patches,1);
+  // Both concurrent callers submit the same required=true context. Depending
+  // on scheduling, the loser either reaches the atomic lock while the flag is
+  // still set, or reads the flag after the winner has already cleared it.
+  // Both must deny the mutation with the exact safe code; never allow two PUTs.
+  a=fixture();
+  const concurrent=await Promise.all([req(a,{required:true}),req(a,{required:true})]);
+  const successes=concurrent.filter(x=>x.status===200);
+  const failures=concurrent.filter(x=>x.status!==200);
+  assert.equal(successes.length,1,JSON.stringify(concurrent));
+  assert.equal(failures.length,1,JSON.stringify(concurrent));
+  assert.equal(successes[0].body.password_changed,true);
+  assert.equal(successes[0].body.setup_complete,true);
+  assert.equal(failures[0].body.ok,false);
+  assert.ok(
+    (failures[0].status===429&&failures[0].body.error?.code==="PASSWORD_CHANGE_BUSY")||
+    (failures[0].status===409&&failures[0].body.error?.code==="PASSWORD_CHANGE_NOT_REQUIRED"),
+    JSON.stringify(failures[0])
+  );
+  assert.equal(a.mutations,1);assert.equal(a.patches,1);
+  assert.equal(a.profile.must_change_password,false);
+  const staleReplay=await req(a,{required:true});
+  assert.equal(staleReplay.status,409);
+  assert.equal(staleReplay.body.error.code,"PASSWORD_CHANGE_NOT_REQUIRED");
+  assert.equal(a.mutations,1);assert.equal(a.patches,1);
  }finally{globalThis.fetch=oldFetch;sql.close();}
 });

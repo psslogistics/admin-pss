@@ -37,7 +37,7 @@ jobs:
         run: node --experimental-strip-types --test worker/tools/generic-error-redaction-http.test.mjs
       - name: Verify bounded provider resilience and Employee frontend readiness
         timeout-minutes: 5
-        run: node --experimental-strip-types --test worker/tools/production-readiness-resilience.test.mjs worker/tools/webhook-health-hardening.test.mjs worker/tools/bounded-request-body-http.test.mjs worker/tools/employee-notifications-register.test.mjs tests/employee-production-readiness.test.mjs
+        run: node --experimental-strip-types --test worker/tools/production-readiness-resilience.test.mjs worker/tools/webhook-health-hardening.test.mjs worker/tools/bounded-request-body-http.test.mjs worker/tools/password-change-http.test.mjs worker/tools/employee-notifications-register.test.mjs tests/employee-production-readiness.test.mjs tests/employee-second-readiness.test.mjs
       - name: Verify release guard and smoke logic without production access
         run: node --test pilot/ops-release-readiness.test.mjs pilot/ops-metrics-evidence.test.mjs pilot/ops-rollback-rehearsal.test.mjs pilot/ops-build-routes.test.mjs
       - name: Verify provider receipt window
