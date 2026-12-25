@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pss-worker-production
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -45,7 +49,9 @@ jobs:
           npm exec -- next build --webpack
           node worker/tools/employee-workspace-next-http.test.mjs
       - name: Verify provider weight reconciliation
-        run: npm run test:provider-weight
+        run: |
+          npm run test:provider-weight
+          node --test worker/tools/weight-reconciliation-window.test.mjs
       - name: Verify shipment billing reconciliation
         run: npm run test:billing
       - name: Verify wallet shipment identity
@@ -90,7 +96,18 @@ jobs:
         run: node --experimental-strip-types --test worker/tools/atomic-rate-limit-http.test.mjs worker/tools/rate-limit-paths-contract.test.mjs
       - name: Verify unexpected internal error redaction
         run: node --experimental-strip-types --test worker/tools/generic-error-redaction-http.test.mjs
+      - name: Verify bounded provider resilience and Employee frontend readiness
+        timeout-minutes: 5
+        run: node --experimental-strip-types --test worker/tools/production-readiness-resilience.test.mjs worker/tools/employee-notifications-register.test.mjs tests/employee-production-readiness.test.mjs
+      - name: Verify release guard and read-only smoke logic
+        run: node --test pilot/ops-release-readiness.test.mjs pilot/ops-metrics-evidence.test.mjs pilot/ops-rollback-rehearsal.test.mjs
+      - name: Check release identity before any remote change
+        id: guard_repair
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node pilot/ops-release-guard.mjs
       - name: Repair known invoice-reference migration drift
+        if: steps.guard_repair.outputs.eligible == 'true'
         run: >-
           npx wrangler d1 execute psslogisticsdatabase --remote
           --config worker/wrangler.jsonc
@@ -98,13 +115,32 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: 949019e415f3ecee95a018ded47449a7
+      - name: Recheck release identity before D1 migrations
+        if: steps.guard_repair.outputs.eligible == 'true'
+        id: guard_migrate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node pilot/ops-release-guard.mjs --after-remote-step
       - name: Apply D1 migrations
+        if: steps.guard_migrate.outputs.eligible == 'true'
         run: npx wrangler d1 migrations apply psslogisticsdatabase --remote --config worker/wrangler.jsonc
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: 949019e415f3ecee95a018ded47449a7
+      - name: Recheck release identity before Worker deployment
+        if: steps.guard_migrate.outputs.eligible == 'true'
+        id: guard_deploy
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node pilot/ops-release-guard.mjs --after-remote-step
       - name: Deploy pss-api
+        if: steps.guard_deploy.outputs.eligible == 'true'
         run: npx wrangler deploy --config worker/wrangler.jsonc
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: 949019e415f3ecee95a018ded47449a7
+
+      - name: Verify deployed Worker public health and anonymous access boundary
+        if: steps.guard_deploy.outputs.eligible == 'true'
+        timeout-minutes: 1
+        run: node pilot/ops-release-smoke.mjs
