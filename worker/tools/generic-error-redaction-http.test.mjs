@@ -17,7 +17,12 @@ const contexts=new Map();
 let unexpectedNetwork=0;
 globalThis.fetch=async(input,init)=>{
  const u=new URL(String(input));if(u.origin!=='http://isolated.test'){unexpectedNetwork++;throw Error('Unexpected non-fixture network')}
- if(u.pathname==='/rest/v1/rpc/get_auth_context')return Response.json(contexts.get(new Headers(init?.headers).get('Authorization')?.replace(/^Bearer /,''))??{});
+ if(u.pathname==='/rest/v1/rpc/get_auth_context'){
+   const auth=contexts.get(new Headers(init?.headers).get('Authorization')?.replace(/^Bearer /,''));
+   if(auth?.synthetic_auth_error)throw Error('Synthetic auth transport failure '+UPSTREAM_SECRET);
+   if(auth?.synthetic_auth_stall)return new Promise(()=>{init.signal.addEventListener('abort',()=>{auth.aborted=true;},{once:true})});
+   return Response.json(auth??{});
+ }
  if(u.pathname==='/rest/v1/client_accounts')throw Error('Synthetic upstream failure: '+UPSTREAM_SECRET+'; mock response body only');
  unexpectedNetwork++;throw Error('Unexpected fixture endpoint');
 };
@@ -37,7 +42,7 @@ function fixture(){const DB=new D1(),api='synthetic-api-'+randomUUID(),bearer='s
  const env={DB,SUPABASE_URL:'http://isolated.test',SUPABASE_PUBLISHABLE_KEY:'synthetic-publishable',ENVIRONMENT:'staging',ENABLE_PROVIDER_CALLS:'false'};
  const pending=[];const ctx={waitUntil(p){pending.push(Promise.resolve(p).catch(()=>{}))},passThroughOnException(){}};
  const request=async(path,options={})=>{const requestId=options.requestId??'fixture-request-id';const response=await worker.fetch(new Request('http://isolated.test/v1'+path,{method:options.method??'GET',headers:{'cf-ray':requestId,'Authorization':options.auth==='bearer'?'Bearer '+bearer:'ApiKey '+api,'Content-Type':'application/json',...(options.headers??{})},...(options.body===undefined?{}:{body:options.body})}),env,ctx);const raw=await response.text();return {status:response.status,raw,body:JSON.parse(raw)}};
- const close=async()=>{await Promise.all(pending);DB.sql.close()};return {DB,request,close};}
+ const close=async()=>{await Promise.all(pending);DB.sql.close()};return {DB,request,close,bearer};}
 async function capture(fn){const output=[];const prior=console.error;console.error=(...args)=>output.push(args.map(String).join(' '));try{const result=await fn();return {result,logs:output.join('\n')}}finally{console.error=prior}}
 const assertSafe=(r,requestId,expectedStatus=500,expectedCode='INTERNAL_ERROR')=>{assert.equal(r.status,expectedStatus);assert.equal(r.body.error.code,expectedCode);assert.equal(r.body.request_id,requestId);assert.equal(r.body.error.request_id,requestId)};
 
@@ -52,3 +57,33 @@ test('ordinary malformed JSON, invalid JSON object and payload-too-large remain 
 test('explicit normal 404 and intentional 400 validation retain original response contract',async()=>{const f=fixture();try{const unknown=await f.request('/fixture-unknown',{requestId:'fixture-unknown'});assertSafe(unknown,'fixture-unknown',404,'NOT_FOUND');assert.equal(unknown.body.error.technical_message,'Not found');const missing=await f.request('/fujiyama/tracking',{requestId:'fixture-missing'});assertSafe(missing,'fixture-missing',400,'VALIDATION_ERROR');assert.equal(missing.body.error.technical_message,'A valid AWB is required')}finally{await f.close()}});
 
 test('no fixture used a real external service',()=>assert.equal(unexpectedNetwork,0));
+
+test("authentication exception before dispatch receives redacted JSON; retry remains possible",async()=>{
+ const f=fixture();try{
+   const context=contexts.get(f.bearer);
+   context.synthetic_auth_error=true;
+   const {result,logs}=await capture(()=>f.request('/me',{auth:'bearer',requestId:'fixture-auth-error'}));
+   assertSafe(result,'fixture-auth-error');
+   assert.equal(result.raw.includes(UPSTREAM_SECRET),false);
+   assert.equal(logs.includes(UPSTREAM_SECRET),false);
+   assert.equal(JSON.parse(logs).route,'/me');
+   delete context.synthetic_auth_error;
+   assert.equal((await f.request('/me',{auth:'bearer'})).status,200);
+ }finally{await f.close()}
+});
+test("stalled authentication is bounded, fails closed with retryable 503, and clears in-flight",async()=>{
+ const f=fixture();try{
+   const context=contexts.get(f.bearer);context.synthetic_auth_stall=true;
+   // Use a short synthetic timer instead of waiting for the production 10-second deadline.
+   const original=globalThis.setTimeout;
+   globalThis.setTimeout=(fn,ms,...args)=>original(fn,ms===10000?10:ms,...args);
+   let result;try{result=await capture(()=>f.request('/me',{auth:'bearer',requestId:'fixture-auth-timeout'}));}
+   finally{globalThis.setTimeout=original;}
+   assertSafe(result.result,'fixture-auth-timeout',503,'UPSTREAM_TIMEOUT');
+   assert.equal(result.result.body.error.retryable,true);
+   assert.equal(context.aborted,true);
+   assert.equal(JSON.parse(result.logs).reason,'upstream_timeout');
+   delete context.synthetic_auth_stall;
+   assert.equal((await f.request('/me',{auth:'bearer'})).status,200);
+ }finally{await f.close()}
+});

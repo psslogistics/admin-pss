@@ -114,3 +114,17 @@ test("actual display mark helper verifies partial failures and retry keys; no un
  await confirm("different employee","b",async key=>{assert.notEqual(key,oldKeys.b);return{ok:true,data:{id:"b",is_read:true}}});
  await assert.rejects(markDisplayedNotifications(Array.from({length:NOTIFICATION_PAGE_SIZE+1},(_,i)=>String(i)),mark),/valid displayed/);
 });
+
+test("lightweight unread count uses exact legacy and paginated visibility without returning message bodies",async()=>{
+ const{sql,req}=fixture();try{
+   for(const [role,count] of [["zero",54],["employee",108],["client",52],["api",52]]){
+     const r=await req("/notifications?view=unread_count",role);
+     assert.equal(r.status,200,JSON.stringify(r.body));
+     assert.deepEqual(r.body.data,{unread_notification_count:count});
+     assert.equal(r.body.pagination,undefined);
+   }
+   sql.prepare("UPDATE notifications SET is_read=1 WHERE id='own-01'").run();
+   assert.deepEqual((await req("/notifications?view=unread_count","zero")).body.data,{unread_notification_count:53});
+   assert.equal((await req("/notifications?view=unread_count","denied")).status,403);
+ }finally{sql.close()}
+});

@@ -1,4 +1,8 @@
 import { readBoundedRequestBytes, readBoundedRequestText } from "./bounded-request-body";
+import { BoundedTtlCache, dashboardCacheKey } from "./bounded-ttl-cache";
+import { UpstreamTimeoutError, withUpstreamDeadline } from "./upstream-deadline";
+import { readProviderResponseBytes } from "./provider-response-body";
+import { ProviderReadCircuit, providerReadCircuitKey, providerReadOutcome } from "./provider-read-circuit";
 import { parseIntegrationPage, integrationPageQuery, shapeIntegrationPage } from "./integration-workspace";
 import { parseTrackonAccountCredential, verifiedTrackonTrackingEndpoint, fetchTrackonTracking } from "./trackon-tracking";
 import { employeeWorkspaceOriginSlug, workspaceIdentityMatches } from "../../lib/auth/workspace-host-policy";
@@ -110,9 +114,9 @@ const isD1QuotaError = (message: string) => /D1_ERROR: Your account has exceeded
 const safeUnexpectedRouteLabel = (path: string) => KNOWN_STATIC_RATE_PATHS.some(route=>route===path)?path:"dynamic-or-unmatched";
 const requestId = (request: Request) => request.headers.get("cf-ray") ?? crypto.randomUUID();
 const userAuthInFlight = new Map<string, Promise<Auth | null>>();
-const userAuthCache = new Map<string, { expiresAt: number; value: Auth | null }>();
-const dashboardSummaryCache = new Map<string, { expiresAt: number; data: Record<string, unknown> }>();
-const shipmentStatusCountsCache = new Map<string, { expiresAt: number; counts: Record<string, number> }>();
+const userAuthCache = new BoundedTtlCache<{ expiresAt: number; value: Auth | null }>(2048);
+const dashboardSummaryCache = new BoundedTtlCache<{ expiresAt: number; data: Record<string, unknown> }>(256);
+const shipmentStatusCountsCache = new BoundedTtlCache<{ expiresAt: number; counts: Record<string, number> }>(256);
 const AUTH_CACHE_TTL_MS = 5_000;
 // Keep dashboard reads bounded and coalesce repeated panel loads. D1 bills by
 // rows read, so an unbounded dashboard collection can exhaust the free daily
@@ -120,7 +124,9 @@ const AUTH_CACHE_TTL_MS = 5_000;
 const SUMMARY_CACHE_TTL_MS = 60_000;
 const SHIPMENT_STATUS_COUNTS_CACHE_TTL_MS = 60_000;
 const DELHIVERY_SERVICEABILITY_CACHE_TTL_MS = 10 * 60_000;
-const delhiveryServiceabilityCache = new Map<string, { expiresAt: number; result: DelhiveryServiceabilityResult }>();
+const delhiveryServiceabilityCache = new BoundedTtlCache<{ expiresAt: number; result: DelhiveryServiceabilityResult }>(512);
+const SUPABASE_TIMEOUT_MS = 10_000;
+const providerReadCircuit = new ProviderReadCircuit();
 
 type DelhiveryServiceabilityResult = {
   ok: boolean;
@@ -183,10 +189,12 @@ function documentSignatureMatches(contentType: string, bytes: Uint8Array) {
 }
 
 async function supabaseGet<T>(env: Env, path: string, token: string): Promise<T[]> {
-  const response = await fetch(`${env.SUPABASE_URL}/rest/v1/${path}`, { headers: { apikey: env.SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${token}` } });
-  if (!response.ok) return [];
-  const value = await response.json();
-  return Array.isArray(value) ? value as T[] : [];
+  return withUpstreamDeadline(SUPABASE_TIMEOUT_MS, async signal => {
+    const response = await fetch(`${env.SUPABASE_URL}/rest/v1/${path}`, { signal, headers: { apikey: env.SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${token}` } });
+    if (!response.ok) return [];
+    const value = await response.json();
+    return Array.isArray(value) ? value as T[] : [];
+  });
 }
 
 type BookingKycProfile = {
@@ -215,11 +223,12 @@ async function loadBookingKyc(env: Env, auth: Auth, clientId: string, purpose: "
   const credential = serviceLookup ? env.SUPABASE_SERVICE_ROLE_KEY : auth.accessToken;
   if (!credential || !env.SUPABASE_URL) return { available: false, profile: null };
   try {
-    const response = await fetch(`${env.SUPABASE_URL}/rest/v1/client_kyc_profiles?client_id=eq.${encodeURIComponent(clientId)}&select=status,gst_number,pan_number,aadhaar_number,kyc_version&limit=1`, {
-      headers: { apikey: serviceLookup ? credential : env.SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${credential}` },
+    const value = await withUpstreamDeadline(SUPABASE_TIMEOUT_MS, async signal => {
+      const response = await fetch(`${env.SUPABASE_URL}/rest/v1/client_kyc_profiles?client_id=eq.${encodeURIComponent(clientId)}&select=status,gst_number,pan_number,aadhaar_number,kyc_version&limit=1`, {
+        signal, headers: { apikey: serviceLookup ? credential : env.SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${credential}` },
+      });
+      return response.ok ? await response.json() : null;
     });
-    if (!response.ok) return { available: false, profile: null };
-    const value = await response.json();
     if (!Array.isArray(value) || value.length > 1) return { available: false, profile: null };
     const profile = value[0] as BookingKycProfile | undefined;
     if (profile !== undefined && (!profile || typeof profile !== "object" ||
@@ -236,13 +245,14 @@ function bookingKycApproved(profile: BookingKycProfile | null) {
 }
 
 async function supabaseRpc<T>(env: Env, functionName: string, token: string): Promise<T | null> {
-  const response = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/${functionName}`, {
-    method: "POST",
-    headers: { apikey: env.SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: "{}",
+  return withUpstreamDeadline(SUPABASE_TIMEOUT_MS, async signal => {
+    const response = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/${functionName}`, {
+      method: "POST", signal,
+      headers: { apikey: env.SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: "{}",
+    });
+    return response.ok ? await response.json() as T : null;
   });
-  if (!response.ok) return null;
-  return await response.json() as T;
 }
 
 async function isKycTestAccount(env: Env, auth: Auth): Promise<boolean> {
@@ -305,7 +315,7 @@ async function loadUserAuth(env: Env, token: string): Promise<Auth | null> {
       revokedPermissions.add(override.permission_key);
     }
   }
-  return { kind: "user", userId: context.user_id, clientIds, roles: roleSet, system, audience: system ? "system" : (context.audience ?? "unknown"), scopes: new Set(["authenticated"]), permissions, revokedPermissions, accessToken: token };
+  return { kind: "user", userId: context.user_id, clientIds, roles: roleSet, system, audience: system ? "system" : (context.audience ?? "unknown"), scopes: new Set(["authenticated"]), permissions, revokedPermissions };
 }
 
 async function authenticate(request: Request, env: Env): Promise<Auth | null> {
@@ -327,16 +337,19 @@ async function authenticate(request: Request, env: Env): Promise<Auth | null> {
   const tokenKey = await sha256(token);
   const revoked = await env.DB.prepare("SELECT token_hash FROM employee_session_revocations WHERE token_hash = ? AND expires_at > CURRENT_TIMESTAMP LIMIT 1").bind(tokenKey).first<{ token_hash: string }>();
   if (revoked) return null;
+  // The cache never retains a raw access token. Reattach only the credential
+  // supplied by this authenticated request, including coalesced validations.
+  const scopedAuth = (value: Auth | null): Auth | null => value ? { ...value, accessToken: token } : null;
   const cached = userAuthCache.get(tokenKey);
-  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (cached) return scopedAuth(cached.value);
   const pending = userAuthInFlight.get(tokenKey);
-  if (pending) return pending;
+  if (pending) return scopedAuth(await pending);
   const validation = loadUserAuth(env, token);
   userAuthInFlight.set(tokenKey, validation);
   try {
     const value = await validation;
     userAuthCache.set(tokenKey, { expiresAt: Date.now() + AUTH_CACHE_TTL_MS, value });
-    return value;
+    return scopedAuth(value);
   } finally {
     if (userAuthInFlight.get(tokenKey) === validation) userAuthInFlight.delete(tokenKey);
   }
@@ -919,7 +932,7 @@ async function completeConfirmedShipmentBilling(env: Env, clientId: string, ship
     const result = await completeShipmentBilling(env, clientId, shipmentId);
     if (!result.ok) console.error(JSON.stringify({ event: "shipment_billing_deferred", shipment_id: shipmentId, source, error: result.error }));
   } catch (caught) {
-    console.error(JSON.stringify({ event: "shipment_billing_reconciliation_failed", shipment_id: shipmentId, source, error: caught instanceof Error ? caught.message : "unknown_error" }));
+    console.error(JSON.stringify({ event: "shipment_billing_reconciliation_failed", shipment_id: shipmentId, source, error: providerTransportError(caught) }));
   }
 }
 
@@ -1425,7 +1438,11 @@ function delhiveryAccountIsB2b(accountName: string) {
 }
 
 function delhiveryWarehouseLog(requestIdValue: string, phase: string, fields: Record<string, unknown> = {}) {
-  console.log(JSON.stringify({ event: "delhivery_warehouse_sync", request_id: requestIdValue, phase, ...fields }));
+  // Failure arguments may contain a carrier body or transport exception.
+  // Keep the stable phase, HTTP status and account reference, not raw diagnostics.
+  const { error: detail, ...safeFields } = fields;
+  console.log(JSON.stringify({ event: "delhivery_warehouse_sync", request_id: requestIdValue, phase,
+    ...safeFields, ...(detail === undefined ? {} : { error: "warehouse_sync_failed" }) }));
 }
 
 async function delhiveryWarehouseProviderContext(env: Env, clientId: string, requestedAccountId: string | null, requestIdValue: string, timeoutMs: number) {
@@ -3171,15 +3188,9 @@ async function providerFetch(input: RequestInfo | URL, init: RequestInit, timeou
 }
 
 async function providerResponseText(response: Response, timeoutMs: number) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("provider_timeout")), timeoutMs);
-  });
-  try {
-    return await Promise.race([response.text(), timeout]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  // A generous cap supports carrier JSON/base64 documents while protecting
+  // isolate memory from a malformed or adversarial upstream response.
+  return new TextDecoder().decode(await readProviderResponseBytes(response, 16 * 1024 * 1024, timeoutMs));
 }
 
 function providerBytesToBase64(bytes: Uint8Array) {
@@ -3191,35 +3202,8 @@ function providerBytesToBase64(bytes: Uint8Array) {
   return btoa(value);
 }
 
-async function providerResponseBytes(response: Response, maxBytes: number) {
-  const declaredLength = Number(response.headers.get("content-length") ?? 0);
-  if (declaredLength > maxBytes) throw new Error("provider_response_too_large");
-  if (!response.body) {
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength > maxBytes) throw new Error("provider_response_too_large");
-    return bytes;
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const part = await reader.read();
-      if (part.done) break;
-      total += part.value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel("provider_response_too_large");
-        throw new Error("provider_response_too_large");
-      }
-      chunks.push(part.value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  return bytes;
+async function providerResponseBytes(response: Response, maxBytes: number, timeoutMs = 10_000) {
+  return readProviderResponseBytes(response, maxBytes, timeoutMs);
 }
 
 function providerBooleanFlag(value: unknown): boolean | null {
@@ -3870,7 +3854,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
         break;
       }
       lastError = `provider_http_${response.status}`;
-    } catch (caught) { lastError = caught instanceof Error ? caught.name === "AbortError" ? "provider_timeout" : caught.message : "provider_request_failed"; }
+    } catch (caught) { lastError = providerTransportError(caught); }
     if (operation === "pickups") break; // Never repeat an ambiguous carrier-side create.
     const retryAfter = response?.headers.get("retry-after");
     const retryDelay = retryAfter && /^\d+$/.test(retryAfter) ? Math.min(Number(retryAfter) * 1000, 5000) : 200 * (attempt + 1);
@@ -3885,21 +3869,21 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   const lrCopyResponses: Array<{ copyType: string; bytes: Uint8Array }> = [];
   try {
     if (provider === "delhivery" && ["labels", "lr_copy", "document"].includes(operation)) {
-      responseBytes = await providerResponseBytes(response, 12 * 1024 * 1024);
+      responseBytes = await providerResponseBytes(response, 12 * 1024 * 1024, attemptTimeoutMs);
       responseBody = new TextDecoder().decode(responseBytes);
       if (response.ok && operation === "lr_copy" && !payload.lr_copy_type) {
         for (const copyType of ["LM POD", "RECIPIENT COPY"]) {
           const copyUrl = `${base.replace(/\/$/, "")}/lr_copy/print/${encodeURIComponent(trackingNumber)}?lr_copy_type=${encodeURIComponent(copyType)}`;
           const copyResponse = await providerFetch(copyUrl, { method: "GET", headers }, attemptTimeoutMs);
           if (!copyResponse.ok) throw new Error(`provider_lr_copy_${copyType.toLowerCase().replaceAll(" ", "_")}_http_${copyResponse.status}`);
-          lrCopyResponses.push({ copyType, bytes: await providerResponseBytes(copyResponse, 12 * 1024 * 1024) });
+          lrCopyResponses.push({ copyType, bytes: await providerResponseBytes(copyResponse, 12 * 1024 * 1024, attemptTimeoutMs) });
         }
       }
     } else {
       responseBody = await providerResponseText(response, attemptTimeoutMs);
     }
   } catch (caught) {
-    const bodyError = caught instanceof Error ? caught.message : "provider_timeout";
+    const bodyError = providerTransportError(caught);
     if (persistIntegration) await env.DB.prepare("UPDATE integration_requests SET status = 'failed', error_code = 'PROVIDER_REQUEST_FAILED', error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(bodyError, integrationId).run();
     return { enabled: true, status: "failed" as const, providerStatus: response.status, error: bodyError };
   }
@@ -3957,7 +3941,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
       event: "delhivery_weight_response_fields",
       request_id: requestIdValue,
       http_status: response.status,
-      fields: matchingWeightPaths,
+      matching_field_count: matchingWeightPaths.length,
     }));
   }
   if (!response.ok && provider === "delhivery" && operation === "shipment_status" && clientId && typeof payload.shipment_id === "string" && response.status === 404 && /invalid job id/i.test(responseBody)) {
@@ -3976,8 +3960,8 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
       http_status: response.status,
       content_type: response.headers.get("content-type"),
       body_bytes: responseBytes?.byteLength ?? responseBody.length,
-      top_level_keys: bodyObject ? Object.keys(bodyObject).slice(0, 20) : [],
-      job_id: bodyObject ? findProviderReference(bodyObject, new Set(["job_id", "jobid", "request_id", "requestid"])) : null,
+      top_level_key_count: bodyObject ? Object.keys(bodyObject).length : 0,
+      has_job_reference: Boolean(bodyObject && findProviderReference(bodyObject, new Set(["job_id", "jobid", "request_id", "requestid"]))),
       url_count: findProviderUrls(parsedProviderBody).length,
       pdf_payload: isProviderPdfArtifact(parsedProviderBody),
     }));
@@ -4006,7 +3990,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
       normalizedTracking = normalizedTrackingEvents.at(-1) ?? null;
     } catch { normalizedTracking = null; normalizedTrackingEvents = []; }
     if (clientId && typeof payload.shipment_id === "string") {
-      try { providerWeightReceived = await persistProviderWeight(env, payload.shipment_id, clientId, findProviderWeight(parsedProviderBody)); } catch (caught) { console.error(JSON.stringify({ event: "provider_weight_persist_failed", shipment_id: payload.shipment_id, error: caught instanceof Error ? caught.message : "unknown_error" })); }
+      try { providerWeightReceived = await persistProviderWeight(env, payload.shipment_id, clientId, findProviderWeight(parsedProviderBody)); } catch (caught) { console.error(JSON.stringify({ event: "provider_weight_persist_failed", shipment_id: payload.shipment_id, error: providerTransportError(caught) })); }
     }
     if (!providerEdd) {
       providerEdd = normalizedTrackingEvents.map((event) => normalizeProviderEddFromText(event.description)).find((value): value is string => Boolean(value)) ?? null;
@@ -4033,7 +4017,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
     try {
       providerWeightReceived = await persistProviderWeight(env, payload.shipment_id, clientId, findProviderWeight(parsedProviderBody));
     } catch (caught) {
-      console.error(JSON.stringify({ event: "provider_weight_persist_failed", shipment_id: payload.shipment_id, operation, error: caught instanceof Error ? caught.message : "unknown_error" }));
+      console.error(JSON.stringify({ event: "provider_weight_persist_failed", shipment_id: payload.shipment_id, operation, error: providerTransportError(caught) }));
     }
   }
   if (response.ok && operation === "tracking" && providerEdd && clientId && typeof payload.shipment_id === "string") {
@@ -4227,7 +4211,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
                   const labelType = providerContentTypeFromBase64(labelBase64, findProviderContentType(labelJson) ?? "application/octet-stream");
                   return labelType === "application/pdf" || labelType === "image/png" || labelType === "image/jpeg" ? { content_base64: labelBase64, content_type: labelType } : null;
                 }
-                const labelBytes = await providerResponseBytes(labelResponse, 12 * 1024 * 1024);
+                const labelBytes = await providerResponseBytes(labelResponse, 12 * 1024 * 1024, Math.min(attemptTimeoutMs, 4000));
                 const labelType = providerContentTypeFromBytes(labelBytes, labelContentType);
                 return labelType === "application/pdf" || labelType === "image/png" || labelType === "image/jpeg" ? { content_base64: providerBytesToBase64(labelBytes), content_type: labelType } : null;
               } catch {
@@ -4269,7 +4253,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
           const fallbackUrl = `${base.replace(/\/$/, "")}/lr_copy/print/${encodeURIComponent(trackingNumber)}?lr_copy_type=SHIPPER%20COPY`;
           const fallbackResponse = await providerFetch(fallbackUrl, { method: "GET", headers: { accept: "application/pdf" } }, attemptTimeoutMs);
           if (fallbackResponse.ok) {
-            const fallbackBytes = await providerResponseBytes(fallbackResponse, 12 * 1024 * 1024);
+            const fallbackBytes = await providerResponseBytes(fallbackResponse, 12 * 1024 * 1024, attemptTimeoutMs);
             if (providerContentTypeFromBytes(fallbackBytes, fallbackResponse.headers.get("content-type") ?? "application/octet-stream") === "application/pdf") {
               artifact = { content_base64: providerBytesToBase64(fallbackBytes), content_type: "application/pdf", copies: 1, source: "delhivery_lr_copy_fallback" };
             }
@@ -4563,18 +4547,34 @@ async function ensureManifestPickupGroup(
   return { ok: true as const, id: pickupId, status: pickupStatus, providerReference, grouped: false as const };
 }
 
+function providerTransportError(caught: unknown): string {
+  if (!(caught instanceof Error)) return "provider_request_failed";
+  if (caught.name === "AbortError" || caught.message === "provider_timeout") return "provider_timeout";
+  if (caught.message === "provider_response_too_large" || /^provider_lr_copy_(lm_pod|recipient_copy)_http_[1-5][0-9]{2}$/.test(caught.message)) return caught.message;
+  return "provider_request_failed";
+}
+
 async function safeProviderRequest(env: Env, provider: CourierProvider, operation: string, payload: Record<string, unknown>, requestIdValue: string, clientId?: string, idempotencyKey?: string, timeoutMsOverride?: number) {
+  // Only account-bound carrier read operations use this optimization. On
+  // open, fail explicitly/unavailable; do not synthesize a negative rate,
+  // delivery or booking and never retry a carrier mutation.
+  const circuitKey = providerReadCircuitKey(provider, operation, clientId, providerAccountId(payload));
+  const admission = circuitKey ? providerReadCircuit.begin(circuitKey) : null;
+  if (admission && !admission.allowed) return { enabled: true, status: "failed" as const, providerStatus: 0, error: "provider_circuit_open", retry_after_ms: admission.retryAfterMs, artifact: undefined, reason: undefined };
   try {
-    return await providerRequest(env, provider, operation, payload, requestIdValue, clientId, idempotencyKey, timeoutMsOverride);
+    const result = await providerRequest(env, provider, operation, payload, requestIdValue, clientId, idempotencyKey, timeoutMsOverride);
+    if (admission?.allowed) providerReadCircuit.finish(admission.ticket, providerReadOutcome(result));
+    return result;
   } catch (caught) {
-    const message = provider === "trackon" ? "Trackon request failed; current tracking history retained" : caught instanceof Error ? caught.message.slice(0, 500) : "provider_request_failed";
+    if (admission?.allowed) providerReadCircuit.finish(admission.ticket, "neutral");
+    const message = provider === "trackon" ? "Trackon request failed; current tracking history retained" : providerTransportError(caught);
     const cronReadOperations = new Set(["tracking", "document", "shipment_status", "serviceability", "serviceability_route", "pickup_status", "pickup_slots", "freight_charges"]);
     const persistIntegration = !(requestIdValue.startsWith("cron:") && cronReadOperations.has(operation));
     if (persistIntegration) {
       try {
         await env.DB.prepare("UPDATE integration_requests SET status = 'failed', error_code = 'PROVIDER_EXCEPTION', error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE provider_request_id = ? AND provider = ? AND operation = ? AND status = 'pending'").bind(message, requestIdValue, provider, operation).run();
       } catch (recordingError) {
-        console.error(JSON.stringify({ request_id: requestIdValue, route: "/v1/provider-request", provider, operation, error: "failed_to_record_provider_exception", detail: recordingError instanceof Error ? recordingError.message.slice(0, 200) : "unknown" }));
+        console.error(JSON.stringify({ request_id: requestIdValue, route: "/v1/provider-request", provider, operation, error: "failed_to_record_provider_exception", detail: "recording_failed" }));
       }
     }
     console.error(JSON.stringify({ request_id: requestIdValue, route: "/v1/provider-request", provider, operation, error: message }));
@@ -4584,7 +4584,7 @@ async function safeProviderRequest(env: Env, provider: CourierProvider, operatio
 
 async function verifyDelhiveryServiceability(env: Env, originPincode: string, destinationPincode: string, providerAccountId: string, requestIdValue: string, clientId: string, paymentMode?: string, weightKg?: number): Promise<DelhiveryServiceabilityResult> {
   const normalizedWeightKg = Number.isFinite(Number(weightKg)) && Number(weightKg) > 0 ? Number(weightKg) : 20;
-  const cacheKey = serviceabilityCacheKey(providerAccountId, originPincode, destinationPincode, paymentMode, normalizedWeightKg);
+  const cacheKey = JSON.stringify([clientId, serviceabilityCacheKey(providerAccountId, originPincode, destinationPincode, paymentMode, normalizedWeightKg)]);
   const cached = delhiveryServiceabilityCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return { ...cached.result, provenance: "cached_provider" };
   const providerAccount = await env.DB.prepare("SELECT account_name FROM provider_accounts WHERE id = ? AND provider = 'delhivery' AND status = 'active' LIMIT 1")
@@ -4782,7 +4782,7 @@ async function reconcilePendingDelhiveryReferences(env: Env, cron: string) {
       await env.DB.prepare("UPDATE shipments SET provider_retry_at = NULL, provider_booking_payload_json = NULL, provider_last_error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND provider_sync_status = 'confirmed' AND COALESCE(lr_number, master_awb, provider_reference, '') <> ''").bind(shipment.id, shipment.client_id).run();
       await ensureFujiyamaHandoffDocuments(env, shipment.client_id, shipment.id, `cron:${cron}:delhivery-reference:${shipment.id}`);
     } catch (caught) {
-      console.error(JSON.stringify({ job: "delhivery_reference_reconciliation", shipment_id: shipment.id, error: caught instanceof Error ? caught.message : "unknown_error" }));
+      console.error(JSON.stringify({ job: "delhivery_reference_reconciliation", shipment_id: shipment.id, error: providerTransportError(caught) }));
     }
   }
   if (pending.results.length) console.log(JSON.stringify({ job: "delhivery_reference_reconciliation", candidates: pending.results.length }));
@@ -4812,7 +4812,7 @@ async function reconcileDeferredShipmentBilling(env: Env, cron: string) {
       else deferred += 1;
     } catch (caught) {
       deferred += 1;
-      console.error(JSON.stringify({ job: "shipment_billing_reconciliation", cron, shipment_id: shipment.id, error: caught instanceof Error ? caught.message : "unknown_error" }));
+      console.error(JSON.stringify({ job: "shipment_billing_reconciliation", cron, shipment_id: shipment.id, error: providerTransportError(caught) }));
     }
   }
   if (pending.results.length) console.log(JSON.stringify({ job: "shipment_billing_reconciliation", cron, candidates: pending.results.length, completed, deferred }));
@@ -5296,7 +5296,7 @@ async function ensureFujiyamaHandoffDocuments(env: Env, clientId: string, shipme
       }, `${requestIdValue}:lr-copy`, clientId, `${requestIdValue}:lr-copy`, 8000);
       await persistInlineProviderDocuments(env, clientId, shipmentId, reference, "lr-copy", lrCopyResult.artifact);
     } catch (caught) {
-      console.warn(JSON.stringify({ event: "fujiyama_lr_copy_backfill_failed", request_id: requestIdValue, shipment_id: shipmentId, error: caught instanceof Error ? caught.message : "unknown_error" }));
+      console.warn(JSON.stringify({ event: "fujiyama_lr_copy_backfill_failed", request_id: requestIdValue, shipment_id: shipmentId, error: providerTransportError(caught) }));
     }
   };
   const fetchLabel = async () => {
@@ -5314,7 +5314,7 @@ async function ensureFujiyamaHandoffDocuments(env: Env, clientId: string, shipme
       }, `${requestIdValue}:label`, clientId, `${requestIdValue}:label`, 8000);
       await persistInlineProviderDocuments(env, clientId, shipmentId, reference, "label", labelResult.artifact);
     } catch (caught) {
-      console.warn(JSON.stringify({ event: "fujiyama_label_backfill_failed", request_id: requestIdValue, shipment_id: shipmentId, error: caught instanceof Error ? caught.message : "unknown_error" }));
+      console.warn(JSON.stringify({ event: "fujiyama_label_backfill_failed", request_id: requestIdValue, shipment_id: shipmentId, error: providerTransportError(caught) }));
     }
   };
   await Promise.all([fetchLrCopy(), fetchLabel()]);
@@ -5522,7 +5522,7 @@ async function handleDelhiveryDocumentWebhook(request: Request, env: Env, reques
         if (!allowedHost) throw new Error("document_host_not_allowed");
         const response = await providerFetch(parsedUrl, { method: "GET", headers: { accept: "application/pdf,image/*", ...(env.DELHIVERY_API_TOKEN ? { Authorization: `Token ${env.DELHIVERY_API_TOKEN}` } : {}) } }, 8000);
         if (!response.ok) throw new Error(`document_fetch_failed_${response.status}`);
-        const bytes = await providerResponseBytes(response, 10 * 1024 * 1024);
+        const bytes = await providerResponseBytes(response, 10 * 1024 * 1024, 8000);
         const contentType = delhiveryDocumentContentType(parsedUrl, response);
         if (!contentType || !documentSignatureMatches(contentType, bytes)) throw new Error("document_type_or_signature_invalid");
         const documentId = crypto.randomUUID();
@@ -5537,7 +5537,7 @@ async function handleDelhiveryDocumentWebhook(request: Request, env: Env, reques
         }
         documentStored = true;
       } catch (caught) {
-        console.error(JSON.stringify({ request_id: requestIdValue, route: "/v1/webhooks/delhivery/documents", provider: "delhivery", error: caught instanceof Error ? caught.message.slice(0, 200) : "document_store_failed" }));
+        console.error(JSON.stringify({ request_id: requestIdValue, route: "/v1/webhooks/delhivery/documents", provider: "delhivery", error: providerTransportError(caught) }));
       }
     }
     // A valid provider document event can arrive before the shipment is
@@ -5698,6 +5698,8 @@ const worker = {
     if (!originAllowed(request, env)) return error("ORIGIN_NOT_ALLOWED", "Origin not allowed", 403, id, headers);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
     const url = new URL(request.url);
+    let route = url.pathname.startsWith("/v1/") ? url.pathname.slice(3) : url.pathname;
+    try {
     if (url.pathname === "/health") return json({ ok: true, environment: env.ENVIRONMENT ?? "unknown" }, 200, withCors(request, env));
     if (url.pathname === "/public/track" && request.method === "GET") {
       if (await publicRateLimited(env, request, "/public/track")) return error("RATE_LIMITED", "Too many tracking requests", 429, id, withCors(request, env));
@@ -5754,7 +5756,7 @@ const worker = {
           const tracking = (providerResult as { tracking?: { status?: string; location?: string; description?: string; event_time?: string | null } }).tracking;
           return { provider, provider_account_id: providerAccountId, status: String(providerResult.status), tracking, edd: (providerResult as { edd?: string | null }).edd ?? null };
         } catch (caught) {
-          console.warn(JSON.stringify({ request_id: id, provider, public_tracking_error: caught instanceof Error ? caught.message : "provider_request_failed" }));
+          console.warn(JSON.stringify({ request_id: id, provider, public_tracking_error: providerTransportError(caught) }));
           return { provider, provider_account_id: providerAccountId, status: "failed", tracking: undefined };
         }
       }));
@@ -5780,11 +5782,11 @@ const worker = {
         request_id: id,
       }, 200, withCors(request, env, { "cache-control": "private, no-store" }));
     }
-    if (url.pathname === "/v1/webhooks/delhivery/labels" && request.method === "POST") return handleDelhiveryLabelWebhook(request, env, id, headers);
-    if (url.pathname === "/v1/webhooks/delhivery/documents" && request.method === "POST") return handleDelhiveryDocumentWebhook(request, env, id, headers);
-    if (url.pathname === "/v1/webhooks/rivigo" && request.method === "POST") return handleRivigoWebhook(request, env, id, headers);
+    if (url.pathname === "/v1/webhooks/delhivery/labels" && request.method === "POST") return await handleDelhiveryLabelWebhook(request, env, id, headers);
+    if (url.pathname === "/v1/webhooks/delhivery/documents" && request.method === "POST") return await handleDelhiveryDocumentWebhook(request, env, id, headers);
+    if (url.pathname === "/v1/webhooks/rivigo" && request.method === "POST") return await handleRivigoWebhook(request, env, id, headers);
     const publicWebhook = url.pathname.match(/^\/v1\/webhooks\/(delhivery|ekart|trackon)$/);
-    if (publicWebhook && request.method === "POST") return handleProviderWebhook(request, env, publicWebhook[1] as "delhivery" | "ekart" | "trackon", id, headers);
+    if (publicWebhook && request.method === "POST") return await handleProviderWebhook(request, env, publicWebhook[1] as "delhivery" | "ekart" | "trackon", id, headers);
     if (!url.pathname.startsWith("/v1/")) return error("NOT_FOUND", "Not found", 404, id, headers);
     const auth = await authenticate(request, env);
     if (!auth) return error("AUTHENTICATION_REQUIRED", "Authentication required", 401, id, headers);
@@ -5801,7 +5803,7 @@ const worker = {
         if (employees.length !== 1 || !workspaceIdentityMatches(workspaceSlug, auth.userId, context, employees[0])) return error("WORKSPACE_ACCESS_DENIED", "This employee workspace is not assigned to your account", 403, id, headers);
       } catch { return error("WORKSPACE_ACCESS_UNAVAILABLE", "Employee workspace access could not be verified", 503, id, headers); }
     }
-    if (url.pathname === "/v1/auth/password-change" && request.method === "POST") return changeAuthenticatedPassword(request, env, auth, id, headers);
+    if (url.pathname === "/v1/auth/password-change" && request.method === "POST") return await changeAuthenticatedPassword(request, env, auth, id, headers);
     const recordAdmittedApiUsage=()=>{
       if (auth.kind !== "api" || !auth.apiKeyId || !auth.clientId) return;
       ctx.waitUntil(Promise.all([
@@ -5818,9 +5820,6 @@ const worker = {
       const data = await readCloudflareD1Usage(env);
       return json({ ok: true, data, request_id: id }, 200, withCors(request, env, { "cache-control": "private, max-age=60" }));
     }
-    // Strip only the `/v1` prefix and preserve the leading slash expected by route matchers.
-    let route = url.pathname.slice(3);
-    try {
       const ratePath=rateBucketForPath(route);
       const limited = route === "/pricing/quotes" && request.method === "POST" ? pricingPreviewRateLimited(request, auth) : await rateLimited(env, request, auth, ratePath);
       if (limited) return new Response(JSON.stringify({ ok: false, error: { code: "RATE_LIMITED", message: "Too many requests" }, request_id: id }), { status: 429, headers: { ...headers, "content-type": "application/json", "retry-after": "60" } });
@@ -6245,7 +6244,7 @@ const worker = {
         if (!auth.userId || !auth.accessToken || !hasRole(auth, ["admin", "super_admin"]) || !hasScope(auth, "security.session_revoke")) return error("FORBIDDEN", "Security session revocation permission required", 403, id, headers);
         const expectedSessionId = `current-${(await sha256(auth.accessToken)).slice(0, 24)}`;
         if (securitySessionRevoke[1] !== expectedSessionId) return error("NOT_FOUND", "Security session not found", 404, id, headers);
-        const logout = await fetch(`${env.SUPABASE_URL}/auth/v1/logout`, { method: "POST", headers: { apikey: env.SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${auth.accessToken}` } });
+        const logout = await withUpstreamDeadline(SUPABASE_TIMEOUT_MS, signal => fetch(`${env.SUPABASE_URL}/auth/v1/logout`, { method: "POST", signal, headers: { apikey: env.SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${auth.accessToken}` } }));
         if (!logout.ok) return error("SESSION_REVOKE_FAILED", "The current Supabase session could not be revoked", 502, id, headers);
         await audit(env, ctx, auth, id, "security_session.revoked", "security_session", expectedSessionId, { user_id: auth.userId });
         return json({ ok: true, data: { id: expectedSessionId, status: "revoked" }, request_id: id }, 200, headers);
@@ -6726,7 +6725,7 @@ const worker = {
                 return new Response(refreshed, { status: 201, headers: { ...headers, "content-type": "application/json" } });
               }
             } catch (caught) {
-              console.warn(JSON.stringify({ event: "fujiyama_idempotency_refresh_failed", request_id: id, error: caught instanceof Error ? caught.message : "unknown_error" }));
+              console.warn(JSON.stringify({ event: "fujiyama_idempotency_refresh_failed", request_id: id, error: providerTransportError(caught) }));
             }
           }
           if (waitForHandoff) return fujiyamaBookingResponse(env, clientId, existing.response_body, existing.response_status, headers);
@@ -7035,7 +7034,7 @@ const worker = {
             }, id, clientId, `${key}:lr-copy`, 8000);
             await persistInlineProviderDocuments(env, clientId, shipmentId, handoffReference, "lr-copy", lrCopyResult.artifact);
           } catch (caught) {
-            console.warn(JSON.stringify({ event: "fujiyama_lr_copy_handoff_pending", request_id: id, shipment_id: shipmentId, error: caught instanceof Error ? caught.message : "unknown_error" }));
+            console.warn(JSON.stringify({ event: "fujiyama_lr_copy_handoff_pending", request_id: id, shipment_id: shipmentId, error: providerTransportError(caught) }));
           }
           try {
             const labelResult = await safeProviderRequest(env, "delhivery", "labels", {
@@ -7049,7 +7048,7 @@ const worker = {
             }, id, clientId, `${key}:label`, 8000);
             await persistInlineProviderDocuments(env, clientId, shipmentId, handoffReference, "label", labelResult.artifact);
           } catch (caught) {
-            console.warn(JSON.stringify({ event: "fujiyama_label_handoff_pending", request_id: id, shipment_id: shipmentId, error: caught instanceof Error ? caught.message : "unknown_error" }));
+            console.warn(JSON.stringify({ event: "fujiyama_label_handoff_pending", request_id: id, shipment_id: shipmentId, error: providerTransportError(caught) }));
           }
         }
         if (pricingQuote) {
@@ -7960,8 +7959,7 @@ const worker = {
         const view = url.searchParams.get("view")?.trim().toLowerCase() ?? "";
         const requestedCollections = new Set((url.searchParams.get("collections") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
         const includeCollection = (key: string) => requestedCollections.size === 0 || requestedCollections.has(key);
-        const permissionFingerprint = [...auth.permissions].sort().join(",");
-        const scopeKey = `${auth.userId ?? auth.clientId ?? "anonymous"}:${auth.audience}:${auth.system ? "system" : [...auth.clientIds].sort().join(",")}:${permissionFingerprint}:${view}:${[...requestedCollections].sort().join(",")}`;
+        const scopeKey = dashboardCacheKey(auth, view, requestedCollections);
         const cachedSummary = dashboardSummaryCache.get(scopeKey);
         if (cachedSummary && cachedSummary.expiresAt > Date.now()) return json({ ok: true, data: cachedSummary.data, request_id: id }, 200, headers);
         const internalSummaryView = auth.system || hasScope(auth, "shipments.sensitive.read");
@@ -8293,6 +8291,12 @@ const worker = {
         const scopeParams = auth.system ? [] : clientIds.length ? [...clientIds, ...(directRecipient ? [auth.userId!] : [])] : allowDirectOnly ? [auth.userId!] : [];
         const where = `${scopeSql}${visibility}${notificationFilter.sql}`;
         const params = [...scopeParams, ...notificationFilter.params];
+        if (url.searchParams.get("view") === "unread_count") {
+          // Reuse precisely the same scope, preference and test-shipment
+          // predicates as the notification register; never fetch all message bodies.
+          const count = await env.DB.prepare(`SELECT COUNT(*) AS count FROM notifications WHERE ${where} AND is_read = 0`).bind(...params).first<{ count: number }>();
+          return json({ ok: true, data: { unread_notification_count: Number(count?.count ?? 0) }, request_id: id }, 200, headers);
+        }
         const paged = url.searchParams.has("limit") || url.searchParams.has("offset");
         if (!paged) {
           const rows = await env.DB.prepare(`SELECT *, is_read, recipient_user_id FROM notifications WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT 100`).bind(...params).all();
@@ -10117,7 +10121,7 @@ const worker = {
             );
             routeResults.push({ provider: account.provider, accountId: account.id, accountName: account.account_name, confidenceScore: Number(account.confidence_score ?? 0), priority: Number(account.priority ?? 100), origin: originRecord, destination: destinationRecord, route: (liveVerification?.route ?? {}) as Record<string, unknown>, routeServiceable: routeServiceableForAccount ?? (originServiceable && destinationServiceable) });
           } catch (caught) {
-            const providerError = caught instanceof Error ? caught.message : "provider_request_failed";
+            const providerError = providerTransportError(caught);
             console.error(JSON.stringify({ request_id: id, route: "/v1/serviceability", provider: account.provider, account_id: account.id, error: providerError }));
             serviceabilityRows.push(
               { pincode: origin, provider: label, status: "Provider error", oda: null, account_id: account.id, account_name: account.account_name, confidence_score: Number(account.confidence_score ?? 0), priority: Number(account.priority ?? 100), reason: providerError },
@@ -10521,6 +10525,10 @@ const worker = {
       return error("NOT_FOUND", "Not found", 404, id, headers);
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : "UNKNOWN_ERROR";
+      if (caught instanceof UpstreamTimeoutError) {
+        console.error(JSON.stringify({ request_id: id, error: "UPSTREAM_TIMEOUT", reason: "upstream_timeout", route: safeUnexpectedRouteLabel(route) }));
+        return error("UPSTREAM_TIMEOUT", "An upstream service did not respond in time. Please retry.", 503, id, headers);
+      }
       if(message==="PAYLOAD_TOO_LARGE")return error("PAYLOAD_TOO_LARGE","Payload too large",413,id,headers);
       if(message==="INVALID_JSON_OBJECT")return error("VALIDATION_ERROR","JSON body must be an object",400,id,headers);
       if(message==="INVALID_JSON"||message==="INVALID_REQUEST_BODY")return error(message,message==="INVALID_JSON"?"Invalid JSON body":"Request body could not be read",400,id,headers);
@@ -10536,9 +10544,9 @@ const worker = {
     }
   },
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(observeScheduledJob(env.DB, "support_sla", controller.scheduledTime, () => env.DB.prepare(OVERDUE_TICKET_SWEEP_SQL).run()).catch((cause) => {
-      console.error("Scheduled support SLA sweep failed", cause);
-      throw cause;
+    ctx.waitUntil(observeScheduledJob(env.DB, "support_sla", controller.scheduledTime, () => env.DB.prepare(OVERDUE_TICKET_SWEEP_SQL).run()).catch(() => {
+      console.error("Scheduled support SLA sweep failed");
+      throw new Error("SUPPORT_SLA_SWEEP_FAILED");
     }));
     ctx.waitUntil(observeScheduledJob(env.DB, "shipment_maintenance", controller.scheduledTime, async () => {
       await ensureShipmentInvoiceReferenceSchema(env);
@@ -10550,9 +10558,9 @@ const worker = {
       await refreshDelhiveryShipments(env, controller.cron);
       await refreshDelhiveryPickupStatuses(env, controller.cron);
       await reconcileShipmentLinkedPickupStatuses(env, controller.cron);
-    }).catch((cause) => {
-      console.error("Scheduled shipment maintenance failed", cause);
-      throw cause;
+    }).catch(() => {
+      console.error("Scheduled shipment maintenance failed");
+      throw new Error("SHIPMENT_MAINTENANCE_FAILED");
     }));
     if(env.STAGED_INVOICE_CLEANUP_ENABLED==="true") ctx.waitUntil(observeScheduledJob(env.DB,"staged_invoice_cleanup",controller.scheduledTime,()=>cleanupExpiredInvoiceStages(env)).catch(()=>{console.error("Temporary invoice cleanup failed; ledger retained");throw new Error("STAGED_INVOICE_CLEANUP_FAILED");}));
     ctx.waitUntil(observeScheduledJob(env.DB, "report_email_dispatch", controller.scheduledTime, () => runReportEmailSchedules(env, controller.scheduledTime)).catch(() => { console.error("Scheduled report email dispatcher failed; inspect the occurrence ledger"); throw new Error("REPORT_EMAIL_DISPATCH_FAILED"); }));
