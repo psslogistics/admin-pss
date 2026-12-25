@@ -80,15 +80,15 @@
   --card-foreground: oklch(0.2316 0.0038 286.0989);
   --popover: oklch(1 0 0);
   --popover-foreground: oklch(0.2316 0.0038 286.0989);
-  --primary: oklch(0.5629 0.1933 256.1557);
+  --primary: #005fbd;
   --primary-foreground: oklch(1.0000 0 0);
   --secondary: oklch(0.9707 0.0027 286.3504);
   --secondary-foreground: oklch(0.2316 0.0038 286.0989);
   --muted: oklch(0.9707 0.0027 286.3504);
-  --muted-foreground: oklch(0.6217 0.0074 286.1818);
+  --muted-foreground: #555560;
   --accent: oklch(0.9707 0.0027 286.3504);
   --accent-foreground: oklch(0.2316 0.0038 286.0989);
-  --destructive: oklch(0.6542 0.2321 28.6592);
+  --destructive: #b91c1c;
   --destructive-foreground: oklch(1.0000 0 0);
   --border: oklch(0.8652 0.0068 286.2561);
   --input: oklch(0.8652 0.0068 286.2561);
@@ -101,7 +101,7 @@
   --radius: 1rem;
   --sidebar: oklch(0.9881 0 0);
   --sidebar-foreground: oklch(0.2316 0.0038 286.0989);
-  --sidebar-primary: oklch(0.5629 0.1933 256.1557);
+  --sidebar-primary: #005fbd;
   --sidebar-primary-foreground: oklch(1.0000 0 0);
   --sidebar-accent: oklch(0.9707 0.0027 286.3504);
   --sidebar-accent-foreground: oklch(0.2316 0.0038 286.0989);
@@ -136,16 +136,16 @@
   --card-foreground: oklch(0.9707 0.0027 286.3504);
   --popover: oklch(0.2273 0.0038 286.0916);
   --popover-foreground: oklch(0.9707 0.0027 286.3504);
-  --primary: oklch(0.6243 0.2056 255.4861);
-  --primary-foreground: oklch(1.0000 0 0);
+  --primary: #8dc8ff;
+  --primary-foreground: #102033;
   --secondary: oklch(0.2939 0.0036 286.1773);
   --secondary-foreground: oklch(0.9707 0.0027 286.3504);
   --muted: oklch(0.2939 0.0036 286.1773);
-  --muted-foreground: oklch(0.6483 0.0073 286.1930);
+  --muted-foreground: #b8bac5;
   --accent: oklch(0.2939 0.0036 286.1773);
   --accent-foreground: oklch(0.9707 0.0027 286.3504);
-  --destructive: oklch(0.6633 0.2236 28.2919);
-  --destructive-foreground: oklch(1.0000 0 0);
+  --destructive: #fca5a5;
+  --destructive-foreground: #3b0a0a;
   --border: oklch(0.3414 0.0034 286.2157);
   --input: oklch(0.3414 0.0034 286.2157);
   --ring: oklch(0.6243 0.2056 255.4861);
@@ -157,8 +157,8 @@
   --radius: 1rem;
   --sidebar: oklch(0.2006 0.0020 286.2209);
   --sidebar-foreground: oklch(0.9707 0.0027 286.3504);
-  --sidebar-primary: oklch(0.6243 0.2056 255.4861);
-  --sidebar-primary-foreground: oklch(1.0000 0 0);
+  --sidebar-primary: #8dc8ff;
+  --sidebar-primary-foreground: #102033;
   --sidebar-accent: oklch(0.2939 0.0036 286.1773);
   --sidebar-accent-foreground: oklch(0.9707 0.0027 286.3504);
   --sidebar-border: oklch(0.3414 0.0034 286.2157);
@@ -254,7 +254,7 @@ html body header button[aria-label="Search tasks, clients, shipments"] {
 html body header button[aria-label="Search tasks, clients, shipments"] span {
   color: inherit !important;
 }
-header input::placeholder { color: var(--foreground); opacity: 0.72; }
+header input::placeholder { color: var(--muted-foreground); opacity: 1; }
 
 /* Employee-panel touch targets: preserve readable controls across scoped workflows. */
 aside.bg-sidebar nav a { min-height: 2.75rem; }
@@ -296,3 +296,9 @@ main [role="alert"] button { min-height: 2.75rem; }
 /* Native controls match the pre-paint employee theme, including input/select. */
 :root { color-scheme: light; }
 :root.dark { color-scheme: dark; }
+
+/* Readable functional text in both themes. Auth keeps its existing light card. */
+:where(input, textarea)::placeholder { color: var(--muted-foreground); opacity: 1; }
+[data-employee-auth] { color-scheme: light; }
+[data-employee-auth] :where(input, textarea)::placeholder { color: #526176; opacity: 1; }
+[data-employee-auth] :where(input, textarea) { color: #172033; }

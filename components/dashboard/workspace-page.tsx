@@ -4,7 +4,9 @@ import { assignedClientLabel } from "@/lib/assigned-client-label";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { WorkspaceToast, type WorkspaceFeedback } from "@/components/ui/workspace-toast";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { useModalKeyboard } from "@/hooks/use-modal-keyboard";
+
 import { dueDateInput } from "@/lib/employee-workspace-state";
 
 import { pssApi } from "@/lib/pss-api";
@@ -137,4 +139,4 @@ function SettingsWorkspace() {
 function Detail({ label, value }: { label: string; value: string }) { return <div><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 text-sm font-medium">{value}</p></div>; }
 function EmptyState({ title, detail }: { title: string; detail: string }) { return <div className="p-10 text-center"><p className="text-sm font-semibold">{title}</p><p className="mt-1 text-xs text-muted-foreground">{detail}</p></div>; }
 function Unauthorized({ title }: { title: string }) { return <div className="grid min-h-[420px] place-items-center rounded-xl border border-dashed border-border p-8 text-center"><div><p className="text-xs font-semibold uppercase tracking-wider text-destructive">Permission required</p><h1 className="mt-2 text-xl font-semibold">{title} is not available</h1><p className="mt-2 max-w-md text-sm text-muted-foreground">Master has not supplied this permission to the authenticated employee.</p></div></div>; }
-function Modal({ title, close, children }: { title: string; close: () => void; children: React.ReactNode }) { useEffect(() => { const listener = (event: KeyboardEvent) => event.key === "Escape" && close(); window.addEventListener("keydown", listener); return () => window.removeEventListener("keydown", listener); }, [close]); return <div className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4" onClick={close}><div role="dialog" aria-modal="true" className="w-full max-w-lg rounded-2xl border border-border bg-popover p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="mb-4 flex items-center justify-between"><h2 className="text-base font-semibold">{title}</h2><button aria-label="Close dialog" onClick={close}><X className="size-4" /></button></div>{children}</div></div>; }
+function Modal({ title, close, children }: { title: string; close: () => void; children: React.ReactNode }) { const titleId = useId(); const dialog = useModalKeyboard<HTMLDivElement>(true, close); return <div className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4" onClick={close}><div ref={dialog} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby={titleId} className="max-h-[92vh] overflow-y-auto w-full max-w-lg rounded-2xl border border-border bg-popover p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="mb-4 flex items-center justify-between"><h2 id={titleId} className="text-base font-semibold">{title}</h2><button type="button" className="grid size-10 place-items-center rounded hover:bg-accent" aria-label="Close dialog" onClick={close}><X className="size-4" /></button></div>{children}</div></div>; }

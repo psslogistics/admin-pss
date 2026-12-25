@@ -73,7 +73,19 @@ try{
  setInput(task,"Fixture task");button("Save task").click();await until(()=>body().includes("Task fixture denied"));assert.equal(window.__taskCalls,1);assert.ok(document.querySelector('[role="dialog"]'));assert.ok(!body().includes("Task created saved to production."));
  window.__failTask=false;button("Save task").click();await until(()=>body().includes("Task created saved to production."));assert.ok(!document.querySelector('[role="dialog"]'));
  // Support ticket field labels remain explicit even when fields are empty.
- button("Open support").click();await until(()=>button("New ticket"));button("New ticket").click();await until(()=>button("Create ticket"));
+ button("Open support").click();await until(()=>button("New ticket"));button("New ticket").focus();button("New ticket").click();await until(()=>button("Create ticket"));
  for(const id of ["support-ticket-client","support-ticket-subject","support-ticket-description","support-ticket-priority"]){assert.ok(document.querySelector("#"+id));assert.ok(document.querySelector('label[for="'+id+'"]'));}
+ const modal=document.querySelector('[role="dialog"]');
+ await until(()=>document.activeElement===modal);
+ assert.equal(document.getElementById(modal.getAttribute("aria-labelledby")).textContent,"Create support ticket");
+ const key=(target,key,shiftKey=false)=>target.dispatchEvent(new window.KeyboardEvent("keydown",{key,shiftKey,bubbles:true,cancelable:true}));
+ const closeModal=modal.querySelector('[aria-label="Close dialog"]');
+ const submitModal=button("Create ticket");
+ key(modal,"Tab");assert.equal(document.activeElement,closeModal);
+ key(closeModal,"Tab",true);assert.equal(document.activeElement,submitModal);
+ key(submitModal,"Tab");assert.equal(document.activeElement,closeModal);
+ key(closeModal,"Escape");await until(()=>!document.querySelector('[role="dialog"]'));
+ assert.equal(document.activeElement,button("New ticket"));
+
  console.log("Actual Employee theme and workspace page UI passed: prepaint/system/storage, blocked storage, persisted selection, controlled confirmed/denied feedback, locked profile/task submissions and whitespace validation, labelled ticket controls.");
 }finally{dom.window.close();}
