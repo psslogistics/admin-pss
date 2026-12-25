@@ -10,12 +10,13 @@ const base=fileURLToPath(new URL('../../',import.meta.url));
 const bundle=await build({entryPoints:[resolve(base,'worker/src/index.ts')],bundle:true,platform:'node',format:'esm',write:false,logLevel:'silent'});
 const {default:worker}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'));
 const schema=await readFile(resolve(base,'worker/schema.sql'),'utf8');
+const pickupTestSchema=await readFile(resolve(base,'worker/migrations/20261029_pickup_test_classification.sql'),'utf8');
 const rateSchema='CREATE TABLE IF NOT EXISTS request_rate_limits(rate_key TEXT PRIMARY KEY,window_start INTEGER NOT NULL,request_count INTEGER NOT NULL DEFAULT 0)';
 const now=Date.UTC(2026,11,24,19,45,30);Date.now=()=>now;const minute=Math.floor(now/60000);
 const hash=s=>createHash('sha256').update(s).digest('hex');
 let externalCalls=0;globalThis.fetch=async()=>{externalCalls++;throw Error('Unexpected external network call in synthetic rate-limit audit')};
 class D1 {
- constructor(){this.sql=new DatabaseSync(':memory:');this.sql.exec(schema);this.sql.exec(rateSchema);this.counts={rateAttempts:0,rateAdmitted:0,rateSelects:0,usageInserts:0,keyLastUsed:0};
+ constructor(){this.sql=new DatabaseSync(':memory:');this.sql.exec(schema);this.sql.exec(pickupTestSchema);this.sql.exec(rateSchema);this.counts={rateAttempts:0,rateAdmitted:0,rateSelects:0,usageInserts:0,keyLastUsed:0};
  const cols=['pss_reference','master_awb','lr_number','box_awbs_json','provider_booking_id','provider_pickup_id','provider_account_id','dimensions_json','weight_override_kg','weight_source','weight_updated_at'];const have=new Set(this.sql.prepare('PRAGMA table_info(shipments)').all().map(x=>x.name));for(const col of cols)if(!have.has(col))this.sql.exec('ALTER TABLE shipments ADD COLUMN '+col+' TEXT');
  const pc=new Set(this.sql.prepare('PRAGMA table_info(pickup_requests)').all().map(x=>x.name));for(const col of ['provider_reference','status','requested_date','requested_time_slot'])if(!pc.has(col))this.sql.exec('ALTER TABLE pickup_requests ADD COLUMN '+col+' TEXT');
  this.sql.exec('CREATE TABLE IF NOT EXISTS pricing_provider_costs(shipment_id TEXT,provider_status TEXT)');

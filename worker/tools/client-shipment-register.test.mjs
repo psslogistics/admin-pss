@@ -11,11 +11,12 @@ const adapters = `
 authenticate = async (req) => ({
   kind: req.headers.get("x-test-kind") || "user", userId: "fixture-user", clientId: "a", clientIds: new Set(["a"]),
   system: false, audience: req.headers.get("x-test-audience") || "client",
-  roles: new Set(["client"]), permissions: new Set(["shipments.read"]), scopes: new Set(["shipments.read"]),
+  roles: new Set([req.headers.get("x-test-audience") === "employee" ? "employee" : "client"]), permissions: new Set(["shipments.read"]), scopes: new Set(["shipments.read"]),
 });
 ensureShipmentInvoiceReferenceSchema = async () => {};
 ensureWalletShipmentLinkSchema = async () => {};
 rateLimited = async () => false;
+safeProviderRequest = async (env,provider,operation,payload,_id,clientId) => env.syntheticProvider(provider,operation,payload,clientId);
 `;
 const bundle = await build({stdin:{contents:source+adapters,resolveDir:fileURLToPath(new URL(".",entry)),loader:"ts"},bundle:true,write:false,format:"esm",platform:"node"});
 const {default:worker} = await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
@@ -84,7 +85,7 @@ test("Client shipment detail exposes only the immutable, tenant-scoped known pay
   const sql = new DatabaseSync(":memory:");
   try {
     sql.exec(`CREATE TABLE shipments(id PRIMARY KEY, client_id, pss_reference, order_id, invoice_reference, tracking_number, lr_number, master_awb, box_awbs_json, provider_reference, provider_booking_id, provider_pickup_id, provider_sync_status, status, provider, provider_account_id, description, origin, destination, origin_address_json, destination_address_json, consignee, declared_value, total_weight_kg, weight_override_kg, weight_source, weight_updated_at, pieces, edd, delivered_at, created_at, updated_at, dimensions_json, provider_booking_payload_json, is_test);
-      CREATE TABLE pickup_requests(shipment_id,provider_reference,status,requested_date,requested_time_slot,created_at);
+      CREATE TABLE pickup_requests(id PRIMARY KEY,shipment_id,client_id,provider_reference,status,requested_date,requested_time_slot,is_test,created_at);
       CREATE TABLE pricing_provider_costs(shipment_id,provider_status);
       CREATE TABLE pricing_shipment_snapshots(shipment_id UNIQUE,client_id,original_client_breakdown_json,client_breakdown_json);
       CREATE TABLE api_key_usage(id,api_key_id,client_id,endpoint,method,status_code,bytes_in,bytes_out,request_id);`);
@@ -92,12 +93,32 @@ test("Client shipment detail exposes only the immutable, tenant-scoped known pay
     const snapshot=sql.prepare("INSERT INTO pricing_shipment_snapshots VALUES(?,?,?,?)");
     const cases=[['prepaid','a',0,'{"client_payment_mode":"prepaid","private":"never expose"}','prepaid'],['cod','a',0,'{"client_payment_mode":" COD "}','cod'],['topay','a',0,'{"client_payment_mode":"To-pay"}','to_pay'],['unknown','a',0,'{"client_payment_mode":"other"}',undefined],['blank','a',0,'{"client_payment_mode":""}',undefined],['malformed','a',0,'malformed',undefined],['missing','a',0,null,undefined],['mismatch','a',0,'{"client_payment_mode":"cod"}',undefined],['foreign','b',0,'{"client_payment_mode":"cod"}',undefined],['hidden','a',1,'{"client_payment_mode":"cod"}',undefined]];
     for(const [id,client,hidden,raw] of cases){ship.run(id,client,'REF-'+id,hidden,'{"payment_mode":"cod","secret":"retry payload"}');if(raw!==null)snapshot.run(id,id==='mismatch'?'b':client,raw,'{"client_payment_mode":"prepaid"}');}
+    sql.exec(`UPDATE shipments SET provider_booking_id='fixture-job',provider_account_id='fixture-account' WHERE id='cod';
+      INSERT INTO pickup_requests VALUES ('own','cod','a','PUR-own','requested','2026-12-25','09:00',0,'2026-12-25'),
+      ('foreign','cod','b','PUR-foreign','foreign-status','foreign-date','foreign-slot',0,'2026-12-26'),
+      ('qa','cod','a','PUR-qa','qa-status','qa-date','qa-slot',1,'2026-12-27'),
+      ('foreign-only','unknown','b','PUR-other','foreign-status','foreign-date','foreign-slot',0,'2026-12-25'),
+      ('qa-own','hidden','a','PUR-test-own','requested','2026-12-25','09:00',1,'2026-12-25'),
+      ('qa-other','hidden','b','PUR-test-other','qa-other','qa-other','qa-other',1,'2026-12-26'),
+      ('qa-wrong-class','hidden','a','PUR-wrong-class','wrong-class','wrong-class','wrong-class',0,'2026-12-27');`);
+    const calls=[];
+    const syntheticProvider=async(provider,operation,payload,clientId)=>{calls.push({provider,operation,payload,clientId});return {enabled:true,status:'accepted'};};
     const prep=(query,args=[])=>({bind:(...params)=>prep(query,params),all:()=>({results:sql.prepare(query).all(...args)}),first:()=>sql.prepare(query).get(...args),run:()=>sql.prepare(query).run(...args)});
-    async function detail(id,audience='client',kind='user'){
-      const resp=await worker.fetch(new Request('https://fixture.test/v1/shipments/'+id,{headers:{'x-test-audience':audience,'x-test-kind':kind}}),{DB:{prepare:prep},ENVIRONMENT:'staging'},{waitUntil(){}});
+    async function detail(id,audience='client',kind='user',refresh=false){
+      const resp=await worker.fetch(new Request('https://fixture.test/v1/shipments/'+id+(refresh?'?refresh_provider=1':''),{headers:{'x-test-audience':audience,'x-test-kind':kind}}),{DB:{prepare:prep},ENVIRONMENT:'staging',syntheticProvider},{waitUntil(){}});
       return {status:resp.status,body:await resp.json()};
     }
     for(const [id,,, ,expected] of cases){const res=await detail(id);if(id==='foreign'||id==='hidden'){assert.equal(res.status,404,id);continue;}assert.equal(res.status,200,JSON.stringify(res.body));assert.equal(res.body.data.payment_mode,expected,id);assert.ok(!Object.hasOwn(res.body.data,'product_type'));assert.ok(!Object.hasOwn(res.body.data,'service_type'));assert.doesNotMatch(JSON.stringify(res.body),/never expose|retry payload|original_client_breakdown_json|provider_booking_payload_json/);}
-    for(const [audience,kind] of [['employee','user'],['client','api_key']]){const res=await detail('cod',audience,kind);assert.equal(res.status,200,JSON.stringify(res.body));assert.ok(!Object.hasOwn(res.body.data,'payment_mode'));}
+    for(const [audience,kind] of [['employee','user'],['client','api']]){const res=await detail('cod',audience,kind);assert.equal(res.status,200,JSON.stringify(res.body));assert.ok(!Object.hasOwn(res.body.data,'payment_mode'));}
+    for(const [audience,kind] of [['client','user'],['employee','user'],['client','api']]) for(const refresh of [false,true]) {
+      const res=await detail('cod',audience,kind,refresh);assert.equal(res.status,200,JSON.stringify(res.body));
+      assert.deepEqual([res.body.data.pickup_reference,res.body.data.pickup_status,res.body.data.pickup_scheduled_date,res.body.data.pickup_time_slot],['PUR-own','requested','2026-12-25','09:00']);
+      assert.doesNotMatch(JSON.stringify(res.body),/PUR-foreign|PUR-qa|foreign-status|qa-status/);
+    }
+    assert.equal(calls.length,3,'synthetic provider refresh reached all three actor branches');
+    assert.ok(calls.every(c=>c.provider==='delhivery'&&c.operation==='shipment_status'&&c.clientId==='a'&&c.payload.shipment_id==='cod'&&c.payload.provider_account_id==='fixture-account'));
+    const foreignOnly=await detail('unknown');assert.deepEqual([foreignOnly.body.data.pickup_reference,foreignOnly.body.data.pickup_status,foreignOnly.body.data.pickup_scheduled_date,foreignOnly.body.data.pickup_time_slot],[null,null,null,null]);
+    const staffQa=await detail('hidden','employee','user');assert.equal(staffQa.status,200);assert.equal(staffQa.body.data.pickup_reference,'PUR-test-own');assert.equal(staffQa.body.data.pickup_status,'requested');
+    assert.equal((await detail('hidden','client','api')).status,404);
   }finally{sql.close();}
 });

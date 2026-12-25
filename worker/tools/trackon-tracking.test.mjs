@@ -74,6 +74,7 @@ class D1 {
 async function fixture(t){
  const db=new D1();t.after(()=>db.sql.close());
  db.sql.exec(await readFile(new URL("schema.sql",root),"utf8"));
+ db.sql.exec(await readFile(new URL("migrations/20261029_pickup_test_classification.sql",root),"utf8"));
  db.sql.exec(await readFile(new URL("migrations/20260917_production_contract.sql",root),"utf8"));
  db.sql.exec(await readFile(new URL("migrations/20260919_provider_accounts.sql",root),"utf8"));
  db.sql.exec(await readFile(new URL("migrations/20260924_trackon_provider.sql",root),"utf8"));
