@@ -9,9 +9,9 @@ const entry = new URL("../src/index.ts", import.meta.url);
 const source = await readFile(entry, "utf8");
 const adapters = `
 authenticate = async (req) => ({
-  kind: "user", userId: "fixture-user", clientId: "a", clientIds: new Set(["a"]),
+  kind: req.headers.get("x-test-kind") || "user", userId: "fixture-user", clientId: "a", clientIds: new Set(["a"]),
   system: false, audience: req.headers.get("x-test-audience") || "client",
-  roles: new Set(["client"]), permissions: new Set(["shipments.read"]), scopes: new Set(),
+  roles: new Set(["client"]), permissions: new Set(["shipments.read"]), scopes: new Set(["shipments.read"]),
 });
 ensureShipmentInvoiceReferenceSchema = async () => {};
 ensureWalletShipmentLinkSchema = async () => {};
@@ -77,4 +77,27 @@ test("Client register searches older pages and literal references without leavin
   assert.equal(filteredEmpty.status,200,JSON.stringify(filteredEmpty.body));assert.equal(filteredEmpty.body.pagination.total,0);
   assert.equal((await get({view:"client_register"},"employee")).status,403);
   sql.close();
+});
+
+// Exercise the actual shipment detail HTTP handler, not an isolated parser.
+test("Client shipment detail exposes only the immutable, tenant-scoped known payment mode; legacy API and staff unchanged", async () => {
+  const sql = new DatabaseSync(":memory:");
+  try {
+    sql.exec(`CREATE TABLE shipments(id PRIMARY KEY, client_id, pss_reference, order_id, invoice_reference, tracking_number, lr_number, master_awb, box_awbs_json, provider_reference, provider_booking_id, provider_pickup_id, provider_sync_status, status, provider, provider_account_id, description, origin, destination, origin_address_json, destination_address_json, consignee, declared_value, total_weight_kg, weight_override_kg, weight_source, weight_updated_at, pieces, edd, delivered_at, created_at, updated_at, dimensions_json, provider_booking_payload_json, is_test);
+      CREATE TABLE pickup_requests(shipment_id,provider_reference,status,requested_date,requested_time_slot,created_at);
+      CREATE TABLE pricing_provider_costs(shipment_id,provider_status);
+      CREATE TABLE pricing_shipment_snapshots(shipment_id UNIQUE,client_id,original_client_breakdown_json,client_breakdown_json);
+      CREATE TABLE api_key_usage(id,api_key_id,client_id,endpoint,method,status_code,bytes_in,bytes_out,request_id);`);
+    const ship=sql.prepare("INSERT INTO shipments(id,client_id,pss_reference,provider,status,is_test,provider_booking_payload_json) VALUES(?,?,?,'delhivery','booked',?,?)");
+    const snapshot=sql.prepare("INSERT INTO pricing_shipment_snapshots VALUES(?,?,?,?)");
+    const cases=[['prepaid','a',0,'{"client_payment_mode":"prepaid","private":"never expose"}','prepaid'],['cod','a',0,'{"client_payment_mode":" COD "}','cod'],['topay','a',0,'{"client_payment_mode":"To-pay"}','to_pay'],['unknown','a',0,'{"client_payment_mode":"other"}',undefined],['blank','a',0,'{"client_payment_mode":""}',undefined],['malformed','a',0,'malformed',undefined],['missing','a',0,null,undefined],['mismatch','a',0,'{"client_payment_mode":"cod"}',undefined],['foreign','b',0,'{"client_payment_mode":"cod"}',undefined],['hidden','a',1,'{"client_payment_mode":"cod"}',undefined]];
+    for(const [id,client,hidden,raw] of cases){ship.run(id,client,'REF-'+id,hidden,'{"payment_mode":"cod","secret":"retry payload"}');if(raw!==null)snapshot.run(id,id==='mismatch'?'b':client,raw,'{"client_payment_mode":"prepaid"}');}
+    const prep=(query,args=[])=>({bind:(...params)=>prep(query,params),all:()=>({results:sql.prepare(query).all(...args)}),first:()=>sql.prepare(query).get(...args),run:()=>sql.prepare(query).run(...args)});
+    async function detail(id,audience='client',kind='user'){
+      const resp=await worker.fetch(new Request('https://fixture.test/v1/shipments/'+id,{headers:{'x-test-audience':audience,'x-test-kind':kind}}),{DB:{prepare:prep},ENVIRONMENT:'staging'},{waitUntil(){}});
+      return {status:resp.status,body:await resp.json()};
+    }
+    for(const [id,,, ,expected] of cases){const res=await detail(id);if(id==='foreign'||id==='hidden'){assert.equal(res.status,404,id);continue;}assert.equal(res.status,200,JSON.stringify(res.body));assert.equal(res.body.data.payment_mode,expected,id);assert.ok(!Object.hasOwn(res.body.data,'product_type'));assert.ok(!Object.hasOwn(res.body.data,'service_type'));assert.doesNotMatch(JSON.stringify(res.body),/never expose|retry payload|original_client_breakdown_json|provider_booking_payload_json/);}
+    for(const [audience,kind] of [['employee','user'],['client','api_key']]){const res=await detail('cod',audience,kind);assert.equal(res.status,200,JSON.stringify(res.body));assert.ok(!Object.hasOwn(res.body.data,'payment_mode'));}
+  }finally{sql.close();}
 });

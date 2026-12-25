@@ -7568,7 +7568,18 @@ const worker = {
         const clientName = auth.accessToken
           ? (await supabaseGet<{ id: string; legal_name: string }>(env, `client_accounts?id=eq.${encodeURIComponent(shipment.client_id)}&select=id,legal_name`, auth.accessToken))[0]?.legal_name
           : undefined;
-        return json({ ok: true, data: { ...shipment, client_name: clientName ?? shipment.client_id } }, 200, headers);
+        // Only the immutable booking snapshot is evidence of the original
+        // customer payment selection. Queued provider payloads are transient,
+        // and a missing historical selection must not be guessed from charges.
+        // Preserve the existing API-key and staff detail response contracts.
+        const payment = auth.kind === "user" && auth.audience === "client"
+          ? await env.DB.prepare(`SELECT CASE lower(trim(json_extract(CASE WHEN json_valid(original_client_breakdown_json) THEN original_client_breakdown_json END, '$.client_payment_mode')))
+              WHEN 'prepaid' THEN 'prepaid' WHEN 'cod' THEN 'cod' WHEN 'to_pay' THEN 'to_pay'
+              WHEN 'to pay' THEN 'to_pay' WHEN 'to-pay' THEN 'to_pay' WHEN 'topay' THEN 'to_pay' END AS payment_mode
+              FROM pricing_shipment_snapshots WHERE shipment_id = ? AND client_id = ? LIMIT 1`)
+            .bind(String(shipment.id), shipment.client_id).first<{ payment_mode: string | null }>()
+          : null;
+        return json({ ok: true, data: { ...shipment, client_name: clientName ?? shipment.client_id, ...(payment?.payment_mode ? { payment_mode: payment.payment_mode } : {}) } }, 200, headers);
       }
 
       if (route === "/pickup-slots" && request.method === "GET") {
