@@ -9,7 +9,7 @@ import { createTicketSubmission } from "@/lib/ticket-submission";
 import { createClient } from "@/lib/supabase/client";
 import { isAdminPermission, type PermissionKey } from "@/lib/admin-permissions";
 import { initialSettings, type AssignedClient, type DemoEmployee, type DemoNotification, type DemoShipment, type DemoTicket, type EmployeeActivity, type EmployeeSettings, type EmployeeTask, type TaskPriority, type TaskStatus, type TicketStatus } from "@/lib/employee-data";
-import { getPssErrorDetails, pssApi } from "@/lib/pss-api";
+import { bindPssWorkspaceActor, getPssErrorDetails, pssApi } from "@/lib/pss-api";
 
 type EmployeeState = { employeeId: string; profile: DemoEmployee; tasks: EmployeeTask[]; tickets: DemoTicket[]; notifications: DemoNotification[]; activity: EmployeeActivity[]; settings: EmployeeSettings; shipments: DemoShipment[] };
 type InitialIdentity = { id: string; name: string; email: string; employeeId: string; workspace: string; role: string; assignedClientIds?: string[]; assignedClients?: AssignedClient[] };
@@ -44,6 +44,7 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
   const hydrated = loadedCollections === loadKey;
   const [bootstrapError, setBootstrapError] = useState("");
   const [ticketMessagesError, setTicketMessagesError] = useState("");
+  useEffect(() => { bindPssWorkspaceActor(initialIdentity?.id ?? null); }, [initialIdentity?.id]);
   useEffect(() => {
     let cancelled = false;
     setLoadedCollections("");
@@ -66,7 +67,7 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
       // one authenticated D1 batch. Ticket messages are only needed after a
       // ticket is opened, so start them in parallel but do not hold the first
       // dashboard paint on the full message table.
-      let summaryLoadError = ""; const summaryPromise = pssApi<{ data: { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }>(`/v1/dashboard/summary?collections=${encodeURIComponent(summaryCollections.split(",").filter(item => !(fullTaskPage && item === "tasks") && !(fullSupportPage && item === "tickets")).join(","))}`, { cache: fullSupportPage ? "no-store" : undefined }).catch((error) => { summaryLoadError = getPssErrorDetails(error, "The Admin dashboard summary is temporarily unavailable.").message; return { data: {} as { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }; });
+      let summaryLoadError = ""; const summaryPromise = pssApi<{ data: { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }>(`/v1/dashboard/summary?collections=${encodeURIComponent(summaryCollections.split(",").filter(item => !(fullTaskPage && item === "tasks") && !(fullSupportPage && item === "tickets")).join(","))}`, { cache: "no-store", expectedUserId: user.id }).catch((error) => { summaryLoadError = getPssErrorDetails(error, "The Admin dashboard summary is temporarily unavailable.").message; return { data: {} as { tickets?: Array<Record<string, unknown>>; notifications?: Array<Record<string, unknown>>; shipments?: Array<Record<string, unknown>>; tasks?: Array<Record<string, unknown>>; activity?: Array<Record<string, unknown>>; preferences?: { email_notifications?: number | boolean; task_reminders?: number | boolean; compact_layout?: number | boolean } | null; permissions?: string[] } }; });
       const [{ data: profile }, { data: employee }, { data: userRoles }, { data: assignments }, { data: catalogue }] = await Promise.all([
         supabase.from("profiles").select("id,email,display_name,phone,company_name").eq("id", user.id).maybeSingle(),
         supabase.from("employee_profiles").select("employee_code,workspace_slug,employment_status").eq("user_id", user.id).maybeSingle(),

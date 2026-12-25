@@ -14,5 +14,5 @@ export default async function DashboardLayout({ children }: { children: React.Re
     assignedClientIds: actor.assignedClientIds,
     assignedClients: actor.assignedClients,
   };
-  return <EmployeeProvider initialIdentity={initialIdentity} initialPermissions={actor.permissions}><EmployeeShell>{children}</EmployeeShell></EmployeeProvider>;
+  return <EmployeeProvider key={actor.userId} initialIdentity={initialIdentity} initialPermissions={actor.permissions}><EmployeeShell>{children}</EmployeeShell></EmployeeProvider>;
 }
