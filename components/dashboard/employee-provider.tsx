@@ -7,6 +7,7 @@ import { fetchEmployeeTaskPages, fetchEmployeeTicketPages, fetchEmployeeTicketMe
 import { createNotificationReadRequests } from "@/lib/employee-notifications";
 import { createTicketSubmission } from "@/lib/ticket-submission";
 import { createClient } from "@/lib/supabase/client";
+import { verifiedEmployeeProfileWrite } from "@/lib/employee-profile-write";
 import { isAdminPermission, type PermissionKey } from "@/lib/admin-permissions";
 import { initialSettings, type AssignedClient, type DemoEmployee, type DemoNotification, type DemoShipment, type DemoTicket, type EmployeeActivity, type EmployeeSettings, type EmployeeTask, type TaskPriority, type TaskStatus, type TicketStatus } from "@/lib/employee-data";
 import { bindPssWorkspaceActor, getPssErrorDetails, pssApi } from "@/lib/pss-api";
@@ -232,17 +233,23 @@ export function EmployeeProvider({ children, initialIdentity, initialPermissions
     }
   }, [commit, state.settings]);
   const updateProfile = useCallback(async (patch: Partial<Pick<DemoEmployee, "name" | "phone">>) => {
+    const expectedId = state.profile.id;
+    if (!state.profile.permissions.includes("admin.profile.edit")) return { error: "You do not have permission to edit this profile." };
     const supabase = createClient();
-    const { data: auth } = await supabase.auth.getUser();
-    if (!auth.user) return { error: "Your session has expired. Please sign in again." };
-    const update: { display_name?: string; phone?: string } = {};
-    if (patch.name !== undefined) update.display_name = patch.name.trim();
-    if (patch.phone !== undefined) update.phone = patch.phone.trim();
-    const { error } = await supabase.from("profiles").update(update).eq("id", auth.user.id);
-    if (error) return { error: "Your profile could not be saved. Please try again." };
-    commit((current) => ({ ...current, profile: { ...current.profile, ...patch, initials: initials(patch.name ?? current.profile.name) } }));
-    return {};
-  }, [commit]);
+    try {
+      const { data: auth, error: authError } = await supabase.auth.getUser();
+      if (authError || !auth.user || auth.user.id !== expectedId) return { error: "Your account changed. Reopen your workspace before editing your profile." };
+      const update: { display_name?: string; phone?: string } = {};
+      if (patch.name !== undefined) update.display_name = patch.name.trim();
+      if (patch.phone !== undefined) update.phone = patch.phone.trim();
+      // RLS may silently reject UPDATE with zero returned rows. A successful
+      // HTTP status alone cannot prove the exact authenticated row was saved.
+      const { data, error } = await supabase.from("profiles").update(update).eq("id", expectedId).select("id,display_name,phone").maybeSingle();
+      if (error || !verifiedEmployeeProfileWrite(expectedId, update, data)) return { error: "The profile update could not be confirmed. Refresh your profile before retrying." };
+      commit(current => current.profile.id !== expectedId ? current : ({ ...current, profile: { ...current.profile, ...(update.display_name!==undefined?{name:update.display_name,initials:initials(update.display_name)}:{}), ...(update.phone!==undefined?{phone:update.phone}:{}) } }));
+      return {};
+    } catch { return { error: "The profile update could not be confirmed. Refresh your profile before retrying." }; }
+  }, [commit, state.profile.id, state.profile.permissions]);
   const value = useMemo<EmployeeContextValue>(() => ({ ...state, hydrated, taskCoverage, ticketCoverage, bootstrapError, ticketMessagesError, employees: [], clients, can: (permission) => state.profile.permissions.includes(permission), loadTicketMessages, saveTask, updateTask, saveTicket, updateTicket, replyToTicket, markNotificationRead, addActivity, updateSettings, updateProfile, getVisibleClients: () => clients, getVisibleTickets: () => state.tickets.filter((ticket) => state.profile.assignedClientIds.includes(ticket.clientId)) }), [state, hydrated, taskCoverage, ticketCoverage, bootstrapError, ticketMessagesError, clients, loadTicketMessages, saveTask, updateTask, saveTicket, updateTicket, replyToTicket, markNotificationRead, addActivity, updateSettings, updateProfile]);
   return <EmployeeContext.Provider value={value}>{children}</EmployeeContext.Provider>;
 }

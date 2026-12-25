@@ -83,6 +83,9 @@ try{
   await until(()=>body().includes("Loading production shipments"));
   assert.equal(document.activeElement,shipmentSearch);assert.ok(!body().includes("PSS-FIXTURE-00"));
   await until(()=>body().includes("Showing 1–1 of 1 matching records"));
+  button("Reset filters").click();await until(()=>body().includes("Showing 1–50 of 51 matching records"));assert.equal(shipmentSearch.value,"");assert.match(body(),/No records were changed/);assert.ok(button("Undo"));
+  button("Undo").click();await until(()=>body().includes("Showing 1–1 of 1 matching records"));assert.equal(shipmentSearch.value,"PSS-FIXTURE-50");assert.ok(!button("Undo"));
+  button("Reset filters").click();await until(()=>body().includes("Showing 1–50 of 51 matching records"));setInput(shipmentSearch,"PSS-FIXTURE-49");await until(()=>body().includes("Showing 1–1 of 1 matching records"));assert.ok(!button("Undo"));
   setInput(shipmentSearch,"foreign");await until(()=>body().includes("unconfirmed client scope"));
   assert.ok(!body().includes("No assigned shipments match this search."));assert.equal(button("Retry").disabled,false);
   console.log("Actual Employee tracking/shipment components passed: 50/1 pagination; single debounced search; focus survives data loading; no stale/false-empty rows; foreign tenant response rejected; retry; truthful clipboard failure; confirmed detail retained.");

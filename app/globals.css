@@ -292,3 +292,7 @@ main [role="alert"] button { min-height: 2.75rem; }
     scroll-behavior: auto !important;
   }
 }
+
+/* Native controls match the pre-paint employee theme, including input/select. */
+:root { color-scheme: light; }
+:root.dark { color-scheme: dark; }
