@@ -244,11 +244,29 @@ try {
   });
   await first.bucket.put(key, bytes, { httpMetadata: { contentType: "text/plain" }, customMetadata: { classification: "synthetic" } });
   await verifyDocument(source);
-  const mixed = await Promise.all(Array.from({length:36},(_,i)=>get(source, "/v1/documents/"+doc,tokens[i%3][2])));
+  // Launch all 36 calls at once, but consume each response in its own task
+  // rather than holding a batch of open Undici/Miniflare streams and reading
+  // them one by one after the last response arrives. This keeps the exact
+  // concurrent workload and validates all private/denied response bytes.
+  const mixed = await Promise.all(Array.from({length:36},async(_,i)=>{
+    const response=await get(source, "/v1/documents/"+doc,tokens[i%3][2]);
+    return {status:response.status,body:Buffer.from(await response.arrayBuffer())};
+  }));
   const statuses = mixed.map(r=>r.status);
   assert.deepEqual(statuses,Array.from({length:36},(_,i)=>[200,404,403][i%3]));
-  for (let i=0;i<mixed.length;i++) if(i%3===0) assert.equal(digest(Buffer.from(await mixed[i].arrayBuffer())),digest(bytes));
-  console.log("36 concurrent mixed-tenant private document reads passed: exact content for owner; foreign and unscoped denied.");
+  for (let i=0;i<mixed.length;i++) {
+    if(i%3===0) assert.equal(digest(mixed[i].body),digest(bytes));
+    else {
+      assert.equal(mixed[i].body.includes(bytes),false,"denial must not contain private document bytes");
+      assert.notEqual(digest(mixed[i].body),digest(bytes));
+    }
+  }
+  // Basic delayed-read behavior must still work for one owner response.
+  const delayedOwner=await get(source, "/v1/documents/"+doc,tokens[0][2]);
+  assert.equal(delayedOwner.status,200);
+  await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(digest(Buffer.from(await delayedOwner.arrayBuffer())),digest(bytes));
+  console.log("36 concurrent mixed-tenant private document reads, drained denials and delayed owner read passed: exact content for owner; foreign and unscoped denied.");
   const metadata = await first.db.prepare("SELECT * FROM shipment_documents WHERE id = ?").bind(doc).first();
   const object = await first.bucket.get(metadata.object_key);
   assert.ok(object);
