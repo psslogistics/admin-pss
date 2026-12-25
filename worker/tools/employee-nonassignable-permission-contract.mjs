@@ -8,13 +8,15 @@ const [masterCatalogue, rolesApi, overrideApi, rolesPage, employeeDetail] = awai
   readFile(new URL("../../../master-pss/app/(admin)/roles-permissions/page.tsx", import.meta.url), "utf8"),
   readFile(new URL("../../../master-pss/components/admin/employee-detail.tsx", import.meta.url), "utf8"),
 ]);
-const source = `${masterCatalogue}\n${rolesApi}\n${overrideApi}\n${rolesPage}\n${employeeDetail}`;
 const checks = [
-  ["catalogue contains non-assignable permissions", /, false, 'employee'/],
-  ["role API filters employee assignment", /eq\("assignable_to_employee", true\)/],
-  ["override API filters employee assignment", /not an assignable Admin permission/],
-  ["role UI disables non-assignable permissions", /!assignable/],
-  ["employee UI disables non-assignable permissions", /disabled=\{!assignable\}/],
+  ["catalogue contains non-assignable permissions", masterCatalogue, /, false, 'employee'/],
+  ["role API filters employee assignment", rolesApi, /eq\("assignable_to_employee", true\)/],
+  ["override API filters employee assignment", overrideApi, /not an assignable Admin permission/],
+  // The added pending/error protection is stricter than the old exact
+  // !assignable-only expression. Check the actual respective UI, not a
+  // concatenated source that lets another file satisfy the assertion.
+  ["role UI disables non-assignable permissions and pending writes", rolesPage, /disabled=\{systemRole\(selected\)\s*\|\|\s*!assignable\s*\|\|\s*accessWritePending\s*\|\|\s*Boolean\(rolesLoadError\)\}/],
+  ["employee UI disables non-assignable permissions and pending writes", employeeDetail, /disabled=\{!assignable\s*\|\|\s*pending\}/],
 ];
-for (const [label, pattern] of checks) assert.match(source, pattern, label);
+for (const [label, source, pattern] of checks) assert.match(source, pattern, label);
 console.log(`Employee non-assignable permission contract passed (${checks.length} checks).`);
