@@ -6394,7 +6394,7 @@ const worker = {
         const bookingJson = "CASE WHEN json_valid(s.provider_booking_payload_json) THEN s.provider_booking_payload_json END";
         const bookingReference = (field: string) => `json_extract(${bookingJson}, '$.${field}')`;
         const clientInvoice = `COALESCE(NULLIF(s.invoice_reference, ''), NULLIF(${bookingReference("invoice_reference")}, ''), NULLIF(${bookingReference("invoice_number")}, ''), NULLIF(${bookingReference("order_id")}, ''), NULLIF(s.order_id, ''))`;
-        const pickupScope = "pr.shipment_id = s.id AND pr.client_id = s.client_id AND COALESCE(pr.is_test, 0) = 0";
+        const pickupScope = "pr.client_id = s.client_id AND COALESCE(pr.is_test, 0) = 0 AND (pr.shipment_id = s.id OR EXISTS (SELECT 1 FROM pickup_request_shipments prs WHERE prs.pickup_id = pr.id AND prs.shipment_id = s.id AND prs.client_id = s.client_id))";
         const searchFields = ["s.id", "s.pss_reference", "s.tracking_number", "s.lr_number", "s.master_awb", "s.provider_reference", ...(shipmentView === "register" || clientRegister ? ["s.origin", "s.destination", "s.consignee", "s.invoice_reference", "s.order_id"] : []), ...(clientRegister ? ["s.provider", "s.box_awbs_json", "s.provider_booking_id", "s.provider_pickup_id", clientInvoice, clientAddressName("s.origin_address_json"), clientAddressName("s.destination_address_json")] : [])];
         const searchTerms = searchFields.map(field => clientRegister ? `instr(lower(COALESCE(${field}, '')), lower(?)) > 0` : `${field} LIKE ?`);
         const searchPickupIds = clientRegister ? [...auth.clientIds] : [];
@@ -6402,9 +6402,13 @@ const worker = {
           SELECT pr.client_id, pr.shipment_id FROM pickup_requests pr WHERE pr.client_id IN (${searchPickupIds.map(() => "?").join(",")})
             AND pr.shipment_id IS NOT NULL AND COALESCE(pr.is_test, 0) = 0
             AND instr(lower(COALESCE(pr.provider_reference,'')), lower(?)) > 0
+          UNION
+          SELECT prs.client_id, prs.shipment_id FROM pickup_request_shipments prs JOIN pickup_requests pr ON pr.id = prs.pickup_id AND pr.client_id = prs.client_id
+            WHERE pr.client_id IN (${searchPickupIds.map(() => "?").join(",")}) AND COALESCE(pr.is_test, 0) = 0
+            AND instr(lower(COALESCE(pr.provider_reference,'')), lower(?)) > 0
         )`);
         const searchFilter = searchTerm ? `(${searchTerms.join(" OR ")})` : "";
-        const searchBinds = searchTerm ? [...searchFields.map(() => clientRegister ? searchTerm : `%${searchTerm}%`), ...(searchPickupIds.length ? [...searchPickupIds, searchTerm] : [])] : [];
+        const searchBinds = searchTerm ? [...searchFields.map(() => clientRegister ? searchTerm : `%${searchTerm}%`), ...(searchPickupIds.length ? [...searchPickupIds, searchTerm, ...searchPickupIds, searchTerm] : [])] : [];
         const registerClientPredicate = registerClient ? "s.client_id = ?" : "";
         const filterBinds = [...searchBinds, ...(registerClient ? [registerClient] : [])];
         const registerSorts: Record<string, string> = { reference: "COALESCE(s.lr_number,s.master_awb,s.tracking_number,s.provider_reference,s.pss_reference)", booked: "s.created_at", origin: "s.origin", destination: "s.destination", pieces: "s.pieces", weight: "COALESCE(NULLIF(s.weight_override_kg,0),s.total_weight_kg)", eta: "s.edd", status: "s.status" };
@@ -7519,7 +7523,7 @@ const worker = {
         const shipmentGetVisibility = testDataVisibilityClause(auth);
         // A pickup row must belong to the shipment tenant and share its test-data classification.
         // Apply the same predicate before and after a provider refresh.
-        const detailPickupScope = "pr.shipment_id = shipments.id AND pr.client_id = shipments.client_id AND COALESCE(pr.is_test, 0) = COALESCE(shipments.is_test, 0)";
+        const detailPickupScope = "pr.client_id = shipments.client_id AND COALESCE(pr.is_test, 0) = COALESCE(shipments.is_test, 0) AND (pr.shipment_id = shipments.id OR EXISTS (SELECT 1 FROM pickup_request_shipments prs WHERE prs.pickup_id = pr.id AND prs.shipment_id = shipments.id AND prs.client_id = shipments.client_id))";
         // Shipment details belong to the authorized client's own record and are
         // needed by Tracking (addresses, consignee, and declared invoice value).
         // Keep provider account credentials/metadata behind the sensitive scope,

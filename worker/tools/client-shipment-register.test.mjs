@@ -26,6 +26,7 @@ test("Client register searches older pages and literal references without leavin
   sql.exec(`
     CREATE TABLE shipments(id PRIMARY KEY, client_id, pss_reference, order_id, invoice_reference, tracking_number, lr_number, master_awb, box_awbs_json, provider_reference, provider_booking_id, provider_pickup_id, provider_sync_status, status, provider, origin, destination, origin_address_json, destination_address_json, consignee, total_weight_kg, weight_override_kg, weight_source, weight_updated_at, pieces, edd, delivered_at, created_at, updated_at, dimensions_json, provider_booking_payload_json, is_test);
     CREATE TABLE pickup_requests(id PRIMARY KEY, shipment_id, client_id, provider_reference, is_test, created_at);
+    CREATE TABLE pickup_request_shipments(pickup_id,shipment_id,client_id,PRIMARY KEY(pickup_id,shipment_id));
     CREATE TABLE shipment_documents(id PRIMARY KEY, shipment_id, client_id, original_filename, created_at);
   `);
   const insert = sql.prepare("INSERT INTO shipments (id,client_id,pss_reference,order_id,invoice_reference,box_awbs_json,provider_booking_id,provider_pickup_id,status,origin,origin_address_json,destination_address_json,created_at,provider_booking_payload_json,is_test) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
@@ -40,6 +41,11 @@ test("Client register searches older pages and literal references without leavin
     const response = await worker.fetch(new Request("https://fixture.test/v1/shipments?"+new URLSearchParams(params),{headers:{"x-test-audience":audience}}),{DB:{prepare:prep},ENVIRONMENT:"staging"},{waitUntil(){}});
     return {status:response.status, body:await response.json()};
   }
+  sql.exec(`INSERT INTO pickup_requests VALUES ('group','item-01','a','GROUP-REF-unique',0,'2026-12-01'),('group-foreign','other','b','FOREIGN-GROUP',0,'2026-12-25'),('group-bad-link','item-02','a','BAD-LINK-GROUP',0,'2026-12-25'),('group-hidden','test','a','QA-GROUP',1,'2026-12-25');
+    INSERT INTO pickup_request_shipments VALUES ('group','item-01','a'),('group','item-03','a'),('group','test','a'),('group-foreign','item-03','a'),('group-bad-link','item-03','b'),('group-hidden','item-03','a');`);
+  const grouped=await get({view:"client_register",search:"GROUP-REF-unique"});assert.equal(grouped.status,200,JSON.stringify(grouped.body));assert.deepEqual(grouped.body.data.map(r=>r.id).sort(),['item-01','item-03']);assert.ok(grouped.body.data.every(r=>r.pickup_reference==='GROUP-REF-unique'));
+  for(const term of ['FOREIGN-GROUP','QA-GROUP'])assert.equal((await get({view:'client_register',search:term})).body.data.length,0);
+  const mismatchedLink=await get({view:'client_register',search:'BAD-LINK-GROUP'});assert.deepEqual(mismatchedLink.body.data.map(r=>r.id),['item-02']);
   const page=await get({view:"client_register",status:"booked"});
   assert.equal(page.status,200,JSON.stringify(page.body));
   assert.equal(page.body.data.length,50);
@@ -86,6 +92,7 @@ test("Client shipment detail exposes only the immutable, tenant-scoped known pay
   try {
     sql.exec(`CREATE TABLE shipments(id PRIMARY KEY, client_id, pss_reference, order_id, invoice_reference, tracking_number, lr_number, master_awb, box_awbs_json, provider_reference, provider_booking_id, provider_pickup_id, provider_sync_status, status, provider, provider_account_id, description, origin, destination, origin_address_json, destination_address_json, consignee, declared_value, total_weight_kg, weight_override_kg, weight_source, weight_updated_at, pieces, edd, delivered_at, created_at, updated_at, dimensions_json, provider_booking_payload_json, is_test);
       CREATE TABLE pickup_requests(id PRIMARY KEY,shipment_id,client_id,provider_reference,status,requested_date,requested_time_slot,is_test,created_at);
+      CREATE TABLE pickup_request_shipments(pickup_id,shipment_id,client_id,PRIMARY KEY(pickup_id,shipment_id));
       CREATE TABLE pricing_provider_costs(shipment_id,provider_status);
       CREATE TABLE pricing_shipment_snapshots(shipment_id UNIQUE,client_id,original_client_breakdown_json,client_breakdown_json);
       CREATE TABLE api_key_usage(id,api_key_id,client_id,endpoint,method,status_code,bytes_in,bytes_out,request_id);`);
@@ -93,7 +100,7 @@ test("Client shipment detail exposes only the immutable, tenant-scoped known pay
     const snapshot=sql.prepare("INSERT INTO pricing_shipment_snapshots VALUES(?,?,?,?)");
     const cases=[['prepaid','a',0,'{"client_payment_mode":"prepaid","private":"never expose"}','prepaid'],['cod','a',0,'{"client_payment_mode":" COD "}','cod'],['topay','a',0,'{"client_payment_mode":"To-pay"}','to_pay'],['unknown','a',0,'{"client_payment_mode":"other"}',undefined],['blank','a',0,'{"client_payment_mode":""}',undefined],['malformed','a',0,'malformed',undefined],['missing','a',0,null,undefined],['mismatch','a',0,'{"client_payment_mode":"cod"}',undefined],['foreign','b',0,'{"client_payment_mode":"cod"}',undefined],['hidden','a',1,'{"client_payment_mode":"cod"}',undefined]];
     for(const [id,client,hidden,raw] of cases){ship.run(id,client,'REF-'+id,hidden,'{"payment_mode":"cod","secret":"retry payload"}');if(raw!==null)snapshot.run(id,id==='mismatch'?'b':client,raw,'{"client_payment_mode":"prepaid"}');}
-    sql.exec(`UPDATE shipments SET provider_booking_id='fixture-job',provider_account_id='fixture-account' WHERE id='cod';
+    sql.exec(`UPDATE shipments SET provider_booking_id='fixture-job',provider_account_id='fixture-account' WHERE id IN ('cod','prepaid');
       INSERT INTO pickup_requests VALUES ('own','cod','a','PUR-own','requested','2026-12-25','09:00',0,'2026-12-25'),
       ('foreign','cod','b','PUR-foreign','foreign-status','foreign-date','foreign-slot',0,'2026-12-26'),
       ('qa','cod','a','PUR-qa','qa-status','qa-date','qa-slot',1,'2026-12-27'),
@@ -101,6 +108,11 @@ test("Client shipment detail exposes only the immutable, tenant-scoped known pay
       ('qa-own','hidden','a','PUR-test-own','requested','2026-12-25','09:00',1,'2026-12-25'),
       ('qa-other','hidden','b','PUR-test-other','qa-other','qa-other','qa-other',1,'2026-12-26'),
       ('qa-wrong-class','hidden','a','PUR-wrong-class','wrong-class','wrong-class','wrong-class',0,'2026-12-27');`);
+    sql.exec(`INSERT INTO pickup_requests VALUES ('group','cod','a','PUR-group-own','grouped','2026-12-25','10:00',0,'2026-12-24'),
+      ('group-foreign','foreign','b','PUR-group-foreign','foreign-status','foreign-date','foreign-slot',0,'2026-12-28'),
+      ('group-qa','hidden','a','PUR-group-qa','qa-status','qa-date','qa-slot',1,'2026-12-24 23:00'),
+      ('bad-link','blank','a','PUR-group-bad-link','bad-status','bad-date','bad-slot',0,'2026-12-28');
+      INSERT INTO pickup_request_shipments VALUES ('group','cod','a'),('group','prepaid','a'),('group-foreign','prepaid','a'),('group-qa','prepaid','a'),('bad-link','prepaid','b'),('group-foreign','unknown','a'),('group-qa','unknown','a'),('bad-link','unknown','b');`);
     const calls=[];
     const syntheticProvider=async(provider,operation,payload,clientId)=>{calls.push({provider,operation,payload,clientId});return {enabled:true,status:'accepted'};};
     const prep=(query,args=[])=>({bind:(...params)=>prep(query,params),all:()=>({results:sql.prepare(query).all(...args)}),first:()=>sql.prepare(query).get(...args),run:()=>sql.prepare(query).run(...args)});
@@ -115,8 +127,13 @@ test("Client shipment detail exposes only the immutable, tenant-scoped known pay
       assert.deepEqual([res.body.data.pickup_reference,res.body.data.pickup_status,res.body.data.pickup_scheduled_date,res.body.data.pickup_time_slot],['PUR-own','requested','2026-12-25','09:00']);
       assert.doesNotMatch(JSON.stringify(res.body),/PUR-foreign|PUR-qa|foreign-status|qa-status/);
     }
-    assert.equal(calls.length,3,'synthetic provider refresh reached all three actor branches');
-    assert.ok(calls.every(c=>c.provider==='delhivery'&&c.operation==='shipment_status'&&c.clientId==='a'&&c.payload.shipment_id==='cod'&&c.payload.provider_account_id==='fixture-account'));
+    for(const [audience,kind] of [['client','user'],['employee','user'],['client','api']]) for(const refresh of [false,true]) {
+      const res=await detail('prepaid',audience,kind,refresh);assert.equal(res.status,200,JSON.stringify(res.body));
+      assert.deepEqual([res.body.data.pickup_reference,res.body.data.pickup_status,res.body.data.pickup_scheduled_date,res.body.data.pickup_time_slot],['PUR-group-own','grouped','2026-12-25','10:00']);
+      assert.doesNotMatch(JSON.stringify(res.body),/PUR-group-foreign|PUR-group-qa|PUR-group-bad-link/);
+    }
+    assert.equal(calls.length,6,'synthetic provider refresh reached direct/grouped branches for all three actors');
+    assert.ok(calls.every(c=>c.provider==='delhivery'&&c.operation==='shipment_status'&&c.clientId==='a'&&['cod','prepaid'].includes(c.payload.shipment_id)&&c.payload.provider_account_id==='fixture-account'));
     const foreignOnly=await detail('unknown');assert.deepEqual([foreignOnly.body.data.pickup_reference,foreignOnly.body.data.pickup_status,foreignOnly.body.data.pickup_scheduled_date,foreignOnly.body.data.pickup_time_slot],[null,null,null,null]);
     const staffQa=await detail('hidden','employee','user');assert.equal(staffQa.status,200);assert.equal(staffQa.body.data.pickup_reference,'PUR-test-own');assert.equal(staffQa.body.data.pickup_status,'requested');
     assert.equal((await detail('hidden','client','api')).status,404);
