@@ -22,7 +22,7 @@ const fixture=()=>{
  // Schema plus production contract overlap historical migrations. Apply only
  // the missing typed shipment fields from their actual migration definitions.
  const columns=new Set(sql.prepare("PRAGMA table_info(shipments)").all().map(row=>row.name));
- for(const file of ["migrations/20260925_provider_account_client_policies.sql","migrations/20261012_explicit_provider_references.sql"]){for(const line of readFileSync(new URL(file,root),"utf8").split(/\r?\n/)){const match=line.match(/^ALTER TABLE shipments ADD COLUMN (\w+) TEXT;$/);if(match&&!columns.has(match[1])){sql.exec(line);columns.add(match[1]);}}}
+ for(const file of ["migrations/20260925_provider_account_client_policies.sql","migrations/20261012_explicit_provider_references.sql","migrations/20261001_public_shipment_references.sql"]){for(const line of readFileSync(new URL(file,root),"utf8").split(/\r?\n/)){const match=line.match(/^ALTER TABLE shipments ADD COLUMN (\w+) TEXT;$/);if(match&&!columns.has(match[1])){sql.exec(line);columns.add(match[1]);}}}
  const db={prepare(q){const bind=(...args)=>({bind,first:async()=>sql.prepare(q).get(...args)??null,all:async()=>({results:sql.prepare(q).all(...args)}),run:async()=>({success:true,meta:{changes:Number(sql.prepare(q).run(...args).changes)}})});return bind()},async batch(stmts){sql.exec("BEGIN");try{const values=await Promise.all(stmts.map(s=>s.run()));sql.exec("COMMIT");return values}catch(e){sql.exec("ROLLBACK");throw e;}}};
  sql.prepare("INSERT INTO delhivery_label_callback_tokens(token,shipment_id,client_id,label_size,expires_at) VALUES (?,?,?,?,datetime('now','+1 day'))").run(labelToken,"synthetic-missing-shipment",clientId,"A4");
  let puts=0,patches=0,authCalls=0;
@@ -138,4 +138,100 @@ test("actual authenticated JSON and password caps, legitimate preferences and pa
   const unauth=streamRequest("/v1/auth/password-change",chunksOver(4096),{infinite:true});assert.equal((await f.call(unauth.request)).status,401);assert.equal(unauth.pulls,0);
   const pass=streamRequest("/v1/auth/password-change",split(encoder.encode(JSON.stringify(passBody))),{headers:auth,length:1});const done=await f.call(pass.request);assert.equal(done.status,200,JSON.stringify(done));assert.equal(done.json.password_changed,true);assert.equal(f.puts,1);assert.equal(f.patches,1);
  }finally{f.close();}
+});
+test("webhook authentication: no blank/missing secret, Rivigo UUID-only or invalid HMAC downgrade",async()=>{
+ const f=fixture();try{
+   const raw=JSON.stringify({event_id:"synthetic-auth-event",AppUuid:"synthetic-public-uuid"});
+   const bytes=encoder.encode(raw), signed=(secret)=>createHmac("sha256",secret).update(bytes).digest("hex");
+   for (const route of ["delhivery","ekart","rivigo","delhivery/documents"]){
+     const provider=route.split("/")[0], key=provider.toUpperCase()+"_WEBHOOK_SECRET", original=f.env[key];
+     delete f.env[key];if(provider==="rivigo")f.env.RIVIGO_CREDENTIALS_JSON=JSON.stringify({appUuid:"synthetic-public-uuid",appSecret:"synthetic-app-secret"});
+     assert.equal((await f.call(streamRequest(path+route,[bytes],{headers:{"X-Webhook-Signature":signed(original)}}).request)).status,401,route);
+     f.env[key]=" ";assert.equal((await f.call(streamRequest(path+route,[bytes],{headers:{"X-Webhook-Signature":signed(" ")}}).request)).status,401,route);
+     f.env[key]=original;
+     assert.equal((await f.call(streamRequest(path+route,[bytes]).request)).status,401,route);
+   }
+   assert.equal((await f.call(streamRequest(path+"delhivery",[bytes],{headers:{"X-Delhivery-Webhook-Token":secrets.delhivery,"X-Webhook-Signature":"0".repeat(64)}}).request)).status,401);
+   assert.equal((await f.call(streamRequest(path+"rivigo",[bytes],{headers:{"X-Rivigo-Webhook-Token":secrets.rivigo,"X-Webhook-Signature":"0".repeat(64)}}).request)).status,401);
+   assert.equal((await f.call(streamRequest(path+"trackon",[bytes],{headers:{"X-Webhook-Signature":signed("synthetic")}}).request)).status,503);
+   assert.equal((await f.call(streamRequest(path+"delhivery/labels",[bytes]).request)).status,401);
+   assert.equal(f.count(),0);
+   assert.equal((await f.call(streamRequest(path+"rivigo",[bytes],{headers:{"X-Rivigo-Webhook-Token":secrets.rivigo}}).request)).status,202);
+   assert.equal(f.count(),1);
+ }finally{f.close()}
+});
+
+test("signed callbacks cannot update a different carrier or ambiguous tenant references; out-for-delivery is not delivered",async()=>{
+ const f=fixture();try{
+   const add=(id,tenant,provider,status,order,reference)=>f.sql.prepare("INSERT INTO shipments(id,client_id,provider,status,order_id,provider_reference) VALUES(?,?,?,?,?,?)").run(id,tenant,provider,status,order,reference);
+   add("own-d","tenant-a","delhivery","in_transit","local-order","local-ref");
+   add("own-e","tenant-b","ekart","in_transit","other-order","other-ref");
+   add("collision-a","tenant-a","delhivery","in_transit","shared-order","ref-a");
+   add("collision-b","tenant-b","delhivery","in_transit","shared-order","ref-b");
+   add("typed-only","tenant-b","delhivery","in_transit","typed-order","typed-ref");
+   f.sql.prepare("UPDATE shipments SET lr_number='shared-order' WHERE id='typed-only'").run();
+   const submit=(provider,body)=>{const bytes=encoder.encode(JSON.stringify(body));return f.call(streamRequest(path+provider,[bytes],{headers:{"X-Webhook-Signature":createHmac("sha256",secrets[provider]).update(bytes).digest("hex")}}).request)};
+   const wrong=await submit("delhivery",{shipment_id:"own-e",status:"out_for_delivery",event_id:"wrong-provider"});
+   assert.equal(wrong.status,202);assert.equal(wrong.json.matched,false);
+   const dup=await submit("delhivery",{shipment_id:"shared-order",status:"out_for_delivery",event_id:"dup-order"});
+   assert.equal(dup.status,202);assert.equal(dup.json.matched,false);
+   const valid=await submit("delhivery",{shipment_id:"own-d",status:"out_for_delivery",event_id:"valid-out"});
+   assert.equal(valid.status,202,JSON.stringify(valid));
+   assert.equal(f.sql.prepare("SELECT status FROM shipments WHERE id='own-d'").get().status,"out_for_delivery");
+   assert.equal(f.sql.prepare("SELECT delivered_at FROM shipments WHERE id='own-d'").get().delivered_at,null);
+   const repeat=await submit("delhivery",{shipment_id:"own-d",status:"out_for_delivery",event_id:"valid-out"});assert.equal(repeat.status,202);
+   assert.equal(f.sql.prepare("SELECT count(*) n FROM tracking_events WHERE shipment_id='own-d'").get().n,1);
+   const delivered=await submit("delhivery",{shipment_id:"own-d",status:"delivered",event_id:"valid-final"});
+   assert.equal(delivered.status,202);assert.ok(f.sql.prepare("SELECT delivered_at FROM shipments WHERE id='own-d'").get().delivered_at);
+   const wrongRivigo=await submit("rivigo",{Cnote:"own-e",EventName:"DELIVERED",ReferenceId:"wrong-rivigo"});assert.equal(wrongRivigo.json.matched,false);
+   add("own-r","tenant-c","rivigo","out_for_delivery","r-order","r-ref");
+   const validRivigo=await submit("rivigo",{Cnote:"own-r",EventName:"DELIVERED",ReferenceId:"valid-rivigo"});assert.equal(validRivigo.json.applied,true);
+   assert.equal(f.sql.prepare("SELECT status FROM shipments WHERE id='own-r'").get().status,"delivered");
+   for(const row of f.sql.prepare("SELECT id,status,provider FROM shipments WHERE id IN ('own-e','collision-a','collision-b','typed-only')").all()){assert.equal(row.status,"in_transit");assert.equal(row.provider,row.id==="own-e"?"ekart":"delhivery")}
+   assert.equal(f.sql.prepare("SELECT count(*) n FROM tracking_events WHERE shipment_id IN ('own-e','collision-a','collision-b','typed-only')").get().n,0);
+ }finally{f.close()}
+});
+
+test("label callback scope, hashed event-ID migration compatibility and safe document asset origin",async()=>{
+ const f=fixture();const oldFetch=globalThis.fetch;let network=0,puts=0;
+ try{
+   globalThis.fetch=async()=>{network++;throw Error("Unexpected synthetic provider network")};
+   f.env.FILES={put(){puts++;throw Error("Unexpected synthetic R2 write")}};
+   const add=f.sql.prepare("INSERT INTO shipments(id,client_id,provider,status,lr_number,provider_reference) VALUES(?,?,?,?,?,?)");
+   add.run("valid-label",clientId,"delhivery","booked","lr-safe","lr-safe");
+   add.run("wrong-label","another-client","delhivery","booked","lr-wrong","lr-wrong");
+   add.run("other-provider",clientId,"ekart","booked","lr-ekart","lr-ekart");
+   const tokenInsert=f.sql.prepare("INSERT INTO delhivery_label_callback_tokens(token,shipment_id,client_id,label_size,expires_at) VALUES(?,?,?,?,datetime('now','+1 day'))");
+   tokenInsert.run("fixture-valid-token","valid-label",clientId,"a4");
+   tokenInsert.run("fixture-wrong-token","wrong-label",clientId,"a4");
+   tokenInsert.run("fixture-other-token","other-provider",clientId,"a4");
+   const label=(token,body)=>f.call(streamRequest(path+"delhivery/labels?token="+token,[encoder.encode(JSON.stringify(body))]).request);
+   for(const [token,reference,size] of [["fixture-wrong-token","lr-wrong","a4"],["fixture-other-token","lr-ekart","a4"],["fixture-valid-token","not-own-ref","a4"],["fixture-valid-token","lr-safe","3x2"]]){
+     const r=await label(token,{lrn:reference,label_size:size,url:"https://delhivery.com/synthetic.pdf"});assert.equal(r.status,202,JSON.stringify(r));assert.equal(r.json.matched,false);assert.equal(r.json.saved,0);
+   }
+   const insecure=await label("fixture-valid-token",{lrn:"lr-safe",label_size:"a4",url:"http://delhivery.com/private.pdf"});assert.equal(insecure.status,202);
+   const {createHash}=await import("node:crypto");
+   const legacyBody={lrn:"lr-safe",job_id:"legacy-test"};
+   const raw=JSON.stringify(legacyBody),hash=createHash("sha256").update(raw).digest("hex").slice(0,16);
+   const legacyId="delhivery:label:fixture-valid-token:legacy-test:"+hash;
+   f.sql.prepare("INSERT INTO webhook_events(id,provider,event_id,event_type,payload,signature_valid,status) VALUES('legacy-fixture','delhivery',?,'label_generated',?,1,'processed')").run(legacyId,raw);
+   const before=f.count();const replay=await label("fixture-valid-token",legacyBody);assert.equal(replay.json.duplicate,true);assert.equal(f.count(),before);
+   const doc=async(body)=>{const bytes=encoder.encode(JSON.stringify(body));return f.call(streamRequest(path+"delhivery/documents",[bytes],{headers:{"X-Webhook-Signature":createHmac("sha256",secrets.delhivery).update(bytes).digest("hex")}}).request)};
+   assert.equal((await doc({shipment_id:"other-provider",document_url:"https://delhivery.com/private.pdf"})).json.document_stored,false);
+   assert.equal((await doc({shipment_id:"valid-label",document_url:"http://delhivery.com/private.pdf"})).json.document_stored,false);
+   for(const row of f.sql.prepare("SELECT event_id FROM webhook_events WHERE id != 'legacy-fixture' AND event_type='label_generated'").all()){assert.match(row.event_id,/^delhivery:label:sha256:[0-9a-f]{64}:/);assert.ok(!row.event_id.includes("fixture-valid-token"))}
+   assert.equal(network,0);assert.equal(puts,0);
+   // Authorized exact label and POD paths still reach a verified HTTPS
+   // synthetic transport and store only the matching client's documents.
+   globalThis.fetch=async(input,opts)=>{
+     network++;const url=new URL(String(input));assert.equal(url.protocol,"https:");assert.equal(opts.redirect,"error");
+     if(url.hostname.endsWith(".s3.amazonaws.com"))assert.equal(new Headers(opts.headers).get("authorization"),null);
+     return new Response("%PDF-1.4 synthetic document",{headers:{"content-type":"application/pdf"}});
+   };
+   f.env.FILES={put(key){puts++;assert.match(key,new RegExp("^clients/"+clientId+"/shipments/valid-label/"));return {}},delete(){}};
+   const goodLabel=await label("fixture-valid-token",{lrn:"lr-safe",label_size:"a4",url:"https://fixture.s3.amazonaws.com/valid.pdf"});
+   assert.equal(goodLabel.status,202,JSON.stringify(goodLabel));assert.equal(goodLabel.json.saved,1);assert.equal(network,1);assert.equal(puts,1);
+   const goodDoc=await doc({shipment_id:"valid-label",document_url:"https://delhivery.com/valid-pod.pdf"});
+   assert.equal(goodDoc.status,202,JSON.stringify(goodDoc));assert.equal(goodDoc.json.document_stored,true);assert.equal(network,2);assert.equal(puts,2);
+ }finally{globalThis.fetch=oldFetch;f.close()}
 });

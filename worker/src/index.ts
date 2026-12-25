@@ -3,7 +3,9 @@ import { BoundedTtlCache, dashboardCacheKey } from "./bounded-ttl-cache";
 import { UpstreamTimeoutError, withUpstreamDeadline } from "./upstream-deadline";
 import { readProviderResponseBytes } from "./provider-response-body";
 import { ProviderReadCircuit, providerReadCircuitKey, providerReadOutcome } from "./provider-read-circuit";
-import { parseIntegrationPage, integrationPageQuery, shapeIntegrationPage } from "./integration-workspace";
+import { latestProviderHealth, effectiveProviderAvailability } from "./provider-health-query";
+import { resolveWebhookShipment, secureDelhiveryAssetUrl } from "./webhook-scope";
+import { parseIntegrationPage, integrationPageQuery, shapeIntegrationPage, SAFE_WEBHOOK_EVENT_ID_SQL } from "./integration-workspace";
 import { parseTrackonAccountCredential, verifiedTrackonTrackingEndpoint, fetchTrackonTracking } from "./trackon-tracking";
 import { employeeWorkspaceOriginSlug, workspaceIdentityMatches } from "../../lib/auth/workspace-host-policy";
 import { changeAuthenticatedPassword } from "./password-change";
@@ -4819,39 +4821,25 @@ async function reconcileDeferredShipmentBilling(env: Env, cron: string) {
 }
 async function verifyWebhook(request: Request, env: Env, provider: "delhivery" | "ekart" | "trackon", rawBytes: Uint8Array<ArrayBuffer>) {
   const secret = provider === "delhivery" ? env.DELHIVERY_WEBHOOK_SECRET : provider === "ekart" ? env.EKART_WEBHOOK_SECRET : (env as unknown as Record<string, unknown>).TRACKON_WEBHOOK_SECRET as string | undefined;
-  if (!secret) return false;
+  if (!secret?.trim()) return false;
   const tokenHeader = provider === "delhivery" ? request.headers.get("X-Delhivery-Webhook-Token") ?? request.headers.get("X-Webhook-Token") : provider === "trackon" ? request.headers.get("X-Trackon-Webhook-Token") ?? request.headers.get("X-Webhook-Token") : null;
-  if (tokenHeader && timingSafeEqual(tokenHeader.trim(), secret.trim())) return true;
-  const provided = request.headers.get("X-Webhook-Signature") ?? request.headers.get("X-Signature") ?? "";
-  if (!provided) return false;
-  return validWebhookHmac(secret,provided,rawBytes);
+  const provided = request.headers.get("X-Webhook-Signature") ?? request.headers.get("X-Signature");
+  // If a sender supplies a signature, a failed HMAC must not silently fall
+  // back to the legacy shared-token mode. Token-only legacy calls still work.
+  if (provided !== null) return Boolean(provided && await validWebhookHmac(secret,provided,rawBytes));
+  return Boolean(tokenHeader && timingSafeEqual(tokenHeader.trim(), secret.trim()));
 }
 
-function rivigoWebhookCredentials(env: Env) {
-  if (!env.RIVIGO_CREDENTIALS_JSON) return null;
-  try {
-    const value = JSON.parse(env.RIVIGO_CREDENTIALS_JSON) as Record<string, unknown>;
-    const appUuid = String(value.appUuid ?? value.app_uuid ?? value.uuid ?? "").trim();
-    const appSecret = String(value.appSecret ?? value.app_secret ?? value.secret ?? "").trim();
-    return appUuid && appSecret ? { appUuid, appSecret } : null;
-  } catch { return null; }
-}
-
-async function verifyRivigoWebhook(request: Request, env: Env, rawBytes: Uint8Array<ArrayBuffer>, payload: Record<string, unknown>) {
+async function verifyRivigoWebhook(request: Request, env: Env, rawBytes: Uint8Array<ArrayBuffer>) {
   const secret = env.RIVIGO_WEBHOOK_SECRET?.trim();
-  if (secret) {
-    const token = request.headers.get("X-Rivigo-Webhook-Token") ?? request.headers.get("X-Webhook-Token");
-    if (token && timingSafeEqual(token.trim(), secret)) return true;
-    const provided = request.headers.get("X-Webhook-Signature") ?? request.headers.get("X-Signature") ?? "";
-    if (provided && await validWebhookHmac(secret,provided,rawBytes)) return true;
-    return false;
-  }
-  // Rivigo's portal form does not expose a signing-secret field. In that mode,
-  // accept only events addressed to the configured app UUID. A signing secret
-  // can still be added later when the provider or a proxy supports one.
-  const credentials = rivigoWebhookCredentials(env);
-  const appUuid = String(payload.AppUuid ?? payload.appUuid ?? payload.app_uuid ?? "").trim();
-  return Boolean(credentials?.appUuid && appUuid && timingSafeEqual(appUuid, credentials.appUuid));
+  // The AppUuid identifies an integration, not an authenticated sender.
+  // Rivigo remains disabled until a supported signing/shared-secret contract
+  // is explicitly configured. Never grant write access from a payload field.
+  if (!secret) return false;
+  const provided = request.headers.get("X-Webhook-Signature") ?? request.headers.get("X-Signature");
+  if (provided !== null) return Boolean(provided && await validWebhookHmac(secret,provided,rawBytes));
+  const token = request.headers.get("X-Rivigo-Webhook-Token") ?? request.headers.get("X-Webhook-Token");
+  return Boolean(token && timingSafeEqual(token.trim(), secret));
 }
 
 function rivigoWebhookDetails(payload: Record<string, unknown>) {
@@ -4872,15 +4860,16 @@ async function handleRivigoWebhook(request: Request, env: Env, requestIdValue: s
   let payload: Record<string, unknown>;
   try { payload = JSON.parse(rawBody) as Record<string, unknown>; } catch { return error("INVALID_JSON", "Webhook payload must be valid JSON", 400, requestIdValue, headers); }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return error("VALIDATION_ERROR", "Webhook payload must be an object", 400, requestIdValue, headers);
-  if (!await verifyRivigoWebhook(request, env, body.bytes, payload)) return error("INVALID_SIGNATURE", "Webhook authentication is invalid", 401, requestIdValue, headers);
+  if (!await verifyRivigoWebhook(request, env, body.bytes)) return error("INVALID_SIGNATURE", "Webhook authentication is invalid", 401, requestIdValue, headers);
   const details = rivigoWebhookDetails(payload);
   const eventId = `rivigo:${String(payload.ReferenceId ?? payload.referenceId ?? details.reference ?? "unknown").trim()}:${await sha256(rawBody).then((value) => value.slice(0, 16))}`;
   const stored = await env.DB.prepare("INSERT OR IGNORE INTO webhook_events (id, provider, event_id, event_type, payload, signature_valid, status) VALUES (?, 'rivigo', ?, ?, ?, 1, 'received')").bind(crypto.randomUUID(), eventId, details.eventName, rawBody).run();
   if (Number(stored.meta?.changes ?? 0) === 0) return json({ ok: true, accepted: true, duplicate: true, request_id: requestIdValue }, 202, headers);
-  const shipment = details.reference ? await env.DB.prepare("SELECT id, status FROM shipments WHERE id = ? OR tracking_number = ? OR provider_reference = ? LIMIT 1").bind(details.reference, details.reference, details.reference).first<{ id: string; status: string }>() : null;
+  const { shipment } = await resolveWebhookShipment(env.DB, "rivigo", [details.reference]);
   if (!shipment || !validShipmentTransition(String(shipment.status).toLowerCase(), details.rawStatus)) return json({ ok: true, accepted: true, matched: Boolean(shipment), applied: false, request_id: requestIdValue }, 202, headers);
   const deliveredAt = details.rawStatus === "delivered" ? new Date().toISOString() : null;
-  await env.DB.prepare("UPDATE shipments SET provider = 'rivigo', provider_reference = COALESCE(?, provider_reference), status = ?, delivered_at = COALESCE(?, delivered_at), updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(details.reference || null, details.rawStatus, deliveredAt, shipment.id).run();
+  const updated = await env.DB.prepare("UPDATE shipments SET provider_reference = COALESCE(?, provider_reference), status = ?, delivered_at = COALESCE(?, delivered_at), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND provider = 'rivigo' AND status = ?").bind(details.reference || null, details.rawStatus, deliveredAt, shipment.id, shipment.client_id, shipment.status).run();
+  if (Number(updated.meta?.changes ?? 0) !== 1) return json({ ok: true, accepted: true, matched: false, applied: false, request_id: requestIdValue }, 202, headers);
   await env.DB.prepare("INSERT INTO tracking_events (id, shipment_id, status, location, description, created_by_user_id, event_time, created_at) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP)").bind(crypto.randomUUID(), shipment.id, details.rawStatus, details.location, details.description, "webhook:rivigo", details.eventTime).run();
   await env.DB.prepare("UPDATE webhook_events SET status = 'processed', processed_at = CURRENT_TIMESTAMP WHERE provider = 'rivigo' AND event_id = ?").bind(eventId).run();
   return json({ ok: true, accepted: true, matched: true, applied: true, request_id: requestIdValue }, 202, headers);
@@ -5026,7 +5015,9 @@ async function refreshDelhiveryPickupStatuses(env: Env, cron: string) {
 
 function delhiveryDocumentUrl(payload: Record<string, unknown>) {
   const value = payload.DocumentUrl ?? payload.DocumentURL ?? payload.document_url ?? payload.documentUrl ?? (payload.Document && typeof payload.Document === "object" ? (payload.Document as Record<string, unknown>).url : undefined);
-  return typeof value === "string" && /^https:\/\//i.test(value.trim()) ? value.trim() : null;
+  // Retain a supplied invalid URL as a failed document event rather than
+  // implying that no asset was supplied and marking it processed.
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 function delhiveryDocumentContentType(url: URL, response: Response) {
@@ -5090,20 +5081,9 @@ function delhiveryLabelCallbackSize(payload: Record<string, unknown>, fallback: 
 }
 
 function delhiveryCallbackAssetAllowed(value: string) {
-  try {
-    const host = new URL(value).hostname.toLowerCase();
-    // Delhivery's asynchronous label callback currently returns signed PDFs
-    // from its AWS S3 bucket (for example, ltl-uploads-mum-prod.s3.amazonaws.com)
-    // instead of a Delhivery hostname. Keep the allow-list narrow: only
-    // Delhivery domains and AWS S3 hosts are accepted, never arbitrary URLs.
-    return host === "delhivery.com"
-      || host.endsWith(".delhivery.com")
-      || host.endsWith(".delhivery.co.in")
-      || host.endsWith(".delhivery.net")
-      || host === "s3.amazonaws.com"
-      || host.endsWith(".s3.amazonaws.com")
-      || host.endsWith(".s3.ap-south-1.amazonaws.com");
-  } catch { return false; }
+  // The documented callback can return signed S3 assets; require HTTPS and
+  // never transmit carrier credentials to arbitrary origins or redirects.
+  return secureDelhiveryAssetUrl(value, true) !== null;
 }
 
 function delhiveryCallbackAssetHeaders(value: string, tokenValue: string | null) {
@@ -5124,29 +5104,44 @@ async function handleDelhiveryLabelWebhook(request: Request, env: Env, requestId
   let payload: Record<string, unknown>;
   try { payload = JSON.parse(rawBody) as Record<string, unknown>; } catch { return error("INVALID_JSON", "Label callback payload must be valid JSON", 400, requestIdValue, headers); }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return error("VALIDATION_ERROR", "Label callback payload must be an object", 400, requestIdValue, headers);
-  const callbackAuthorization = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim() ?? "";
+  const callbackAuthorization = request.headers.get("authorization")?.match(/^Bearer\s+([^\s]+)$/i)?.[1] ?? "";
   const token = new URL(request.url).searchParams.get("token")?.trim() || callbackAuthorization;
-  if (!token) return error("INVALID_CALLBACK", "Label callback token is required", 401, requestIdValue, headers);
+  if (!token || token.length > 256) return error("INVALID_CALLBACK", "Label callback token is required", 401, requestIdValue, headers);
   const callback = await env.DB.prepare("SELECT token, shipment_id, client_id, label_size FROM delhivery_label_callback_tokens WHERE token = ? AND datetime(expires_at) > CURRENT_TIMESTAMP LIMIT 1").bind(token).first<{ token: string; shipment_id: string; client_id: string; label_size: string }>();
   if (!callback) return error("INVALID_CALLBACK", "Label callback token is invalid or expired", 401, requestIdValue, headers);
   const reference = findProviderReference(payload, new Set(["lrn", "lrn_number", "lr_number", "lr", "awb", "awb_number", "waybill", "tracking_number", "provider_reference"]));
   const jobId = findProviderReference(payload, new Set(["job_id", "jobid", "request_id", "requestid"]));
-  const eventId = `delhivery:label:${callback.token}:${jobId ?? "callback"}:${await sha256(rawBody).then((value) => value.slice(0, 16))}`;
+  const bodyHash = await sha256(rawBody).then((value) => value.slice(0, 16));
+  const eventId = `delhivery:label:sha256:${await sha256(callback.token)}:${jobId ?? "callback"}:${bodyHash}`;
+  // Preserve prior deduplication without writing live callback tokens into
+  // metadata visible in the webhook register. Historical event IDs remain
+  // untouched and exact legacy replays continue to return accepted/duplicate.
+  const legacyEventId = `delhivery:label:${callback.token}:${jobId ?? "callback"}:${bodyHash}`;
+  const duplicate = await env.DB.prepare("SELECT id FROM webhook_events WHERE provider = 'delhivery' AND event_id IN (?, ?) LIMIT 1").bind(legacyEventId, eventId).first();
+  if (duplicate) return json({ ok: true, accepted: true, duplicate: true, request_id: requestIdValue }, 202, headers);
   const stored = await env.DB.prepare("INSERT OR IGNORE INTO webhook_events (id, provider, event_id, event_type, payload, signature_valid, status) VALUES (?, 'delhivery', ?, 'label_generated', ?, 1, 'received')").bind(crypto.randomUUID(), eventId, rawBody).run();
   if (Number(stored.meta?.changes ?? 0) === 0) return json({ ok: true, accepted: true, duplicate: true, request_id: requestIdValue }, 202, headers);
   const size = delhiveryLabelCallbackSize(payload, callback.label_size);
   const urls = findProviderUrls(payload).filter(delhiveryCallbackAssetAllowed);
   const base64 = findProviderContentBase64(payload);
-  const shipment = await env.DB.prepare("SELECT lr_number, provider_account_id FROM shipments WHERE id = ? LIMIT 1").bind(callback.shipment_id).first<{ lr_number: string | null; provider_account_id: string | null }>();
-  const effectiveReference = reference ?? shipment?.lr_number ?? null;
-  const account = await env.DB.prepare("SELECT pa.account_name, pa.credential_secret_name FROM provider_accounts pa JOIN shipments s ON s.provider_account_id = pa.id WHERE s.id = ? AND pa.provider = 'delhivery' LIMIT 1").bind(callback.shipment_id).first<{ account_name: string; credential_secret_name: string }>();
+  const shipment = await env.DB.prepare("SELECT lr_number, master_awb, tracking_number, provider_reference, box_awbs_json, provider_account_id FROM shipments WHERE id = ? AND client_id = ? AND provider = 'delhivery' LIMIT 1").bind(callback.shipment_id,callback.client_id).first<{ lr_number: string | null; master_awb:string|null; tracking_number:string|null; provider_reference:string|null; box_awbs_json:string|null; provider_account_id: string | null }>();
+  // A valid callback token is necessary but not enough to accept a different
+  // shipment reference, label size or tenant. Keep authenticated unmatched
+  // events for reconciliation; never fetch URLs or store a document then.
+  let boxRefs: unknown[] = [];
+  try { const parsed:unknown = JSON.parse(shipment?.box_awbs_json ?? "[]"); if (Array.isArray(parsed)) boxRefs=parsed; } catch { /* no box refs */ }
+  const knownReferences = [shipment?.lr_number,shipment?.master_awb,shipment?.tracking_number,shipment?.provider_reference,...boxRefs.filter((value):value is string=>typeof value==="string")].filter(Boolean);
+  const expectedSize = delhiveryLabelCallbackSize({},callback.label_size);
+  if (!shipment || (reference && !knownReferences.includes(reference)) || size !== expectedSize) return json({ok:true,accepted:true,matched:false,saved:0,request_id:requestIdValue},202,headers);
+  const effectiveReference = shipment.lr_number ?? shipment.master_awb ?? shipment.tracking_number ?? shipment.provider_reference ?? null;
+  const account = await env.DB.prepare("SELECT pa.account_name, pa.credential_secret_name FROM provider_accounts pa JOIN shipments s ON s.provider_account_id = pa.id WHERE s.id = ? AND s.client_id = ? AND s.provider = 'delhivery' AND pa.provider = 'delhivery' AND (pa.client_id IS NULL OR pa.client_id = s.client_id) LIMIT 1").bind(callback.shipment_id,callback.client_id).first<{ account_name: string; credential_secret_name: string }>();
   const credential = account ? (env as unknown as Record<string, unknown>)[account.credential_secret_name] as string | undefined : undefined;
   const tokenValue = account ? await delhiveryB2bBearer(env, credential, account.account_name, requestIdValue, 8000, false, delhiveryB2bDocsBase()) : null;
   const assets: Array<{ bytes: Uint8Array; contentType: string }> = [];
   if (base64) { const bytes = bytesFromBase64(base64); if (bytes && documentSignatureMatches("application/pdf", bytes)) assets.push({ bytes, contentType: "application/pdf" }); }
   for (const url of urls.slice(0, 32)) {
     try {
-      const response = await providerFetch(url, { method: "GET", headers: delhiveryCallbackAssetHeaders(url, tokenValue) }, 10000);
+      const response = await providerFetch(url, { method: "GET", redirect: "error", headers: delhiveryCallbackAssetHeaders(url, tokenValue) }, 10000);
       if (!response.ok) continue;
       const bytes = await providerResponseBytes(response, 12 * 1024 * 1024);
       const contentType = providerContentTypeFromBytes(bytes, response.headers.get("content-type") ?? "application/pdf");
@@ -5155,7 +5150,7 @@ async function handleDelhiveryLabelWebhook(request: Request, env: Env, requestId
   }
   if (!assets.length && effectiveReference && tokenValue) {
     try {
-      const labelResponse = await providerFetch(`${delhiveryB2bDocsBase()}/v2/get-label-urls/${encodeURIComponent(delhiveryLabelApiSize(size))}/${encodeURIComponent(effectiveReference)}`, { method: "GET", headers: { accept: "application/json", Authorization: `Bearer ${tokenValue}` } }, 10000);
+      const labelResponse = await providerFetch(`${delhiveryB2bDocsBase()}/v2/get-label-urls/${encodeURIComponent(delhiveryLabelApiSize(size))}/${encodeURIComponent(effectiveReference)}`, { method: "GET", redirect: "error", headers: { accept: "application/json", Authorization: `Bearer ${tokenValue}` } }, 10000);
       if (labelResponse.ok) {
         let labelPayload: unknown = null;
         try {
@@ -5163,7 +5158,7 @@ async function handleDelhiveryLabelWebhook(request: Request, env: Env, requestId
           try { labelPayload = JSON.parse(labelBody); } catch { labelPayload = labelBody.trim() || null; }
         } catch { labelPayload = null; }
         for (const url of findProviderUrls(labelPayload, [], 0, "", labelResponse.url).filter(delhiveryCallbackAssetAllowed).slice(0, 32)) {
-          const response = await providerFetch(url, { method: "GET", headers: delhiveryCallbackAssetHeaders(url, tokenValue) }, 10000);
+          const response = await providerFetch(url, { method: "GET", redirect: "error", headers: delhiveryCallbackAssetHeaders(url, tokenValue) }, 10000);
           if (!response.ok) continue;
           const bytes = await providerResponseBytes(response, 12 * 1024 * 1024);
           const contentType = providerContentTypeFromBytes(bytes, response.headers.get("content-type") ?? "application/pdf");
@@ -5172,9 +5167,13 @@ async function handleDelhiveryLabelWebhook(request: Request, env: Env, requestId
       }
     } catch { /* The client can retry while the provider finishes publishing URLs. */ }
   }
+  // A transfer or account reassignment during asset retrieval cannot write
+  // documents back under an outdated tenant/account association.
+  const currentScope=await env.DB.prepare("SELECT id FROM shipments WHERE id=? AND client_id=? AND provider='delhivery' AND provider_account_id IS ? AND lr_number IS ? AND master_awb IS ? AND tracking_number IS ? AND provider_reference IS ? LIMIT 1").bind(callback.shipment_id,callback.client_id,shipment.provider_account_id,shipment.lr_number,shipment.master_awb,shipment.tracking_number,shipment.provider_reference).first();
+  if(!currentScope)return json({ok:true,accepted:true,matched:false,saved:0,request_id:requestIdValue},202,headers);
   for (let index = 0; index < assets.length; index += 1) {
     const filename = `delhivery-label-${effectiveReference ?? callback.shipment_id}-${size}-${index + 1}.pdf`;
-    const existing = await env.DB.prepare("SELECT id FROM shipment_documents WHERE shipment_id = ? AND original_filename = ? LIMIT 1").bind(callback.shipment_id, filename).first<{ id: string }>();
+    const existing = await env.DB.prepare("SELECT id FROM shipment_documents WHERE shipment_id = ? AND client_id = ? AND original_filename = ? LIMIT 1").bind(callback.shipment_id, callback.client_id, filename).first<{ id: string }>();
     if (existing) continue;
     const documentId = crypto.randomUUID();
     const objectKey = `clients/${callback.client_id}/shipments/${callback.shipment_id}/${documentId}-${filename}`;
@@ -5430,16 +5429,12 @@ async function handleProviderWebhook(request: Request, env: Env, provider: "delh
     const providerLr = findProviderReference(payload, new Set(["lrn", "lrn_number", "lr_number", "lr_no", "lr"]));
     const status = normalizeProviderShipmentStatus(delhiveryDetails?.rawStatus ?? payload.status ?? payload.current_status ?? payload.event_type);
     const description = delhiveryDetails?.description ?? String(payload.description ?? payload.message ?? `Webhook event ${eventId}`); const location = delhiveryDetails?.location ?? String(payload.location ?? payload.city ?? "");
-    let shipment = reference ? await env.DB.prepare("SELECT id, client_id FROM shipments WHERE id = ? OR tracking_number = ? OR provider_reference = ? OR order_id = ? OR provider_booking_id = ? OR pss_reference = ? LIMIT 1").bind(reference, reference, reference, reference, reference, reference).first<{ id: string; client_id: string }>() : null;
-    if (!shipment) {
-      for (const correlation of correlationReferences) {
-        shipment = await env.DB.prepare("SELECT id, client_id FROM shipments WHERE id = ? OR tracking_number = ? OR provider_reference = ? OR order_id = ? OR provider_booking_id = ? OR pss_reference = ? LIMIT 1").bind(correlation, correlation, correlation, correlation, correlation, correlation).first<{ id: string; client_id: string }>();
-        if (shipment) break;
-      }
-    }
+    const matched = await resolveWebhookShipment(env.DB, provider, [reference, ...correlationReferences], true);
+    const shipment = matched.shipment;
+    if (matched.ambiguous) return json({ ok: true, accepted: true, matched: false, applied: false, request_id: requestIdValue }, 202, headers);
      const pickupStatus = provider === "delhivery" ? pickupStatusFromProviderEvent(delhiveryDetails?.rawStatus ?? payload.status ?? payload.event_type) : null;
-     const pickup = provider === "delhivery" && reference ? await env.DB.prepare(`
-       SELECT pr.id, pr.shipment_id
+     const pickupRows = provider === "delhivery" && reference ? await env.DB.prepare(`
+       SELECT pr.id, pr.shipment_id, pr.client_id
        FROM pickup_requests pr
        WHERE pr.provider = 'delhivery'
          AND (
@@ -5447,22 +5442,28 @@ async function handleProviderWebhook(request: Request, env: Env, provider: "delh
            OR pr.shipment_id = ?
            OR EXISTS (SELECT 1 FROM pickup_request_shipments prs WHERE prs.pickup_id = pr.id AND prs.shipment_id = ?)
          )
-       LIMIT 1
-     `).bind(reference, reference, reference, shipment?.id ?? null, shipment?.id ?? null).first<{ id: string; shipment_id: string | null }>() : null;
+       LIMIT 2
+     `).bind(reference, reference, reference, shipment?.id ?? null, shipment?.id ?? null).all<{ id: string; shipment_id: string | null; client_id: string }>() : { results: [] };
+     // A duplicate pickup reference is also ambiguous. Never update a pickup
+     // belonging to a different tenant from the matched shipment.
+     const pickup = pickupRows.results.length === 1 && (!shipment || pickupRows.results[0].client_id === shipment.client_id) ? pickupRows.results[0] : null;
+     if (pickupStatus && pickupRows.results.length && !pickup) return json({ ok: true, accepted: true, matched: false, applied: false, request_id: requestIdValue }, 202, headers);
      if (pickupStatus && pickup) {
-       await env.DB.prepare("UPDATE pickup_requests SET status = ?, provider_status = ?, provider_reference = COALESCE(provider_reference, ?), requested_date = COALESCE(?, requested_date), requested_time_slot = COALESCE(?, requested_time_slot), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('requested', 'provider_pending', 'scheduled', 'driver_assigned', 'en_route', 'rescheduled')")
-         .bind(pickupStatus, String(delhiveryDetails?.rawStatus ?? payload.status ?? payload.event_type ?? ""), reference || null, delhiveryDetails?.requestedDate ?? null, delhiveryDetails?.requestedTimeSlot ?? null, pickup.id)
+       await env.DB.prepare("UPDATE pickup_requests SET status = ?, provider_status = ?, provider_reference = COALESCE(provider_reference, ?), requested_date = COALESCE(?, requested_date), requested_time_slot = COALESCE(?, requested_time_slot), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND provider = 'delhivery' AND status IN ('requested', 'provider_pending', 'scheduled', 'driver_assigned', 'en_route', 'rescheduled')")
+         .bind(pickupStatus, String(delhiveryDetails?.rawStatus ?? payload.status ?? payload.event_type ?? ""), reference || null, delhiveryDetails?.requestedDate ?? null, delhiveryDetails?.requestedTimeSlot ?? null, pickup.id, pickup.client_id)
          .run();
      }
     if (shipment) {
-      const current = await env.DB.prepare("SELECT status FROM shipments WHERE id = ? LIMIT 1").bind(shipment.id).first<{ status: string }>();
+      const current = await env.DB.prepare("SELECT status FROM shipments WHERE id = ? AND client_id = ? AND provider = ? LIMIT 1").bind(shipment.id, shipment.client_id, provider).first<{ status: string }>();
+      if (!current) return json({ ok: true, accepted: true, matched: false, applied: false, request_id: requestIdValue }, 202, headers);
       if (!current || !validShipmentTransition(String(current.status).toLowerCase(), status)) {
         // Reference reconciliation must not depend on the event's status
         // ordering. A callback may carry the LR/AWB while its status is an
         // informational or out-of-order value; retain the provider identity
         // even when we intentionally leave the local status unchanged.
         if (providerLr || providerAwb) {
-          await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(?, provider_reference), provider_sync_status = 'confirmed', updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(providerLr, providerAwb, providerAwb ?? providerLr, providerAwb ?? providerLr, shipment.id).run();
+          const reconciled = await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(?, provider_reference), provider_sync_status = 'confirmed', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND provider = ?").bind(providerLr, providerAwb, providerAwb ?? providerLr, providerAwb ?? providerLr, shipment.id, shipment.client_id, provider).run();
+          if (Number(reconciled.meta?.changes ?? 0) !== 1) return json({ ok: true, accepted: true, matched: false, applied: false, request_id: requestIdValue }, 202, headers);
            if (provider === "delhivery") await ensureFujiyamaHandoffDocuments(env, shipment.client_id, shipment.id, requestIdValue);
            if (provider === "delhivery") await completeConfirmedShipmentBilling(env, shipment.client_id, shipment.id, "out_of_order_webhook");
           await env.DB.prepare("UPDATE webhook_events SET status = 'processed', processed_at = CURRENT_TIMESTAMP WHERE provider = ? AND event_id = ?").bind(provider, eventId).run();
@@ -5474,15 +5475,16 @@ async function handleProviderWebhook(request: Request, env: Env, provider: "delh
         await env.DB.prepare("UPDATE webhook_events SET status = 'received', processed_at = NULL WHERE provider = ? AND event_id = ?").bind(provider, eventId).run();
         return json({ ok: true, accepted: true, matched: true, applied: false, request_id: requestIdValue }, 202, headers);
       }
-      const deliveredAt = status.includes("deliver") ? new Date().toISOString() : null;
-      await env.DB.prepare("UPDATE shipments SET provider = ?, lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(?, provider_reference), provider_sync_status = CASE WHEN ? IS NOT NULL OR ? IS NOT NULL THEN 'confirmed' ELSE provider_sync_status END, provider_booking_id = COALESCE(provider_booking_id, ?), status = ?, delivered_at = COALESCE(?, delivered_at), updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(provider, providerLr, providerAwb, providerAwb ?? providerLr, providerAwb ?? providerLr ?? null, providerLr, providerAwb, findProviderReference(payload, new Set(["job_id", "jobid", "manifest_job_id", "request_id", "requestid"])), status, deliveredAt, shipment.id).run();
+      const deliveredAt = status === "delivered" ? new Date().toISOString() : null;
+      const changed = await env.DB.prepare("UPDATE shipments SET lr_number = COALESCE(?, lr_number), master_awb = COALESCE(?, master_awb), tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(?, provider_reference), provider_sync_status = CASE WHEN ? IS NOT NULL OR ? IS NOT NULL THEN 'confirmed' ELSE provider_sync_status END, provider_booking_id = COALESCE(provider_booking_id, ?), status = ?, delivered_at = COALESCE(?, delivered_at), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND provider = ? AND status = ?").bind(providerLr, providerAwb, providerAwb ?? providerLr, providerAwb ?? providerLr ?? null, providerLr, providerAwb, findProviderReference(payload, new Set(["job_id", "jobid", "manifest_job_id", "request_id", "requestid"])), status, deliveredAt, shipment.id, shipment.client_id, provider, current.status).run();
+      if (Number(changed.meta?.changes ?? 0) !== 1) return json({ ok: true, accepted: true, matched: false, applied: false, request_id: requestIdValue }, 202, headers);
       if (provider === "delhivery" && (providerLr || providerAwb)) await ensureFujiyamaHandoffDocuments(env, shipment.client_id, shipment.id, requestIdValue);
        if (provider === "delhivery" && (providerLr || providerAwb)) await completeConfirmedShipmentBilling(env, shipment.client_id, shipment.id, "status_webhook");
       await env.DB.prepare("INSERT INTO tracking_events (id, shipment_id, status, location, description, created_by_user_id, event_time, created_at) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP)").bind(crypto.randomUUID(), shipment.id, status, location, description, `webhook:${provider}`, delhiveryDetails?.eventTime ?? null).run();
        if (provider === "delhivery") {
          if (pickupStatus && !pickup) {
-          await env.DB.prepare("UPDATE pickup_requests SET status = ?, provider_status = ?, provider_reference = COALESCE(provider_reference, ?), requested_date = COALESCE(?, requested_date), requested_time_slot = COALESCE(?, requested_time_slot), updated_at = CURRENT_TIMESTAMP WHERE shipment_id = ? AND provider = 'delhivery' AND status IN ('requested', 'provider_pending', 'scheduled', 'driver_assigned', 'en_route', 'rescheduled')")
-            .bind(pickupStatus, String(delhiveryDetails?.rawStatus ?? payload.status ?? payload.event_type ?? ""), reference || null, delhiveryDetails?.requestedDate ?? null, delhiveryDetails?.requestedTimeSlot ?? null, shipment.id)
+          await env.DB.prepare("UPDATE pickup_requests SET status = ?, provider_status = ?, provider_reference = COALESCE(provider_reference, ?), requested_date = COALESCE(?, requested_date), requested_time_slot = COALESCE(?, requested_time_slot), updated_at = CURRENT_TIMESTAMP WHERE shipment_id = ? AND client_id = ? AND provider = 'delhivery' AND status IN ('requested', 'provider_pending', 'scheduled', 'driver_assigned', 'en_route', 'rescheduled')")
+            .bind(pickupStatus, String(delhiveryDetails?.rawStatus ?? payload.status ?? payload.event_type ?? ""), reference || null, delhiveryDetails?.requestedDate ?? null, delhiveryDetails?.requestedTimeSlot ?? null, shipment.id, shipment.client_id)
             .run();
         }
       }
@@ -5513,18 +5515,20 @@ async function handleDelhiveryDocumentWebhook(request: Request, env: Env, reques
   const stored = await env.DB.prepare("INSERT OR IGNORE INTO webhook_events (id, provider, event_id, event_type, payload, signature_valid, status) VALUES (?, 'delhivery', ?, ?, ?, 1, 'received')").bind(crypto.randomUUID(), eventId, String(payload.document_type ?? payload.type ?? "document"), rawBody).run();
   let documentStored = false;
   if (Number(stored.meta?.changes ?? 0) > 0) {
-    const shipment = reference ? await env.DB.prepare("SELECT id, client_id FROM shipments WHERE id = ? OR tracking_number = ? OR provider_reference = ? LIMIT 1").bind(reference, reference, reference).first<{ id: string; client_id: string }>() : null;
+    const { shipment } = await resolveWebhookShipment(env.DB, "delhivery", [reference]);
     const documentUrl = delhiveryDocumentUrl(payload);
     if (shipment && documentUrl) {
       try {
-        const parsedUrl = new URL(documentUrl);
-        const allowedHost = parsedUrl.hostname === "delhivery.com" || parsedUrl.hostname.endsWith(".delhivery.com") || parsedUrl.hostname.endsWith(".delhivery.co.in") || parsedUrl.hostname.endsWith(".delhivery.net");
-        if (!allowedHost) throw new Error("document_host_not_allowed");
-        const response = await providerFetch(parsedUrl, { method: "GET", headers: { accept: "application/pdf,image/*", ...(env.DELHIVERY_API_TOKEN ? { Authorization: `Token ${env.DELHIVERY_API_TOKEN}` } : {}) } }, 8000);
+        const parsedUrl = secureDelhiveryAssetUrl(documentUrl, false);
+        if (!parsedUrl) throw new Error("document_host_not_allowed");
+        const response = await providerFetch(parsedUrl, { method: "GET", redirect: "error", headers: { accept: "application/pdf,image/*", ...(env.DELHIVERY_API_TOKEN ? { Authorization: `Token ${env.DELHIVERY_API_TOKEN}` } : {}) } }, 8000);
         if (!response.ok) throw new Error(`document_fetch_failed_${response.status}`);
         const bytes = await providerResponseBytes(response, 10 * 1024 * 1024, 8000);
         const contentType = delhiveryDocumentContentType(parsedUrl, response);
         if (!contentType || !documentSignatureMatches(contentType, bytes)) throw new Error("document_type_or_signature_invalid");
+        // Recheck scope after the network await, before any private R2 write.
+        const currentScope = await env.DB.prepare("SELECT id FROM shipments WHERE id = ? AND client_id = ? AND provider = 'delhivery' LIMIT 1").bind(shipment.id, shipment.client_id).first();
+        if (!currentScope) throw new Error("document_scope_changed");
         const documentId = crypto.randomUUID();
         const extension = contentType === "application/pdf" ? "pdf" : contentType === "image/png" ? "png" : contentType === "image/webp" ? "webp" : "jpg";
         const objectKey = `clients/${shipment.client_id}/shipments/${shipment.id}/${documentId}-delhivery-pod.${extension}`;
@@ -5995,7 +5999,7 @@ const worker = {
         const clientId = requireClient(auth, requestedClient);
         if (!clientId || !canAccessClient(auth, clientId)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
         const rows = await env.DB.prepare(`
-          SELECT pa.provider, pa.capabilities_json, pa.credential_secret_name, pa.account_name, pa.tracking_enabled
+          SELECT pa.provider, pa.capabilities_json, pa.credential_secret_name, pa.account_name, pa.tracking_enabled, pa.booking_enabled, pa.quotes_enabled
             FROM provider_accounts pa
             LEFT JOIN provider_account_client_policies p
               ON p.provider_account_id = pa.id AND p.client_id = ?
@@ -6005,8 +6009,8 @@ const worker = {
              AND pa.activation_status = 'ready'
              AND pa.available_for_clients = 1
              AND (pa.quotes_enabled = 1 OR (pa.provider='trackon' AND pa.tracking_enabled=1))
-           ORDER BY pa.provider`).bind(clientId, clientId, clientId).all<{ provider: string; capabilities_json: string | null; credential_secret_name: string | null; account_name: string; tracking_enabled: number }>();
-        const recentRequests = await env.DB.prepare("SELECT provider, status, error_code, updated_at FROM integration_requests WHERE provider IN ('delhivery', 'ekart', 'trackon', 'xpressbees', 'rivigo') ORDER BY updated_at DESC, id DESC").all<{ provider: CourierProvider; status: string; error_code: string | null; updated_at: string | null }>();
+           ORDER BY pa.provider`).bind(clientId, clientId, clientId).all<{ provider: string; capabilities_json: string | null; credential_secret_name: string | null; account_name: string; tracking_enabled: number; booking_enabled:number; quotes_enabled:number }>();
+        const recentRequests = await latestProviderHealth(env.DB, clientId);
         const secretBag = env as unknown as Record<string, unknown>;
         const configured = (provider: string) => {
           const credentials: Record<string, string[]> = {
@@ -6018,36 +6022,33 @@ const worker = {
           return (credentials[provider] ?? []).every((key) => typeof secretBag[key] === "string" && String(secretBag[key]).trim().length > 0);
         };
         const displayNames: Record<string, string> = { delhivery: "Delhivery", ekart: "Ekart", trackon: "Trackon", xpressbees: "XpressBees", rivigo: "Rivigo" };
-        const providerRows = new Map<string, { capabilities: Set<string>; accountCount: number; secretNames: Set<string>; trackonReady: boolean }>();
+        const providerRows = new Map<string, { capabilities: Set<string>; accountCount: number; secretNames: Set<string>; trackonReady: boolean; bookingEnabled:boolean; trackingEnabled:boolean; quotesEnabled:boolean }>();
         for (const row of rows.results) {
           const provider = row.provider.toLowerCase();
-          const current = providerRows.get(provider) ?? { capabilities: new Set<string>(), accountCount: 0, secretNames: new Set<string>(),trackonReady:false };
+          const current = providerRows.get(provider) ?? { capabilities: new Set<string>(), accountCount: 0, secretNames: new Set<string>(),trackonReady:false,bookingEnabled:false,trackingEnabled:false,quotesEnabled:false };
           if(provider==="trackon"&&Number(row.tracking_enabled)===1&&trackonConfiguredAccount(env,row.account_name,row.credential_secret_name))current.trackonReady=true;
           current.accountCount += 1;
+          current.bookingEnabled ||= Number(row.booking_enabled) === 1;
+          current.trackingEnabled ||= Number(row.tracking_enabled) === 1;
+          current.quotesEnabled ||= Number(row.quotes_enabled) === 1;
           if (typeof row.credential_secret_name === "string" && row.credential_secret_name.trim()) current.secretNames.add(row.credential_secret_name.trim());
           try { for (const capability of JSON.parse(String(row.capabilities_json ?? "[]"))) if (typeof capability === "string") current.capabilities.add(capability.toLowerCase()); } catch { /* use legacy defaults below */ }
           providerRows.set(provider, current);
         }
         const data = Object.fromEntries([...providerRows.entries()].map(([provider, record]) => {
-          const latest = recentRequests.results.find((item) => item.provider === provider);
+          const latest = recentRequests.get(provider);
           const health = latest?.status === "failed" ? "degraded" : latest?.status === "pending" ? "pending" : latest?.status === "succeeded" ? "healthy" : "unknown";
           // Older active accounts predate capability metadata. Keep their existing
           // operational behavior until an administrator explicitly supplies flags.
           const legacyDefaults = record.capabilities.size === 0;
           const supports = (name: string) => provider==="trackon"?name==="tracking"&&record.trackonReady:legacyDefaults || record.capabilities.has(name);
-          const capabilities = ["booking", "tracking", "labels", "rates"].filter((name) => supports(name === "booking" ? "shipment_creation" : name === "rates" ? "quotes" : name));
           const providerConfigured = provider==="trackon"?record.trackonReady:record.secretNames.size > 0 ? [...record.secretNames].some((secretName) => typeof secretBag[secretName] === "string" && String(secretBag[secretName]).trim().length > 0) : configured(provider);
-          const providerCallsEnabled = String(env.ENABLE_PROVIDER_CALLS) === "true";
-          const availableForClient = providerConfigured && providerCallsEnabled;
+          const availability = effectiveProviderAvailability(provider, env, providerConfigured, {booking:record.bookingEnabled && supports("shipment_creation"),tracking:record.trackingEnabled && supports("tracking"),labels:supports("labels"),rates:record.quotesEnabled && supports("quotes")});
+          const capabilities = ["booking", "tracking", "labels", "rates"].filter(name=>name==="booking"?availability.booking_enabled:name==="tracking"?availability.tracking_enabled:name==="labels"?availability.label_enabled:availability.rate_enabled);
           return [provider, {
             courier: provider,
             display_name: displayNames[provider] ?? provider,
-            available_for_client: availableForClient,
-            booking_enabled: supports("shipment_creation"),
-            tracking_enabled: supports("tracking"),
-            label_enabled: supports("labels"),
-            rate_enabled: supports("quotes"),
-            enabled: availableForClient,
+            ...availability,
             configured: providerConfigured,
             health,
             last_error_code: latest?.error_code ?? null,
@@ -6063,8 +6064,8 @@ const worker = {
         const delhiveryConfigured = Boolean(env.DELHIVERY_API_BASE_URL && env.DELHIVERY_API_TOKEN);
         const ekartConfigured = Boolean(env.EKART_API_BASE_URL && env.EKART_API_KEY);
         const ekartCallsEnabled = String(env.EKART_ENABLE_PROVIDER_CALLS) === "true";
-        const delhiveryWebhookConfigured = Boolean(env.DELHIVERY_WEBHOOK_SECRET);
-        const ekartWebhookConfigured = Boolean(env.EKART_WEBHOOK_SECRET);
+        const delhiveryWebhookConfigured = Boolean(env.DELHIVERY_WEBHOOK_SECRET?.trim());
+        const ekartWebhookConfigured = Boolean(env.EKART_WEBHOOK_SECRET?.trim());
         const trackonEndpoint = verifiedTrackonTrackingEndpoint(env);
         const trackonAccount = trackonEndpoint && env.TRACKON_TRACKING_VERIFIED_ACCOUNT ? await env.DB.prepare("SELECT account_name,credential_secret_name FROM provider_accounts WHERE provider='trackon' AND account_name=? AND status='active' AND activation_status='ready' AND available_for_clients=1 AND tracking_enabled=1 LIMIT 1").bind(env.TRACKON_TRACKING_VERIFIED_ACCOUNT).first<{account_name:string;credential_secret_name:string}>() : null;
         const trackonConfigured = Boolean(trackonAccount && trackonConfiguredAccount(env,trackonAccount.account_name,trackonAccount.credential_secret_name));
@@ -6072,7 +6073,7 @@ const worker = {
         const xpressbeesConfigured = Boolean(env.XPRESSBEES_API_BASE_URL && env.XPRESSBEES_CREDENTIALS_JSON);
         const rivigoConfigured = Boolean(env.RIVIGO_API_BASE_URL && env.RIVIGO_CREDENTIALS_JSON);
         const rivigoCallsEnabled = String((env as unknown as Record<string, unknown>).RIVIGO_ENABLE_PROVIDER_CALLS) === "true";
-        const rivigoWebhookConfigured = Boolean(env.RIVIGO_WEBHOOK_SECRET || rivigoWebhookCredentials(env)?.appUuid);
+        const rivigoWebhookConfigured = Boolean(env.RIVIGO_WEBHOOK_SECRET?.trim());
         // Read-only provider probes must not remain pending forever. Reconcile
         // only tracking/serviceability rows older than the terminalization
         // window; shipment, pickup, billing, and webhook records are untouched.
@@ -6081,9 +6082,9 @@ const worker = {
         // used by the public tracker. Mutations and webhook records remain
         // untouched by this reconciliation.
         await env.DB.prepare("UPDATE integration_requests SET status = 'failed', error_code = 'PROVIDER_TIMEOUT_STALE', error_message = 'Read-only provider request remained pending beyond the terminalization window' WHERE status = 'pending' AND operation IN ('tracking', 'serviceability', 'serviceability_route') AND updated_at < datetime('now', '-10 seconds')").run();
-        const recentRequests = await env.DB.prepare("SELECT provider, status, error_code, updated_at FROM integration_requests WHERE provider IN ('delhivery', 'ekart', 'trackon', 'xpressbees', 'rivigo') ORDER BY updated_at DESC, CASE WHEN status = 'pending' THEN 1 ELSE 0 END ASC, id DESC").all<{ provider: CourierProvider; status: string; error_code: string | null; updated_at: string | null }>();
+        const recentRequests = await latestProviderHealth(env.DB, undefined, true);
         const providerHealth = (provider: CourierProvider) => {
-          const latest = recentRequests.results.find((item) => item.provider === provider);
+          const latest = recentRequests.get(provider);
           const pendingAge = latest?.status === "pending" && latest.updated_at ? Date.now() - Date.parse(latest.updated_at) : 0;
           const pendingStale = latest?.status === "pending" && Number.isFinite(pendingAge) && pendingAge > 120_000;
           const failureAge = latest?.status === "failed" && latest.updated_at ? Date.now() - Date.parse(latest.updated_at) : 0;
@@ -6099,7 +6100,7 @@ const worker = {
           ekart: { ...providerHealth("ekart"), configured: ekartConfigured, enabled: callsEnabled && ekartConfigured && ekartCallsEnabled, webhook_configured: ekartWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!ekartConfigured ? ["provider_credentials_missing"] : []), ...(ekartCallsEnabled ? [] : ["disabled_by_agreed_scope"]), ...(!ekartWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", "shipment_creation", ...(ekartWebhookConfigured ? ["webhooks"] : [])] },
           trackon: { ...providerHealth("trackon"), configured: trackonConfigured, enabled: callsEnabled && trackonConfigured, webhook_configured: trackonWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!trackonEndpoint ? ["trackon_https_tracking_contract_unverified"] : []), ...(!trackonConfigured ? ["trackon_verified_account_or_credentials_missing"] : []), "trackon_booking_labels_pickup_not_verified","trackon_webhook_contract_unverified"], capabilities: [...(callsEnabled && trackonConfigured ? ["tracking"] : []), ...(trackonWebhookConfigured ? ["webhooks"] : [])] },
           xpressbees: { ...providerHealth("xpressbees"), configured: xpressbeesConfigured, enabled: callsEnabled && xpressbeesConfigured, webhook_configured: false, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!xpressbeesConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(!env.XPRESSBEES_SERVICEABILITY_URL ? ["serviceability_endpoint_missing"] : [])], capabilities: ["tracking", "quotes", ...(env.XPRESSBEES_SERVICEABILITY_URL ? ["serviceability"] : [])] },
-          rivigo: { ...providerHealth("rivigo"), configured: rivigoConfigured, enabled: callsEnabled && rivigoCallsEnabled && rivigoConfigured, webhook_configured: rivigoWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!rivigoConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(rivigoCallsEnabled ? [] : ["disabled_by_go_live_gate"]), ...(!rivigoWebhookConfigured ? ["webhook_app_identity_missing"] : [])], capabilities: ["tracking", "serviceability", "shipment_creation", "shipment_update", "shipment_cancellation", ...(rivigoWebhookConfigured ? ["event_webhooks"] : [])] },
+          rivigo: { ...providerHealth("rivigo"), configured: rivigoConfigured, enabled: callsEnabled && rivigoCallsEnabled && rivigoConfigured, webhook_configured: rivigoWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!rivigoConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(rivigoCallsEnabled ? [] : ["disabled_by_go_live_gate"]), ...(!rivigoWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", "serviceability", "shipment_creation", "shipment_update", "shipment_cancellation", ...(rivigoWebhookConfigured ? ["event_webhooks"] : [])] },
         } }, 200, headers);
       }
       if (route === "/provider-account-policies" && request.method === "GET") {
@@ -6372,7 +6373,7 @@ const worker = {
       }
       if (route === "/webhook-events" && request.method === "GET") {
         if (!hasScope(auth, "webhooks.read") || !auth.system) return error("FORBIDDEN", "Only organization administrators may view webhook events", 403, id, headers);
-        const rows = await env.DB.prepare("SELECT id, provider, event_id, event_type, signature_valid, status, processed_at, created_at FROM webhook_events ORDER BY created_at DESC").all();
+        const rows = await env.DB.prepare(`SELECT id, provider, ${SAFE_WEBHOOK_EVENT_ID_SQL} AS event_id, event_type, signature_valid, status, processed_at, created_at FROM webhook_events ORDER BY created_at DESC`).all();
         return json({ ok: true, data: rows.results }, 200, headers);
       }
 

@@ -1,11 +1,15 @@
 // Bounded, metadata-only integration history for the Master workspace.
 // Keep existing endpoints unchanged for backwards compatibility.
 export const INTEGRATION_PAGE_LIMIT = 50;
+// Historical label callback event IDs contained expiring bearer tokens.
+// Redact the old representation in metadata and search without changing the
+// stored deduplication key or any new hashed event ID.
+export const SAFE_WEBHOOK_EVENT_ID_SQL = "CASE WHEN event_id LIKE 'delhivery:label:%' AND event_id NOT LIKE 'delhivery:label:sha256:%' THEN 'delhivery:label:[redacted]' ELSE event_id END";
 type Feed = "keys" | "webhooks" | "requests";
 type PageInput = { kind: Feed; search: string; clientId: string; status: string; cursor: { at: string; id: string } | null };
 const fields = {
   keys: { table: "api_keys", time: "created_at", select: "id, client_id, name, key_prefix, environment, status, expires_at, last_used_at, created_at, revoked_at", search: ["id", "client_id", "name", "key_prefix", "environment", "status"], statuses: ["active","revoked","expired"] },
-  webhooks: { table: "webhook_events", time: "created_at", select: "id, provider, event_id, event_type, signature_valid, status, processed_at, created_at", search: ["id", "provider", "event_id", "event_type", "status"], statuses: ["received","processed","failed","ignored"] },
+  webhooks: { table: "webhook_events", time: "created_at", select: `id, provider, ${SAFE_WEBHOOK_EVENT_ID_SQL} AS event_id, event_type, signature_valid, status, processed_at, created_at`, search: ["id", "provider", SAFE_WEBHOOK_EVENT_ID_SQL, "event_type", "status"], statuses: ["received","processed","failed","ignored"] },
   requests: { table: "integration_requests", time: "updated_at", select: "id, provider, client_id, operation, provider_request_id, status, attempt_count, error_code, created_at, updated_at", search: ["id", "provider", "client_id", "operation", "provider_request_id", "status", "error_code"], statuses: ["pending","succeeded","failed","retrying"] },
 } as const;
 export function parseIntegrationPage(params: URLSearchParams): PageInput | null {
