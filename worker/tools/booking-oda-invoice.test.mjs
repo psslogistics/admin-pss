@@ -492,20 +492,28 @@ assert.equal(scopedAdjusted.line_items.find(l=>l.code==="csd_army_delivery").amo
 // The real bulk form's shared fields must drive both quote and booking.
 sql.exec("INSERT INTO wallet_transactions (id,client_id,type,amount,status) VALUES ('bulk-fixture-funds','mock','credit',10000,'posted')");
 for (const mode of ["COD", "Prepaid"]) {
+  // Bulk rows own their consignor address; a single-form warehouse must never be
+  // inherited into their commercial fields or quote/booking. The Worker resolves
+  // pickup from the row's exact address; a prior coloader fixture is irrelevant.
   const commercial = workerOnly
-    ? { warehouse_id: "normal-pickup", payment_mode: mode, cod_amount: mode === "COD" ? 72.5 : undefined }
-    : bulkCommercialFields(makeBulkRows([["payment_mode","cod_amount"],[mode,"72.50"]])[0], "normal-pickup");
+    ? { payment_mode: mode, cod_amount: mode === "COD" ? 72.5 : undefined }
+    : bulkCommercialFields(makeBulkRows([["payment_mode","cod_amount"],[mode,"72.50"]])[0]);
   assert.equal(commercial.payment_mode, mode);
-  assert.equal(commercial.warehouse_id, "normal-pickup");
+  assert.equal(Object.hasOwn(commercial,"warehouse_id"),false,"bulk adapter must omit unrelated warehouse");
   assert.equal(commercial.cod_amount, mode === "COD" ? 72.5 : undefined);
   const quote = await request("pricing/quotes", {...scopedBase, ...commercial});
   assert.equal(quote.status,200,JSON.stringify(quote.body));
   assert.equal(quote.body.data.lines.find(l=>l.code==="cod_fee")?.amount, mode === "COD" ? 80 : undefined);
+  assert.equal(quote.body.data.lines.some(l=>l.code==="fm"),false);
   const order = "bulk-fixture-" + mode;
-  const booking = await request("shipments",{...coloaderBooking,...commercial, order_id:order,invoice_reference:order,pricing_quote_id:quote.body.data.quote_id});
+  const {warehouse_id:priorWarehouse,...bulkBooking}=coloaderBooking;
+  assert.equal(priorWarehouse,"verified-coloader");
+  const booking = await request("shipments",{...bulkBooking,...commercial, order_id:order,invoice_reference:order,pricing_quote_id:quote.body.data.quote_id});
   assert.equal(booking.status,201,JSON.stringify(booking.body));
   const bill=(await request("billing")).body.data.find(row=>row.shipment_id===booking.body.data.id);
   assert.equal(bill.amount,quote.body.data.total);
+  assert.equal(bill.line_items.find(l=>l.code==="cod_fee")?.amount,mode === "COD" ? 80 : undefined);
+  assert.equal(bill.line_items.some(l=>l.code==="fm"),false);
 }
 const creditTarget = sql.prepare("SELECT id, shipment_id FROM weight_reconciliations WHERE shipment_id=?").get(editedInvoice.shipment_id);
 sql.prepare("INSERT INTO weight_reconciliation_tickets (id,reconciliation_id,shipment_id,client_id,status) VALUES (?,?,?,'mock','open')").run("credit-ticket",creditTarget.id,creditTarget.shipment_id);
