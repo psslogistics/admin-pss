@@ -7749,6 +7749,10 @@ const worker = {
          if (payload.provider_managed === true && !shipment) return error("VALIDATION_ERROR", "Provider-managed pickup requests must be linked to a shipment", 400, id, headers);
         const key = request.headers.get("Idempotency-Key"); if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
         const existing = await idempotentResponse(env, key, clientId, "POST /v1/pickups", requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
+        // Trackon's verified feature is read-only tracking. Preserve cached
+        // historical responses, but don't create a new local pickup/attempt
+        // for a carrier booking contract that cannot be submitted.
+        if (provider === "trackon") return error("TRACKON_PICKUP_NOT_VERIFIED", "Trackon pickup scheduling is unavailable in PSS. Use its existing carrier portal.", 409, id, headers);
         const manifestShipmentIds = payload.selection_mode === "manifested" || Array.isArray(payload.shipment_ids)
           ? Array.from(new Set((Array.isArray(payload.shipment_ids) ? payload.shipment_ids : []).filter((value): value is string => typeof value === "string" && Boolean(value.trim())).map((value) => value.trim())))
           : [];
@@ -7890,6 +7894,9 @@ const worker = {
           if (wantsProviderRetry && (pickup.provider_reference || pickup.status !== "failed" || /timeout|network|unknown|invalid_json|transport/i.test(String(pickup.provider_error_code ?? "")+" "+String(pickup.failure_reason ?? "")))) return error("PICKUP_CARRIER_ACTION_REQUIRED","Retry only after confirming the courier rejected the original pickup and no pickup reference was issued.",409,id,headers);
         }
         if (wantsProviderRetry) {
+          // A tracking-only activation never enables pickup retries. Keep
+          // historical reads and allowed local status actions unchanged.
+          if (pickup.provider === "trackon") return error("TRACKON_PICKUP_NOT_VERIFIED", "Trackon pickup scheduling is unavailable in PSS. Use its existing carrier portal.", 409, id, headers);
           if (!pickup.provider || !pickup.provider_account_id) return error("PROVIDER_ACCOUNT_UNAVAILABLE", "This pickup has no active provider account and cannot be retried", 409, id, headers);
           const retryAccount = await env.DB.prepare("SELECT pa.id FROM provider_accounts pa LEFT JOIN provider_account_client_policies p ON p.provider_account_id = pa.id AND p.client_id = ? WHERE pa.id = ? AND pa.provider = ? AND pa.status = 'active' AND (pa.client_id = ? OR (p.client_id = ? AND p.enabled = 1)) LIMIT 1").bind(pickup.client_id, pickup.provider_account_id, pickup.provider, pickup.client_id, pickup.client_id).first<{ id: string }>();
           if (!retryAccount) return error("PROVIDER_ACCOUNT_UNAVAILABLE", "The pickup courier account is no longer active for this client", 409, id, headers);
