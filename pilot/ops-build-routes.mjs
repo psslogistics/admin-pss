@@ -23,9 +23,9 @@ export function chunksFromManifest(text,route){
   const data=JSON.parse(text.trimEnd().slice(prefix.length,-1));
   if(!data.clientModules||typeof data.clientModules!=="object")throw Error("Missing client modules in build manifest");
   const chunks=new Set();
-  for(const module of Object.values(data.clientModules)){
-    if(!Array.isArray(module?.chunks))continue;
-    for(const item of module.chunks){
+  for(const clientModule of Object.values(data.clientModules)){
+    if(!Array.isArray(clientModule?.chunks))continue;
+    for(const item of clientModule.chunks){
       if(typeof item!=="string"||!item.endsWith(".js"))continue;
       if(!/^static\/chunks\/[A-Za-z0-9_./%()+\[\]-]+\.js$/.test(item)||item.split("/").some(p=>p===".."||p==="."))throw Error("Unexpected static asset path");
       chunks.add(item);

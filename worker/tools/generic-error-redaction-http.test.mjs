@@ -32,9 +32,9 @@ class D1 {
  const pc=new Set(this.sql.prepare('PRAGMA table_info(pickup_requests)').all().map(x=>x.name));for(const col of ['provider_reference','status','requested_date','requested_time_slot'])if(!pc.has(col))this.sql.exec('ALTER TABLE pickup_requests ADD COLUMN '+col+' TEXT');
  this.sql.exec('CREATE TABLE IF NOT EXISTS pricing_provider_costs(shipment_id TEXT,provider_status TEXT)');this.sql.prepare("INSERT INTO shipments(id,client_id,pss_reference,status,provider,is_test) VALUES (?,'fixture-client','fixture-reference','booked',NULL,0)").run(FIXTURE_ID);
  }
- prepare(query){const d=this;const bind=(...args)=>({bind,
- first:async()=>{if(query.startsWith('INSERT INTO request_rate_limits')&&d.rateFailure)throw new Error(d.rateFailure);return d.sql.prepare(query).get(...args)??null},
- all:async()=>({results:d.sql.prepare(query).all(...args)}),run:async()=>({success:true,meta:{changes:Number(d.sql.prepare(query).run(...args).changes)}}),
+ prepare(query){const bind=(...args)=>({bind,
+ first:async()=>{if(query.startsWith('INSERT INTO request_rate_limits')&&this.rateFailure)throw new Error(this.rateFailure);return this.sql.prepare(query).get(...args)??null},
+ all:async()=>({results:this.sql.prepare(query).all(...args)}),run:async()=>({success:true,meta:{changes:Number(this.sql.prepare(query).run(...args).changes)}}),
  });return bind()}
  async batch(stmts){this.sql.exec('BEGIN');try{const result=[];for(const s of stmts)result.push(await s.run());this.sql.exec('COMMIT');return result}catch(e){this.sql.exec('ROLLBACK');throw e}}
 }

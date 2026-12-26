@@ -75,7 +75,7 @@ async function setup() {
 
 let sourceWaiters=[], sourceGateTarget=0;
 function sourceGate(count){sourceGateTarget=count;sourceWaiters=[];}
-function authFetch(input, init) {
+function authFetch(input) {
   const url = String(input);
   if (url.includes("/rest/v1/rpc/get_auth_context")) return Promise.resolve(jsonResponse({ user_id: USER_ID, profile_status: "active", employment_status: "active", roles: [{ role_code: "super_admin", scope: "system" }], permissions: [], active_client_ids: [CLIENT_ID], audience: "system" }));
   if (url.includes("/rest/v1/rate_cards") && url.includes("normalized_matrix_json")) {

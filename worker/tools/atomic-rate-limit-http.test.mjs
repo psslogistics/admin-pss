@@ -22,10 +22,10 @@ class D1 {
  this.sql.exec('CREATE TABLE IF NOT EXISTS pricing_provider_costs(shipment_id TEXT,provider_status TEXT)');
  }
  async batch(stmts){this.sql.exec("BEGIN");try{const result=[];for(const stmt of stmts)result.push(await stmt.run());this.sql.exec("COMMIT");return result}catch(e){this.sql.exec("ROLLBACK");throw e}}
- prepare(query){const d=this;const bind=(...v)=>({bind,
- first:async()=>{if(query.startsWith('INSERT INTO request_rate_limits')){d.counts.rateAttempts++;const row=d.sql.prepare(query).get(...v)??null;if(row)d.counts.rateAdmitted++;if(d.pauseRate)await d.pauseRate();return row}if(query.startsWith('SELECT request_count FROM request_rate_limits'))d.counts.rateSelects++;return d.sql.prepare(query).get(...v)??null},
- all:async()=>({results:d.sql.prepare(query).all(...v)}),
- run:async()=>{const result=d.sql.prepare(query).run(...v);if(query.startsWith('INSERT INTO request_rate_limits'))assert.fail('rate decision must use atomic RETURNING');if(query.startsWith('INSERT INTO api_key_usage'))d.counts.usageInserts++;if(query.startsWith('UPDATE api_keys SET last_used_at'))d.counts.keyLastUsed++;return {success:true,meta:{changes:Number(result.changes)}}}
+ prepare(query){const bind=(...v)=>({bind,
+ first:async()=>{if(query.startsWith('INSERT INTO request_rate_limits')){this.counts.rateAttempts++;const row=this.sql.prepare(query).get(...v)??null;if(row)this.counts.rateAdmitted++;if(this.pauseRate)await this.pauseRate();return row}if(query.startsWith('SELECT request_count FROM request_rate_limits'))this.counts.rateSelects++;return this.sql.prepare(query).get(...v)??null},
+ all:async()=>({results:this.sql.prepare(query).all(...v)}),
+ run:async()=>{const result=this.sql.prepare(query).run(...v);if(query.startsWith('INSERT INTO request_rate_limits'))assert.fail('rate decision must use atomic RETURNING');if(query.startsWith('INSERT INTO api_key_usage'))this.counts.usageInserts++;if(query.startsWith('UPDATE api_keys SET last_used_at'))this.counts.keyLastUsed++;return {success:true,meta:{changes:Number(result.changes)}}}
  });return bind()}
 }
 function fixture(){const DB=new D1();const key='synthetic-only-api-'+randomUUID(),key2='synthetic-only-api-'+randomUUID();const seed=DB.sql.prepare("INSERT INTO api_keys(id,client_id,name,key_prefix,key_hash,status,created_by_user_id) VALUES (?,'fixture-client','synthetic','fixture',?,'active','fixture')");seed.run('key-a',hash(key));seed.run('key-b',hash(key2));for(const id of ['key-a','key-b'])for(const scope of ['tracking.read','shipments.read'])DB.sql.prepare('INSERT INTO api_key_scopes VALUES (?,?)').run(id,scope);const pending=[];const ctx={waitUntil(p){pending.push(Promise.resolve(p))},passThroughOnException(){}};const env={DB,ENVIRONMENT:'staging',ENABLE_PROVIDER_CALLS:'false'};
