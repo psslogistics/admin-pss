@@ -103,11 +103,11 @@ function ProviderCard({ provider, state }: { provider: string; state: ProviderSt
   const Icon = healthy ? CheckCircle2 : blocked ? XCircle : health === "degraded" ? AlertTriangle : CircleHelp;
   const tone = healthy ? "text-emerald-600" : blocked ? "text-destructive" : health === "degraded" ? "text-amber-600" : "text-muted-foreground";
   return <article className="rounded-lg border border-border/70 p-3">
-    <div className="flex items-center justify-between gap-2"><div className="flex items-center gap-2"><Icon className={`size-4 ${tone}`} /><h3 className="text-sm font-semibold capitalize">{provider}</h3></div><span className="rounded-full bg-muted px-2 py-1 text-[10px] font-semibold capitalize">{state.enabled ? health : state.configured ? "disabled" : "not configured"}</span></div>
+    <div className="flex items-center justify-between gap-2"><div className="flex items-center gap-2"><Icon className={`size-4 ${tone}`} /><h3 className="text-sm font-semibold capitalize">{provider}</h3></div><span className="rounded-full bg-muted px-2 py-1 text-xs font-semibold capitalize">{state.enabled ? health : state.configured ? "disabled" : "not configured"}</span></div>
     <dl className="mt-3 grid gap-2 text-xs"><div className="flex justify-between gap-3"><dt className="text-muted-foreground">Provider calls</dt><dd className="font-medium">{state.enabled ? "Enabled" : "Unavailable"}</dd></div><div className="flex justify-between gap-3"><dt className="text-muted-foreground">Webhooks</dt><dd className="font-medium">{state.webhook_configured ? "Configured" : "Not configured"}</dd></div>{state.last_checked_at && <div className="flex justify-between gap-3"><dt className="text-muted-foreground">Last checked</dt><dd className="font-medium">{formatDate(state.last_checked_at)}</dd></div>}</dl>
-    {!!state.activation_blockers?.length && <div className="mt-3 rounded-md bg-amber-500/10 p-2 text-[11px] text-amber-800 dark:text-amber-200"><span className="font-semibold">Needs attention:</span> {state.activation_blockers.map(label).join(", ")}</div>}
-    {state.last_error_code && <p className="mt-2 text-[11px] text-destructive">Latest provider issue: {label(state.last_error_code)}</p>}
-    {!!state.capabilities?.length && <p className="mt-2 text-[11px] text-muted-foreground">Capabilities: {state.capabilities.map(label).join(", ")}</p>}
+    {!!state.activation_blockers?.length && <div className="mt-3 rounded-md bg-amber-500/10 p-2 text-sm text-amber-800 dark:text-amber-200"><span className="font-semibold">Needs attention:</span> {state.activation_blockers.map(label).join(", ")}</div>}
+    {state.last_error_code && <p className="mt-2 text-sm text-destructive">Latest provider issue: {label(state.last_error_code)}</p>}
+    {!!state.capabilities?.length && <p className="mt-2 text-sm text-muted-foreground">Capabilities: {state.capabilities.map(label).join(", ")}</p>}
   </article>;
 }
 
