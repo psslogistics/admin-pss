@@ -3275,7 +3275,7 @@ function providerPaymentFlags(value: Record<string, unknown> | null | undefined)
 }
 
 
-type TrackonShipment = { id: string; client_id: string; provider_account_id: string; tracking_number: string | null; provider_reference: string | null; status: string; credential_secret_name: string; account_name: string };
+type TrackonShipment = { id: string; client_id: string; provider_account_id: string; tracking_number: string | null; provider_reference: string | null; status: string; is_test: number; credential_secret_name: string; account_name: string };
 function trackonConfiguredAccount(env: Env, name: unknown, secretName: unknown) {
   if (!verifiedTrackonTrackingEndpoint(env) || typeof name !== "string" || name !== env.TRACKON_TRACKING_VERIFIED_ACCOUNT || typeof secretName !== "string" || !/^TRACKON_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/.test(secretName)) return null;
   return parseTrackonAccountCredential((env as unknown as Record<string, unknown>)[secretName]);
@@ -3294,13 +3294,16 @@ async function scopedTrackonTracking(env: Env, operation: string, payload: Recor
   // Public unimported AWBs, arbitrary IDs, missing assignments and global
   // fallback credentials must never be submitted to an account-backed lookup.
   if (!clientId || !shipmentId || !accountId) return { enabled: false, status: "disabled" as const, reason: "Trackon live tracking requires a stored client shipment and its exact courier account" };
-  const scopeQuery=`SELECT s.id,s.client_id,s.provider_account_id,s.tracking_number,s.provider_reference,s.status,pa.credential_secret_name,pa.account_name
+  // This is a server-computed audience restriction, never a client payload choice.
+  const hideTestData=payload.trackon_requires_non_test===true ? 1 : 0;
+  const scopeQuery=`SELECT s.id,s.client_id,s.provider_account_id,s.tracking_number,s.provider_reference,s.status,COALESCE(s.is_test,0) AS is_test,pa.credential_secret_name,pa.account_name
     FROM shipments s JOIN provider_accounts pa ON pa.id=s.provider_account_id
     JOIN provider_account_client_policies p ON p.provider_account_id=pa.id AND p.client_id=s.client_id
     WHERE s.id=? AND s.client_id=? AND s.provider_account_id=? AND s.provider='trackon' AND pa.provider='trackon'
       AND (pa.client_id IS NULL OR pa.client_id=s.client_id) AND pa.status='active' AND pa.activation_status='ready'
-      AND pa.available_for_clients=1 AND pa.tracking_enabled=1 AND p.enabled=1 LIMIT 1`;
-  const loadShipment=()=>env.DB.prepare(scopeQuery).bind(shipmentId,clientId,accountId).first<TrackonShipment>();
+      AND pa.available_for_clients=1 AND pa.tracking_enabled=1 AND p.enabled=1
+      AND (?=0 OR COALESCE(s.is_test,0)=0) LIMIT 1`;
+  const loadShipment=()=>env.DB.prepare(scopeQuery).bind(shipmentId,clientId,accountId,hideTestData).first<TrackonShipment>();
   const shipment=await loadShipment();
   if(!shipment) return { enabled: false, status: "disabled" as const, reason: "Trackon shipment or client courier policy is unavailable" };
   const credentials=trackonConfiguredAccount(env,shipment.account_name,shipment.credential_secret_name);
@@ -3311,7 +3314,7 @@ async function scopedTrackonTracking(env: Env, operation: string, payload: Recor
   await env.DB.prepare("INSERT INTO integration_requests (id,provider,client_id,operation,provider_request_id,status,attempt_count) VALUES (?,'trackon',?,'tracking',?,'pending',1)").bind(integrationId,clientId,requestIdValue).run();
   const result=await fetchTrackonTracking(endpoint,credentials,reference,timeoutMsOverride??5000);
   const latestShipment=await loadShipment();
-  const sameScope=Boolean(latestShipment&&latestShipment.credential_secret_name===shipment.credential_secret_name&&latestShipment.account_name===shipment.account_name&&latestShipment.tracking_number===shipment.tracking_number&&latestShipment.provider_reference===shipment.provider_reference);
+  const sameScope=Boolean(latestShipment&&latestShipment.credential_secret_name===shipment.credential_secret_name&&latestShipment.account_name===shipment.account_name&&latestShipment.tracking_number===shipment.tracking_number&&latestShipment.provider_reference===shipment.provider_reference&&latestShipment.is_test===shipment.is_test);
   // Recheck after the await and repeat the same authorization predicate in
   // every write. Revoked/retargeted accounts cannot receive old network results.
   const guard=`EXISTS (SELECT 1 FROM shipments s JOIN provider_accounts pa ON pa.id=s.provider_account_id
@@ -3319,8 +3322,8 @@ async function scopedTrackonTracking(env: Env, operation: string, payload: Recor
     WHERE s.id=? AND s.client_id=? AND s.provider_account_id=? AND s.provider='trackon' AND pa.provider='trackon'
       AND (pa.client_id IS NULL OR pa.client_id=s.client_id) AND pa.status='active' AND pa.activation_status='ready'
       AND pa.available_for_clients=1 AND pa.tracking_enabled=1 AND p.enabled=1 AND pa.account_name=? AND pa.credential_secret_name=?
-      AND s.tracking_number IS ? AND s.provider_reference IS ?)`;
-  const guardArgs=[shipmentId,clientId,accountId,shipment.account_name,shipment.credential_secret_name,shipment.tracking_number,shipment.provider_reference];
+      AND s.tracking_number IS ? AND s.provider_reference IS ? AND COALESCE(s.is_test,0)=?)`;
+  const guardArgs=[shipmentId,clientId,accountId,shipment.account_name,shipment.credential_secret_name,shipment.tracking_number,shipment.provider_reference,shipment.is_test];
   const fail=async(code:string,httpStatus:number)=>{
     const message=code==="TRACKON_SCOPE_CHANGED"?"Trackon account assignment changed during tracking; no result applied":code==="TRACKON_STALE_RESPONSE"?"Trackon returned older tracking data; current state retained":"Trackon live tracking could not be verified; current state retained";
     await env.DB.batch([
@@ -3357,7 +3360,7 @@ async function scopedTrackonTracking(env: Env, operation: string, payload: Recor
     error_code=CASE WHEN ${guard} THEN NULL ELSE 'TRACKON_SCOPE_CHANGED' END,updated_at=CURRENT_TIMESTAMP WHERE id=?`).bind(...guardArgs,...guardArgs,integrationId));
   await env.DB.batch(statements);
   const final=await loadShipment();
-  if(!final||final.credential_secret_name!==shipment.credential_secret_name||final.account_name!==shipment.account_name||final.tracking_number!==shipment.tracking_number||final.provider_reference!==shipment.provider_reference) return {enabled:true,status:"failed" as const,providerStatus:result.httpStatus,error:"Trackon scope changed; refresh the assigned shipment",error_code:"TRACKON_SCOPE_CHANGED"};
+  if(!final||final.credential_secret_name!==shipment.credential_secret_name||final.account_name!==shipment.account_name||final.tracking_number!==shipment.tracking_number||final.provider_reference!==shipment.provider_reference||final.is_test!==shipment.is_test) return {enabled:true,status:"failed" as const,providerStatus:result.httpStatus,error:"Trackon scope changed; refresh the assigned shipment",error_code:"TRACKON_SCOPE_CHANGED"};
   // Stored shipment status remains authoritative when an otherwise valid
   // response contains historical events or a disallowed terminal transition.
   return {enabled:true,status:"accepted" as const,providerStatus:result.httpStatus,normalized_status:final.status,provider_account_id:accountId,tracking_events:result.events.map(e=>({status:e.status,location:e.location,description:e.description,event_time:e.eventTime,source:"provider:trackon"}))};
@@ -7565,12 +7568,22 @@ const worker = {
             }, id, shipment.client_id);
           }
           const trackonRefreshDenied = provider === "trackon" && auth.audience === "employee" && !hasScope(auth,"tracking.refresh");
-          const providerResult = trackonRefreshDenied ? {enabled:false,status:"not_requested" as const} : provider ? await safeProviderRequest(env, provider, "tracking", { shipment_id: String(shipment.id), tracking_number: shipment.tracking_number, lr_number: shipment.lr_number, provider_reference: shipment.provider_reference, provider_account_id: providerAccountId }, id, shipment.client_id) : { enabled: false, status: "not_requested" as const };
+          const providerResult = trackonRefreshDenied ? {enabled:false,status:"not_requested" as const} : provider ? await safeProviderRequest(env, provider, "tracking", { shipment_id: String(shipment.id), tracking_number: shipment.tracking_number, lr_number: shipment.lr_number, provider_reference: shipment.provider_reference, provider_account_id: providerAccountId, ...(provider === "trackon" ? { trackon_requires_non_test: hidesClientTestData(auth) } : {}) }, id, shipment.client_id) : { enabled: false, status: "not_requested" as const };
           // safeProviderRequest persists a new normalized event before returning.
           // Read the timeline after that provider call so the Client receives the
           // picked-up/in-transit event in the same response.
-          const events = await env.DB.prepare("SELECT * FROM tracking_events WHERE shipment_id = ? ORDER BY event_time ASC").bind(String(shipment.id)).all();
-          return json({ ok: true, data: events.results, provider_status: providerResult.status }, 200, headers);
+          // Revalidate the original tenant and this actor's visibility in the
+          // same SQL snapshot as the timeline. The awaited carrier refresh
+          // may race a tenant reassignment or QA classification. A left join
+          // intentionally distinguishes a visible empty timeline from a
+          // shipment that is no longer visible, without a second read race.
+          const timelineVisibility = testDataVisibilityClause(auth, "s");
+          const events = await env.DB.prepare(`SELECT te.* FROM shipments s
+            LEFT JOIN tracking_events te ON te.shipment_id = s.id
+            WHERE s.id = ? AND s.client_id = ?${timelineVisibility ? ` AND ${timelineVisibility}` : ""} ORDER BY te.event_time ASC`)
+            .bind(String(shipment.id), shipment.client_id).all<Record<string, unknown>>();
+          if (!events.results.length) return error("NOT_FOUND", "Shipment not found", 404, id, headers);
+          return json({ ok: true, data: events.results.filter(event => event.shipment_id !== null), provider_status: providerResult.status }, 200, headers);
         }
         const clientName = auth.accessToken
           ? (await supabaseGet<{ id: string; legal_name: string }>(env, `client_accounts?id=eq.${encodeURIComponent(shipment.client_id)}&select=id,legal_name`, auth.accessToken))[0]?.legal_name

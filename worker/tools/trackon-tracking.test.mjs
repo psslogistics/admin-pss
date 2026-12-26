@@ -68,7 +68,7 @@ const bundle=await build({stdin:{contents:(await readFile(source,"utf8"))+"\nexp
 const {default:worker,providerRequest}=await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 class D1 {
  constructor(){this.sql=new DatabaseSync(":memory:");}
- prepare(query){const db=this.sql;const bind=(...values)=>({bind,first:async()=>db.prepare(query).get(...values)??null,all:async()=>({results:db.prepare(query).all(...values)}),run:()=>({success:true,meta:{changes:Number(db.prepare(query).run(...values).changes)}})});return bind();}
+ prepare(query){const db=this.sql;const bind=(...values)=>({bind,first:async()=>{if(this.beforeScopedLoad&&query.includes("SELECT s.id,s.client_id,s.provider_account_id,s.tracking_number,s.provider_reference,s.status")){const action=this.beforeScopedLoad;this.beforeScopedLoad=null;action();}return db.prepare(query).get(...values)??null;},all:async()=>({results:db.prepare(query).all(...values)}),run:()=>({success:true,meta:{changes:Number(db.prepare(query).run(...values).changes)}})});return bind();}
  async batch(statements){if(this.beforeBatch){const f=this.beforeBatch;this.beforeBatch=null;f();}this.sql.exec("BEGIN");try{const result=statements.map(s=>s.run());this.sql.exec("COMMIT");return result;}catch(e){this.sql.exec("ROLLBACK");throw e;}}
 }
 async function fixture(t){
@@ -195,4 +195,59 @@ test("revoked assignment while carrier request or DB batch is in flight cannot p
  f.db.sql.prepare("UPDATE provider_account_client_policies SET enabled=1 WHERE client_id='client-a'").run();f.setReply(providerJson);
  f.db.beforeBatch=()=>{f.db.sql.prepare("UPDATE shipments SET provider_account_id='foreign-account' WHERE id='own'").run();};
  const raced=await f.get();assert.equal(raced.body.provider_status,"failed");assert.equal(f.eventCount(),0);assert.equal(f.own().status,"booked");
+});
+test("tracking timeline remains scoped when shipment tenant changes during a refresh", async t => {
+ const f = await fixture(t);
+ f.setReply(() => {
+   f.db.sql.prepare("UPDATE shipments SET client_id='client-b',provider_account_id='foreign-account' WHERE id='own'").run();
+   f.db.sql.prepare("INSERT INTO tracking_events(id,shipment_id,status,description) VALUES ('foreign-event','own','delivered','foreign-tenant synthetic event')").run();
+   return providerJson();
+ });
+ const result=await f.get();
+ assert.equal(result.status,404,JSON.stringify(result));
+ assert.ok(!JSON.stringify(result.body).includes("foreign-tenant synthetic event"));
+ assert.equal(f.integration().error_code,"TRACKON_SCOPE_CHANGED");
+ assert.equal(f.eventCount(),1,"no Trackon response events persisted");
+});
+test("production-client tracking cannot return QA history after reclassification during refresh", async t => {
+ const f = await fixture(t);
+ f.setReply(() => {
+   f.db.sql.prepare("UPDATE shipments SET is_test=1 WHERE id='own'").run();
+   f.db.sql.prepare("INSERT INTO tracking_events(id,shipment_id,status,description,event_time) VALUES ('qa-event','own','booked','hidden synthetic QA event','2026-12-18T00:00:00Z')").run();
+   return providerJson();
+ });
+ const result=await f.get();
+ assert.equal(result.status,404,JSON.stringify(result));
+ assert.ok(!JSON.stringify(result.body).includes("hidden synthetic QA event"));
+ assert.equal(f.integration().error_code,"TRACKON_SCOPE_CHANGED");
+ assert.equal(f.eventCount(),1,"no response events applied across QA transition");
+});
+
+test("production tracking rechecks visibility before an account-bound carrier call", async t => {
+ const f=await fixture(t);
+ f.db.beforeScopedLoad=()=>f.db.sql.prepare("UPDATE shipments SET is_test=1 WHERE id='own'").run();
+ const result=await f.get();
+ assert.equal(result.status,404,JSON.stringify(result));
+ assert.equal(f.calls(),0,"no provider request after hiding a shipment");
+ assert.equal(f.eventCount(),0);
+});
+test("QA reclassification inside the write batch cannot persist stale tracking events", async t => {
+ const f=await fixture(t);
+ f.db.beforeBatch=()=>f.db.sql.prepare("UPDATE shipments SET is_test=1 WHERE id='own'").run();
+ const result=await f.get();
+ assert.equal(result.status,404,JSON.stringify(result));
+ assert.equal(f.integration().error_code,"TRACKON_SCOPE_CHANGED");
+ assert.equal(f.eventCount(),0);
+ assert.equal(f.own().status,"booked");
+});
+test("visible empty timelines stay 200 and authorized staff QA tracking remains scoped", async t => {
+ const f=await fixture(t);
+ f.env.TRACKON_TRACKING_CONTRACT_VERIFIED="false";
+ const empty=await f.get();assert.equal(empty.status,200);assert.deepEqual(empty.body.data,[]);
+ f.db.sql.prepare("UPDATE shipments SET is_test=1 WHERE id='own'").run();
+ assert.equal((await f.get()).status,404);
+ const reader=await f.get(undefined,"reader");assert.equal(reader.status,200);assert.deepEqual(reader.body.data,[]);assert.equal(reader.body.provider_status,"not_requested");
+ f.env.TRACKON_TRACKING_CONTRACT_VERIFIED="true";
+ const staff=await f.get(undefined,"refresher");assert.equal(staff.status,200);assert.equal(staff.body.provider_status,"accepted");assert.equal(staff.body.data.length,2);
+ assert.equal(f.eventCount(),2);assert.equal((await f.get()).status,404);
 });
