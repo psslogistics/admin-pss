@@ -96,6 +96,8 @@ jobs:
       - name: Verify document upload idempotency and bounded dataset source
         timeout-minutes: 5
         run: node --experimental-strip-types --test worker/tools/document-upload-concurrency-http.test.mjs
+      - name: Verify API access request review and single-use key claims
+        run: node --experimental-strip-types --test worker/tools/api-access-requests-http.test.mjs
       - name: Verify atomic rate admission and route inventory
         timeout-minutes: 5
         run: node --experimental-strip-types --test worker/tools/atomic-rate-limit-http.test.mjs worker/tools/rate-limit-paths-contract.test.mjs

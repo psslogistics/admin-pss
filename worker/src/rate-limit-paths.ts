@@ -7,6 +7,10 @@ export const UNKNOWN_AUTHENTICATED_PATH_BUCKET="unknown-authenticated-path-v1";
 export const KNOWN_STATIC_RATE_PATHS=[
   "/activity",
   "/addresses",
+  "/api-access-requests",
+  "/api-access-requests/cancel",
+  "/api-access-requests/claim",
+  "/api-access-requests/review",
   "/api-keys",
   "/billing",
   "/client-courier-capabilities",

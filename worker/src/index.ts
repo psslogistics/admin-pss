@@ -10461,6 +10461,102 @@ const worker = {
         dashboardSummaryCache.clear();
         return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
       }
+      // Client API-access workflow: only the original active client member can claim,
+      // and only a freshly verified Super Admin may approve an exact request.
+      if (route === "/api-access-requests" || route === "/api-access-requests/review" || route === "/api-access-requests/claim" || route === "/api-access-requests/cancel") {
+        if (auth.kind !== "user" || !auth.accessToken || !auth.userId) return error("FORBIDDEN", "A signed-in portal user is required", 403, id, headers);
+        const fresh = await loadUserAuth(env, auth.accessToken);
+        if (!fresh || fresh.userId !== auth.userId) return error("FORBIDDEN", "Current account access could not be verified", 403, id, headers);
+        const actor = fresh.userId!;
+        const admin = fresh.system && fresh.roles.has("super_admin");
+        const clientMember = !fresh.system && fresh.audience === "client" && fresh.roles.has("client");
+        const approvedScopes = new Set(["shipments.read","tracking.read","shipments.create","quotes.create","pickups.read","pickups.create","documents.read"]);
+        const validScopes = (value: unknown): string[] | null => {
+          if (!Array.isArray(value) || value.length < 1 || value.length > approvedScopes.size || value.some(s => typeof s !== "string" || !approvedScopes.has(s))) return null;
+          return [...new Set(value as string[])].sort();
+        };
+        const fields = "id,client_id,requested_by_user_id,name,purpose,requested_scopes_json,status,reviewed_at,decision_note,claim_by,key_expires_at,api_key_id,claimed_at,created_at,(SELECT key_prefix FROM api_keys WHERE id=api_access_requests.api_key_id AND client_id=api_access_requests.client_id) AS key_prefix,(SELECT CASE WHEN status='active' AND expires_at IS NOT NULL AND datetime(expires_at)<=CURRENT_TIMESTAMP THEN 'expired' ELSE status END FROM api_keys WHERE id=api_access_requests.api_key_id AND client_id=api_access_requests.client_id) AS key_status";
+        type AccessRow = { id: string; client_id: string; requested_by_user_id: string; name: string; purpose: string; requested_scopes_json: string; status: string; claim_by: string | null; key_expires_at: string | null; api_key_id: string | null };
+        const display = (row: AccessRow) => ({...row, status: row.status === "approved" && row.claim_by && Date.parse(row.claim_by) <= Date.now() ? "expired" : row.status, scopes: JSON.parse(row.requested_scopes_json) as string[]});
+        const lookup = (requestId: string) => env.DB.prepare("SELECT " + fields + " FROM api_access_requests WHERE id=?").bind(requestId).first<AccessRow>();
+        const eligible = async (clientId: string) => {
+          const token = auth.accessToken!;
+          const [account,kyc] = await Promise.all([
+            supabaseGet<{id:string;status:string}>(env, "client_accounts?id=eq." + encodeURIComponent(clientId) + "&status=eq.active&select=id,status", token),
+            supabaseGet<{status:string}>(env, "client_kyc_profiles?client_id=eq." + encodeURIComponent(clientId) + "&select=status&limit=2", token)
+          ]);
+          return account.length===1 && account[0].id===clientId && account[0].status==="active" && kyc.length===1 && kyc[0].status==="approved";
+        };
+        if (route === "/api-access-requests" && request.method === "GET") {
+          if (!admin && !clientMember) return error("FORBIDDEN","API access requests are restricted to clients and Super Admin",403,id,headers);
+          const status = url.searchParams.get("status") || "";
+          const allowed = ["pending","approved","rejected","cancelled","claimed","expired"];
+          if (status && !allowed.includes(status)) return error("VALIDATION_ERROR","Invalid request status",400,id,headers);
+          const requestedClient = url.searchParams.get("client_id") || "";
+          if (!admin && requestedClient && !fresh.clientIds.has(requestedClient)) return error("FORBIDDEN","Client access denied",403,id,headers);
+          if (!admin && !fresh.clientIds.size) return json({ok:true,data:[],request_id:id},200,headers);
+          const where: string[] = []; const args: string[] = [];
+          if (!admin) { where.push("requested_by_user_id=?"); args.push(actor); where.push("client_id IN (" + [...fresh.clientIds].map(()=>"?").join(",") + ")"); args.push(...fresh.clientIds); }
+          if (requestedClient) { where.push("client_id=?"); args.push(requestedClient); }
+          if (status) { if(status==="expired"){where.push("(status='expired' OR (status='approved' AND datetime(claim_by)<=CURRENT_TIMESTAMP))");}else if(status==="approved"){where.push("status='approved' AND datetime(claim_by)>CURRENT_TIMESTAMP");}else{where.push("status=?");args.push(status);} }
+          const results = await env.DB.prepare("SELECT " + fields + " FROM api_access_requests" + (where.length?" WHERE "+where.join(" AND "):"") + " ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, created_at DESC,id DESC LIMIT 100").bind(...args).all<AccessRow>();
+          return json({ok:true,data:results.results.map(display),request_id:id},200,headers);
+        }
+        if (request.method !== "POST") return error("METHOD_NOT_ALLOWED","Unsupported API access request method",405,id,headers);
+        if (route === "/api-access-requests/review" ? !admin : !clientMember) return error("FORBIDDEN","This API access action is not permitted",403,id,headers);
+        const payload = await bodyJson(request, 12_000);
+        const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) return error("VALIDATION_ERROR","A valid request ID is required",400,id,headers);
+        if (route === "/api-access-requests") {
+          const clientId = typeof payload.client_id === "string" ? payload.client_id : "";
+          if (!fresh.clientIds.has(clientId)) return error("FORBIDDEN","Choose an assigned client account",403,id,headers);
+          const name = typeof payload.name === "string" ? payload.name.trim() : "";
+          const purpose = typeof payload.purpose === "string" ? payload.purpose.trim() : "";
+          const scopes = validScopes(payload.scopes);
+          if (!name || name.length>120 || !purpose || purpose.length>1000 || !scopes) return error("VALIDATION_ERROR","Provide a name, purpose, and supported integration permissions",400,id,headers);
+          const scopeJson = JSON.stringify(scopes);
+          await env.DB.batch([
+            env.DB.prepare("UPDATE api_access_requests SET status='expired' WHERE client_id=? AND requested_by_user_id=? AND status='approved' AND datetime(claim_by)<=CURRENT_TIMESTAMP").bind(clientId,actor),
+            env.DB.prepare("INSERT OR IGNORE INTO api_access_requests(id,client_id,requested_by_user_id,name,purpose,requested_scopes_json) VALUES(?,?,?,?,?,?)").bind(requestId,clientId,actor,name,purpose,scopeJson)
+          ]);
+          const row = await lookup(requestId);
+          if (!row || row.client_id!==clientId || row.requested_by_user_id!==actor || row.name!==name || row.purpose!==purpose || row.requested_scopes_json!==scopeJson) return error("CONFLICT","An open request already exists, or the request ID was reused. Refresh your requests.",409,id,headers);
+          return json({ok:true,data:display(row),request_id:id},201,headers);
+        }
+        const row = await lookup(requestId);
+        if (!row || (!admin && (row.requested_by_user_id!==actor || !fresh.clientIds.has(row.client_id)))) return error("NOT_FOUND","API access request not found",404,id,headers);
+        if (route === "/api-access-requests/review") {
+          const decision = payload.decision;
+          const note = typeof payload.note === "string" ? payload.note.trim() : "";
+          if (!["approve","reject"].includes(String(decision)) || note.length>500 || (decision==="reject"&&!note)) return error("VALIDATION_ERROR","Select a decision and provide a rejection reason when declining",400,id,headers);
+          if (row.status!=="pending" && !(decision==="reject" && row.status==="approved")) return error("CONFLICT","Request is no longer eligible for review",409,id,headers);
+          if (decision==="approve" && !(await eligible(row.client_id))) return error("KYC_REQUIRED","An active account with approved KYC is required before approval",409,id,headers);
+          const now = Date.now();
+          const result = await env.DB.prepare("UPDATE api_access_requests SET status=?,reviewed_by_user_id=?,reviewed_at=?,decision_note=?,claim_by=?,key_expires_at=? WHERE id=? AND status=?").bind(decision==="approve"?"approved":"rejected",actor,new Date(now).toISOString(),note||null,decision==="approve"?new Date(now+7*86400000).toISOString():null,decision==="approve"?new Date(now+90*86400000).toISOString():null,requestId,row.status).run();
+          if (!result.meta?.changes) return error("CONFLICT","Request was already reviewed, cancelled, or claimed",409,id,headers);
+          return json({ok:true,data:display((await lookup(requestId))!),request_id:id},200,headers);
+        }
+        if (route === "/api-access-requests/cancel") {
+          const result=await env.DB.prepare("UPDATE api_access_requests SET status='cancelled' WHERE id=? AND client_id=? AND requested_by_user_id=? AND status IN ('pending','approved')").bind(requestId,row.client_id,actor).run();
+          if(!result.meta?.changes) return error("CONFLICT","Only pending or approved unclaimed requests may be cancelled",409,id,headers);
+          return json({ok:true,data:display((await lookup(requestId))!),request_id:id},200,headers);
+        }
+        if (row.status!=="approved" || !row.claim_by || Date.parse(row.claim_by)<=Date.now() || !row.key_expires_at || Date.parse(row.key_expires_at)<=Date.now()) return error("CONFLICT","Request is not approved, has expired, or was already claimed. A claimed secret cannot be shown again.",409,id,headers);
+        if (!(await eligible(row.client_id))) return error("KYC_REQUIRED","An active account with approved KYC is required before claiming",409,id,headers);
+        const scopes = validScopes(JSON.parse(row.requested_scopes_json)); if (!scopes) return error("VALIDATION_ERROR","The approved permission set is invalid",409,id,headers);
+        const raw = "pss_live_" + crypto.randomUUID().replaceAll("-",""); const keyId=crypto.randomUUID(); const prefix=raw.slice(0,16); const hash=await sha256(raw+(env.API_KEY_PEPPER??""));
+        // D1 batch is atomic. Condition the insert on the still-approved request;
+        // only its winning transaction inserts the key, permissions, and event.
+        const changes=await env.DB.batch([
+          env.DB.prepare("INSERT INTO api_keys(id,client_id,name,key_prefix,key_hash,environment,expires_at,created_by_user_id) SELECT ?,client_id,name,?,?,'live',key_expires_at,? FROM api_access_requests WHERE id=? AND client_id=? AND requested_by_user_id=? AND status='approved' AND datetime(claim_by)>CURRENT_TIMESTAMP AND datetime(key_expires_at)>CURRENT_TIMESTAMP").bind(keyId,prefix,hash,actor,requestId,row.client_id,actor),
+          ...scopes.map(scope=>env.DB.prepare("INSERT INTO api_key_scopes(api_key_id,scope) SELECT id,? FROM api_keys WHERE id=?").bind(scope,keyId)),
+          env.DB.prepare("INSERT INTO api_key_events(id,api_key_id,client_id,event_type,actor_user_id,request_id) SELECT ?,id,client_id,'created',?,? FROM api_keys WHERE id=?").bind(crypto.randomUUID(),actor,id,keyId),
+          env.DB.prepare("UPDATE api_access_requests SET status='claimed',claimed_at=CURRENT_TIMESTAMP,api_key_id=? WHERE id=? AND requested_by_user_id=? AND status='approved' AND EXISTS(SELECT 1 FROM api_keys WHERE id=?)").bind(keyId,requestId,actor,keyId)
+        ]);
+        if (!changes[0]?.meta?.changes) return error("CONFLICT","Request was claimed, cancelled, or expired. A claimed secret cannot be shown again.",409,id,headers);
+        return json({ok:true,data:{id:keyId,key_prefix:prefix,secret:raw,scopes,expires_at:row.key_expires_at},request_id:id},201,{...headers,"cache-control":"no-store"});
+      }
+
       if (route === "/api-keys" && request.method === "GET") {
         if (!hasScope(auth, "api_keys.read")) return error("FORBIDDEN", "API key read permission required", 403, id, headers);
         const rows = auth.system ? await env.DB.prepare("SELECT id, client_id, name, key_prefix, environment, status, expires_at, last_used_at, created_at, revoked_at FROM api_keys ORDER BY created_at DESC LIMIT 100").all() : auth.clientIds.size ? await env.DB.prepare(`SELECT id, client_id, name, key_prefix, environment, status, expires_at, last_used_at, created_at, revoked_at FROM api_keys WHERE client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) ORDER BY created_at DESC LIMIT 100`).bind(...auth.clientIds).all() : { results: [] };
