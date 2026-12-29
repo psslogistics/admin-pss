@@ -5,15 +5,20 @@
 const PROVIDERS = ["delhivery", "ekart", "trackon", "xpressbees", "rivigo"] as const;
 const STATES = ["pending", "succeeded", "failed", "retrying"] as const;
 export type ProviderHealthRow = { id: string; provider: typeof PROVIDERS[number]; status: typeof STATES[number]; error_code: string | null; updated_at: string | null };
-export function latestProviderHealthQuery(clientId?: string) {
-  const args: string[] = [];
-  const selects = PROVIDERS.flatMap(provider => STATES.map(status => {
-    args.push(provider, status, ...(clientId ? [clientId] : []));
-    return `SELECT * FROM (SELECT id, provider, status, error_code, updated_at
-      FROM integration_requests WHERE provider = ? AND status = ?${clientId ? " AND client_id = ?" : ""}
-      ORDER BY updated_at DESC, id DESC LIMIT 1)`;
-  }));
-  return { sql: selects.join(" UNION ALL "), args };
+// D1 permits at most five compound SELECT terms per statement, including
+// statements in a batch. Keep the indexed four-state lookup per provider;
+// execute all five reads in one D1 batch rather than a 20-term compound.
+export function latestProviderHealthQueries(clientId?: string) {
+  return PROVIDERS.map(provider => {
+    const args: string[] = [];
+    const selects = STATES.map(status => {
+      args.push(provider, status, ...(clientId ? [clientId] : []));
+      return `SELECT * FROM (SELECT id, provider, status, error_code, updated_at
+        FROM integration_requests WHERE provider = ? AND status = ?${clientId ? " AND client_id = ?" : ""}
+        ORDER BY updated_at DESC, id DESC LIMIT 1)`;
+    });
+    return { sql: selects.join(" UNION ALL "), args };
+  });
 }
 export function pickLatestProviderHealth(rows: ProviderHealthRow[], preferTerminal: boolean) {
   const selected = new Map<string, ProviderHealthRow>();
@@ -27,9 +32,14 @@ export function pickLatestProviderHealth(rows: ProviderHealthRow[], preferTermin
   return selected;
 }
 export async function latestProviderHealth(db: D1Database, clientId?: string, preferTerminal = false) {
-  const {sql,args} = latestProviderHealthQuery(clientId);
-  const result = await db.prepare(sql).bind(...args).all<ProviderHealthRow>();
-  return pickLatestProviderHealth(result.results, preferTerminal);
+  const statements = latestProviderHealthQueries(clientId).map(({sql,args}) => db.prepare(sql).bind(...args));
+  const results = await db.batch<ProviderHealthRow>(statements);
+  // D1 normally rejects the entire batch on SQL failure. Never hide a
+  // missing/failed result as a healthy or empty provider snapshot.
+  if (results.length !== statements.length || results.some(result => !result.success || !Array.isArray(result.results))) {
+    throw new Error("Provider health query failed");
+  }
+  return pickLatestProviderHealth(results.flatMap(result => result.results), preferTerminal);
 }
 
 // UI availability must reflect the same live gates as providerRequest.
