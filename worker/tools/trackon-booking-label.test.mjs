@@ -32,7 +32,7 @@ test("accepts documented docket only with selected service series and no ambiguo
 });
 const awb="501234567890",origin="https://carrier-fixture.example",prefix="/labels/";
 const label={AwbNo:awb,FileUrl:origin+prefix+"fixture.pdf",ResponseStatus:{ErrorCode:null,Message:"Success",StackTrace:null,Errors:null}};
-test("documented label GET returns only validated private artifact locator",()=>{
+test("documented label metadata returns only validated private artifact locator",()=>{
  assert.deepEqual(buildTrackonLabelParams(awb,credentials),{ok:true,value:{AWBNo:awb,Appkey:"dummy-key",userId:"dummy-user",password:"dummy-password"}});
  assert.equal(buildTrackonLabelParams("not-awb",credentials).ok,false);
  assert.deepEqual(normalizeTrackonLabelResponse(200,label,awb,origin,prefix),{ok:true,value:{awb,privateArtifactUrl:label.FileUrl}});

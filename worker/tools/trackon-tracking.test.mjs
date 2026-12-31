@@ -10,8 +10,8 @@ import { parseTrackonAccountCredential, verifiedTrackonTrackingEndpoint, parseTr
 const root = new URL("../", import.meta.url);
 const credential={userId:"fixture-user",password:"fixture-pass",appKey:"fixture-key"};
 const SECRET=JSON.stringify(credential);
-const endpoint="https://trackon-fixture.invalid/verified-tracking";
-const verified={TRACKON_TRACKING_CONTRACT_VERIFIED:"true",TRACKON_TRACKING_URL:endpoint,TRACKON_TRACKING_VERIFIED_ACCOUNT:"D22808"};
+const endpoint="https://api.trackon.in/CrmApi/t1/AWBTrackingCustomer";
+const verified={TRACKON_TRACKING_TIMEZONE:"Asia/Kolkata",TRACKON_TRACKING_CONTRACT_VERIFIED:"true",TRACKON_TRACKING_URL:endpoint,TRACKON_TRACKING_VERIFIED_ACCOUNT:"D22808"};
 const AWB="00012345";
 const DATE="2026-12-20T04:05:00Z";
 const TRACKED={AWBNo:AWB,success:true,history:[{status:"Booked",eventTime:"2026-12-19T14:05:00+05:30",city:"Delhi"},{status:"In transit",eventTime:DATE,city:"Noida"}]};
@@ -46,7 +46,7 @@ test("strict scan times, exact AWB, normalized status, no arbitrary description 
 });
 test("redirects are rejected, credentials are URL-encoded using legacy contract, bounded transport and no raw provider/error contents",async()=>{
  const e=verifiedTrackonTrackingEndpoint(verified);
- let calls=0;const mock=async(url,init)=>{calls++;const u=new URL(url);assert.equal(u.origin,"https://trackon-fixture.invalid");assert.equal(u.searchParams.get("AWBNo"),AWB);assert.equal(u.searchParams.get("AppKey"),credential.appKey);assert.equal(u.searchParams.get("userID"),credential.userId);assert.equal(u.searchParams.get("Password"),credential.password);assert.equal(init.method,"GET");assert.equal(init.redirect,"error");return providerJson();};
+ let calls=0;const mock=async(url,init)=>{calls++;const u=new URL(url);assert.equal(u.origin+u.pathname,endpoint);assert.equal(u.searchParams.get("AWBNo"),AWB);assert.equal(u.searchParams.get("AppKey"),credential.appKey);assert.equal(u.searchParams.get("userID"),credential.userId);assert.equal(u.searchParams.get("Password"),credential.password);assert.equal(init.method,"GET");assert.equal(init.redirect,"error");return providerJson();};
  assert.equal((await fetchTrackonTracking(e,credential,AWB,50,mock)).ok,true);assert.equal(calls,1);
  for(const [response,code] of [
   [new Response("login",{headers:{"content-type":"text/html"}}),"TRACKON_INVALID_RESPONSE"],
@@ -106,7 +106,7 @@ async function fixture(t){
      const c=authContexts[bearer];return Response.json(c?{...c,user_id:"fixture-"+bearer,profile_status:"active",employment_status:"active"}:{});
    }
    if(url.origin==="https://isolated.supabase.invalid"&&url.pathname==="/rest/v1/client_accounts")return Response.json([{id:"client-a",status:"active"}]);
-   assert.equal(url.origin,"https://trackon-fixture.invalid","No real carrier call or endpoint guessing");assert.equal(url.pathname,"/verified-tracking");assert.equal(url.searchParams.get("AWBNo"),AWB);assert.equal(init.redirect,"error");calls++;return reply();
+   assert.equal(url.origin+url.pathname,endpoint,"Stub accepts only documented URL");assert.equal(url.searchParams.get("AWBNo"),AWB);assert.equal(init.redirect,"error");calls++;return reply();
  };
  const ctx={waitUntil(){},passThroughOnException(){}};
  const get=async (path="shipments/own/tracking",actor="client")=>{
@@ -257,8 +257,9 @@ test("Trackon Customer Tracking PDF: staff refresh binds sibling details, requir
  const scan=(TRACKING_CODE,EVENTTIME)=>({TRACKING_CODE,EVENTDATE:"20/12/2026",EVENTTIME,CURRENT_CITY:"NOIDA",CURRENT_STATUS:"private consignee"});
  const sample={summaryTrack:{AWBNO:AWB,...scan("DDUB","11:57:00")},lstDetails:[scan("DDUB","11:57:00"),scan("MFTD","10:05:00"),scan("BOKN","08:30:00")],ResponseStatus:{ErrorCode:null,Message:"SUCCESS",StackTrace:null,Errors:null}};
  const refresh=()=>f.get("shipments/own/tracking?refresh=1","refresher");
+ delete f.env.TRACKON_TRACKING_TIMEZONE;
  f.setReply(()=>Response.json(sample));
- assert.equal((await refresh()).body.provider_status,"failed");
+ assert.equal((await refresh()).body.provider_status,"not_configured");assert.equal(f.calls(),0);
  f.env.TRACKON_TRACKING_TIMEZONE="Asia/Kolkata";
  for(const patch of [{ResponseStatus:{...sample.ResponseStatus,Message:"FAIL"}}, {lstDetails:[{...sample.lstDetails[1],AWBNo:"foreign"}]}, {lstDetails:[scan("ZZZZ","08:10:00")]}, {lstDetails:[scan("MFTD","12:10:00")]}, {lstDetails:[{...sample.lstDetails[1],EVENTDATE:"31/02/2026"}]}, {lstDetails:[scan("BOKN","11:57:00")]}]){
    f.setReply(()=>Response.json({...sample,...patch}));
@@ -291,4 +292,53 @@ test("December 31 HTTPS tracking contract: GET, minute and second precision, no 
   assert.equal(parseTrackonTrackingResponse(sample(invalid),AWB,credential,Date.now(),"Asia/Kolkata").code,"TRACKON_INVALID_RESPONSE");
  }
  assert.equal(parseTrackonTrackingResponse(sample("11:57"),AWB,credential).code,"TRACKON_INVALID_RESPONSE");
+});
+
+const pilotConfig={TRACKON_TRACKING_CONTRACT_VERIFIED:"false",TRACKON_TEST_ENABLED:"true",TRACKON_TEST_ACCOUNT:"D22808",TRACKON_TEST_AWB:AWB,TRACKON_TRACKING_TIMEZONE:""};
+const probe=async(f,actor="master",body=undefined,suffix="")=>{
+ const response=await worker.fetch(new Request("https://isolated.test/v1/trackon/connection-test"+suffix,{method:"POST",headers:{authorization:actor==="api"?"ApiKey fixture-api-own":"Bearer "+actor},body}),f.env,{waitUntil(){},passThroughOnException(){}});
+ return {status:response.status,cache:response.headers.get("cache-control"),body:await response.json()};
+};
+const proof={summaryTrack:{AWBNO:AWB,TRACKING_CODE:"BOKN",CURRENT_STATUS:"private description"},lstDetails:[],ResponseStatus:{Message:"SUCCESS",Errors:null,ErrorCode:null,StackTrace:null}};
+test("Master check verifies only a preset AWB without enabling live sync, leaking data or creating tracking records",async t=>{
+ const f=await fixture(t);Object.assign(f.env,pilotConfig);
+ const before=f.own();
+ const cap=(await f.get("provider-capabilities","master")).body.data.trackon;
+ assert.equal(cap.connection_test_ready,true);assert.equal(cap.enabled,false);assert.equal(cap.tracking_account,"D22808");
+ assert.ok(cap.activation_blockers.includes("trackon_scan_timezone_unconfirmed"));
+ assert.ok(!cap.activation_blockers.some(x=>x.includes("credentials")));
+ assert.equal(f.calls(),0);
+ for(const actor of ["reader","refresher","api"])assert.equal((await probe(f,actor)).status,403);
+ assert.equal((await probe(f,"master",JSON.stringify({awb:"123"}))).status,400);
+ assert.equal((await probe(f,"master",undefined,"?awb=123")).status,400);
+ assert.equal(f.calls(),0);
+ f.setReply(()=>Response.json(proof));
+ const r=await probe(f,"master","");assert.equal(r.status,200,JSON.stringify(r));assert.match(r.cache,/no-store/);
+ assert.deepEqual(r.body.data,{matched:true,account:"D22808"});
+ for(const text of [AWB,...Object.values(credential),"private description"])assert.equal(JSON.stringify([r,cap]).includes(text),false);
+ assert.equal((await probe(f)).status,429);assert.equal(f.calls(),1);
+ assert.equal((await f.get()).body.provider_status,"not_configured");assert.equal(f.calls(),1);
+ assert.deepEqual(f.own(),before);assert.equal(f.eventCount(),0);assert.equal(f.integration(),undefined);
+});
+test("No pilot by default or with missing binding, foreign account, disabled calls, wrong endpoint or missing approval",async t=>{
+ const f=await fixture(t);assert.equal((await probe(f)).status,409);
+ const base={...f.env,...pilotConfig};
+ for(const patch of [{TRACKON_TEST_AWB:""},{TRACKON_TEST_AWB:"x".repeat(16)},{TRACKON_TEST_ENABLED:"false"},{TRACKON_TEST_ACCOUNT:"OTHER"},{ENABLE_PROVIDER_CALLS:"false"},{TRACKON_TRACKING_URL:"https://wrong.invalid/test"},{TRACKON_CREDENTIALS_JSON_FIXTURE:undefined}]){
+   Object.assign(f.env,base,patch);assert.equal((await probe(f)).status,409);
+ }
+ assert.equal(f.calls(),0);
+});
+test("Test rejects wrong AWB and does not copy the carrier response",async t=>{
+ const f=await fixture(t);Object.assign(f.env,pilotConfig);
+ f.setReply(()=>Response.json({...proof,lstDetails:[{TRACKING_CODE:"DDUB",AWBNO:"foreign"}]}));
+ const r=await probe(f);assert.equal(r.status,502);assert.equal(r.body.error.code,"TRACKON_REFERENCE_MISMATCH");assert.equal(JSON.stringify(r).includes("private description"),false);
+ assert.equal(f.eventCount(),0);
+});
+test("Only documented HTTPS endpoint and unambiguous credential spellings",async()=>{
+ assert.deepEqual(parseTrackonAccountCredential(JSON.stringify({Appkey:credential.appKey,userID:credential.userId,Password:credential.password})),credential);
+ assert.equal(parseTrackonAccountCredential(JSON.stringify({...credential,Password:"conflict"})),null);
+ for(const u of [endpoint+"/",endpoint.replace("api.","other."),endpoint.replace("/t1/","/t2/")]){
+   assert.equal(verifiedTrackonTrackingEndpoint({...verified,TRACKON_TRACKING_URL:u}),null);
+   let called=false;assert.equal((await fetchTrackonTracking(new URL(u),credential,AWB,20,async()=>{called=true})).ok,false);assert.equal(called,false);
+ }
 });

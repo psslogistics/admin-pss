@@ -6,7 +6,7 @@ import { ProviderReadCircuit, providerReadCircuitKey, providerReadOutcome } from
 import { latestProviderHealth, effectiveProviderAvailability } from "./provider-health-query";
 import { resolveWebhookShipment, secureDelhiveryAssetUrl } from "./webhook-scope";
 import { parseIntegrationPage, integrationPageQuery, shapeIntegrationPage, SAFE_WEBHOOK_EVENT_ID_SQL } from "./integration-workspace";
-import { parseTrackonAccountCredential, verifiedTrackonTrackingEndpoint, fetchTrackonTracking } from "./trackon-tracking";
+import { TRACKON_CUSTOMER_URL, testTrackonConnection, parseTrackonAccountCredential, verifiedTrackonTrackingEndpoint, fetchTrackonTracking } from "./trackon-tracking";
 import { employeeWorkspaceOriginSlug, workspaceIdentityMatches } from "../../lib/auth/workspace-host-policy";
 import { changeAuthenticatedPassword } from "./password-change";
 import { CLIENT_CHARGE_PREFIX, COURIER_GST_CODE, COURIER_MIN_WEIGHT_CODE, COURIER_DIVISOR_CODE, COLOADER_WAREHOUSE_PREFIX, SOURCE_REVIEW_RULES, courierChargePrefix, resolveClientChargeOverrides, validateClientChargeOverrides } from "./client-charge-overrides";
@@ -71,6 +71,9 @@ export interface Env extends Omit<Cloudflare.Env, "FUJIYAMA_ENABLE_DELIVERY_CHAL
   TRACKON_TRACKING_CONTRACT_VERIFIED?: string;
   TRACKON_TRACKING_VERIFIED_ACCOUNT?: string;
   TRACKON_TRACKING_TIMEZONE?: string;
+  TRACKON_TEST_ENABLED?: string;
+  TRACKON_TEST_ACCOUNT?: string;
+  TRACKON_TEST_AWB?: string;
   TRACKON_LABEL_URL?: string;
   TRACKON_ENABLE_SHIPMENT_CREATION?: string;
   TRACKON_ENABLE_PICKUP_CREATION?: string;
@@ -3300,9 +3303,29 @@ function providerPaymentFlags(value: Record<string, unknown> | null | undefined)
 
 
 type TrackonShipment = { id: string; client_id: string; provider_account_id: string; tracking_number: string | null; provider_reference: string | null; status: string; is_test: number; credential_secret_name: string; account_name: string };
-function trackonConfiguredAccount(env: Env, name: unknown, secretName: unknown) {
-  if (!verifiedTrackonTrackingEndpoint(env) || typeof name !== "string" || name !== env.TRACKON_TRACKING_VERIFIED_ACCOUNT || typeof secretName !== "string" || !/^TRACKON_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/.test(secretName)) return null;
+// Readiness is deliberately independent from production activation. The
+// operator-only check never accepts waybills, endpoints or credentials from UI.
+async function trackonSetup(env: Env) {
+  const name=env.TRACKON_TRACKING_VERIFIED_ACCOUNT;
+  const account=name ? await env.DB.prepare(
+    "SELECT id, account_name,credential_secret_name FROM provider_accounts WHERE provider='trackon' AND account_name=? AND status='active' AND activation_status='ready' AND available_for_clients=1 AND tracking_enabled=1 LIMIT 1"
+  ).bind(name).first<{id:string;account_name:string;credential_secret_name:string}>() : null;
+  const credentials=account && trackonSecret(env,account.credential_secret_name);
+  const testAwb=env.TRACKON_TEST_AWB;
+  const pilotReady=typeof testAwb==="string" && /^[A-Za-z0-9_-]{1,15}$/.test(testAwb)
+    && env.TRACKON_TEST_ACCOUNT===name && env.TRACKON_TEST_ENABLED==="true"
+    && env.ENABLE_PROVIDER_CALLS==="true" && env.TRACKON_TRACKING_URL===TRACKON_CUSTOMER_URL
+    && !!credentials && !!account;
+  return {account,credentials, pilot:pilotReady ? {testAwb,credentials,account} : null};
+}
+
+function trackonSecret(env:Env,secretName:unknown){
+  if(typeof secretName !== "string" || !/^TRACKON_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/.test(secretName))return null;
   return parseTrackonAccountCredential((env as unknown as Record<string, unknown>)[secretName]);
+}
+function trackonConfiguredAccount(env: Env, name: unknown, secretName: unknown) {
+  if(!verifiedTrackonTrackingEndpoint(env)||!name||name!==env.TRACKON_TRACKING_VERIFIED_ACCOUNT||env.TRACKON_TRACKING_TIMEZONE!=="Asia/Kolkata")return null;
+  return trackonSecret(env,secretName);
 }
 
 type ScopedTrackonResult = { enabled:boolean; status:"unsupported"|"not_configured"|"disabled"|"invalid_request"|"failed"|"accepted"; reason?:string; error?:string; error_code?:string; providerStatus?:number; normalized_status?:string; provider_account_id?:string; tracking_events?:Array<{status:string;location:string;description:string;event_time:string;source:string}>; artifact?:undefined };
@@ -3312,7 +3335,7 @@ async function scopedTrackonTracking(env: Env, operation: string, payload: Recor
   // an older env flag was accidentally left on.
   if (operation !== "tracking") return { enabled: false, status: "unsupported" as const, reason: "Trackon only supports verified read-only tracking; use its portal for other operations" };
   const endpoint=verifiedTrackonTrackingEndpoint(env);
-  if (!endpoint || !env.TRACKON_TRACKING_VERIFIED_ACCOUNT) return { enabled: false, status: "not_configured" as const, reason: "Trackon HTTPS tracking contract and account are awaiting provider verification" };
+  if (!endpoint || !env.TRACKON_TRACKING_VERIFIED_ACCOUNT || env.TRACKON_TRACKING_TIMEZONE!=="Asia/Kolkata") return { enabled: false, status: "not_configured" as const, reason: "Trackon HTTPS tracking contract and account are awaiting provider verification" };
   const shipmentId=typeof payload.shipment_id==="string"?payload.shipment_id.trim():"";
   const accountId=providerAccountId(payload);
   // Public unimported AWBs, arbitrary IDs, missing assignments and global
@@ -3333,7 +3356,7 @@ async function scopedTrackonTracking(env: Env, operation: string, payload: Recor
   const credentials=trackonConfiguredAccount(env,shipment.account_name,shipment.credential_secret_name);
   if(!credentials) return { enabled: false, status: "not_configured" as const, reason: "Trackon verified account credential is missing or invalid" };
   const reference=String(shipment.tracking_number||shipment.provider_reference||"").trim();
-  if(!/^[A-Za-z0-9_-]{1,128}$/.test(reference)) return { enabled: false, status: "invalid_request" as const, reason: "A valid stored Trackon AWB is required" };
+  if(!/^[A-Za-z0-9_-]{1,15}$/.test(reference)) return { enabled: false, status: "invalid_request" as const, reason: "A valid stored Trackon AWB is required" };
   const integrationId=crypto.randomUUID();
   await env.DB.prepare("INSERT INTO integration_requests (id,provider,client_id,operation,provider_request_id,status,attempt_count) VALUES (?,'trackon',?,'tracking',?,'pending',1)").bind(integrationId,clientId,requestIdValue).run();
   const result=await fetchTrackonTracking(endpoint,credentials,reference,timeoutMsOverride??5000,fetch,env.TRACKON_TRACKING_TIMEZONE);
@@ -6102,6 +6125,23 @@ const worker = {
         }));
         return json({ ok: true, data }, 200, headers);
       }
+      if (route === "/trackon/connection-test" && request.method === "POST") {
+        const privateHeaders=withCors(request,env,{"cache-control":"private, no-store"});
+        if(auth.kind!=="user"||!auth.userId||!auth.system||!auth.roles.has("super_admin")||!hasScope(auth,"provider_accounts.manage"))
+          return error("FORBIDDEN","Super Admin required",403,id,privateHeaders);
+        if(url.search || !(await readBoundedRequestBytes(request,0).then(()=>true,()=>false)))
+          return error("INVALID_REQUEST","This check accepts no input.",400,id,privateHeaders);
+        const {pilot}=await trackonSetup(env);
+        if(!pilot)return error("TRACKON_CHECK_UNAVAILABLE","The account test is not configured.",409,id,privateHeaders);
+        if(await rateLimitExceeded(env,"trackon:connection-test",1))
+          return error("RATE_LIMITED","One connection test per minute.",429,id,privateHeaders);
+        const result=await testTrackonConnection(pilot.credentials,pilot.testAwb);
+        const latest=(await trackonSetup(env)).pilot;
+        if(!latest || latest.account.id!==pilot.account.id || latest.account.credential_secret_name!==pilot.account.credential_secret_name)
+          return error("TRACKON_SCOPE_CHANGED","Connection changed. Check the account setup.",409,id,privateHeaders);
+        if(!result.ok)return error(result.code,"Trackon could not verify the test waybill.",502,id,privateHeaders);
+        return json({ok:true,data:{matched:true,account:pilot.account.account_name},request_id:id},200,privateHeaders);
+      }
       if (route === "/provider-capabilities" && request.method === "GET") {
         if (!hasScope(auth, "integrations.read")) return error("FORBIDDEN", "Integration visibility permission required", 403, id, headers);
         const callsEnabled = String(env.ENABLE_PROVIDER_CALLS) === "true";
@@ -6111,7 +6151,8 @@ const worker = {
         const delhiveryWebhookConfigured = Boolean(env.DELHIVERY_WEBHOOK_SECRET?.trim());
         const ekartWebhookConfigured = Boolean(env.EKART_WEBHOOK_SECRET?.trim());
         const trackonEndpoint = verifiedTrackonTrackingEndpoint(env);
-        const trackonAccount = trackonEndpoint && env.TRACKON_TRACKING_VERIFIED_ACCOUNT ? await env.DB.prepare("SELECT account_name,credential_secret_name FROM provider_accounts WHERE provider='trackon' AND account_name=? AND status='active' AND activation_status='ready' AND available_for_clients=1 AND tracking_enabled=1 LIMIT 1").bind(env.TRACKON_TRACKING_VERIFIED_ACCOUNT).first<{account_name:string;credential_secret_name:string}>() : null;
+        const setup=await trackonSetup(env);
+        const trackonAccount=setup.account;
         const trackonConfigured = Boolean(trackonAccount && trackonConfiguredAccount(env,trackonAccount.account_name,trackonAccount.credential_secret_name));
         const trackonWebhookConfigured = false; // Inbound Trackon contract is not verified or tenant-scoped.
         const xpressbeesConfigured = Boolean(env.XPRESSBEES_API_BASE_URL && env.XPRESSBEES_CREDENTIALS_JSON);
@@ -6143,7 +6184,7 @@ const worker = {
         return json({ ok: true, data: {
           delhivery: { ...providerHealth("delhivery"), configured: delhiveryConfigured, enabled: callsEnabled && delhiveryConfigured, webhook_configured: delhiveryWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!delhiveryConfigured ? ["provider_credentials_missing"] : []), ...(!delhiveryWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", ...(delhiveryWebhookConfigured ? ["scan_webhooks", "document_webhooks"] : [])] },
           ekart: { ...providerHealth("ekart"), configured: ekartConfigured, enabled: callsEnabled && ekartConfigured && ekartCallsEnabled, webhook_configured: ekartWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!ekartConfigured ? ["provider_credentials_missing"] : []), ...(ekartCallsEnabled ? [] : ["disabled_by_agreed_scope"]), ...(!ekartWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", "shipment_creation", ...(ekartWebhookConfigured ? ["webhooks"] : [])] },
-          trackon: { ...providerHealth("trackon"), configured: trackonConfigured, enabled: callsEnabled && trackonConfigured, webhook_configured: trackonWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!trackonEndpoint ? ["trackon_https_tracking_contract_unverified"] : []), ...(!trackonConfigured ? ["trackon_verified_account_or_credentials_missing"] : []), "trackon_booking_labels_pickup_not_verified","trackon_webhook_contract_unverified"], capabilities: [...(callsEnabled && trackonConfigured ? ["tracking"] : []), ...(trackonWebhookConfigured ? ["webhooks"] : [])] },
+          trackon: { ...providerHealth("trackon"), ...(auth.system && auth.roles.has("super_admin") ? {connection_test_ready:!!setup.pilot, tracking_account:trackonAccount?.account_name??null} : {}), configured: trackonConfigured, enabled: callsEnabled && trackonConfigured, webhook_configured: trackonWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!trackonEndpoint ? ["trackon_https_tracking_contract_unverified"] : []), ...(!trackonAccount ? ["trackon_account_not_ready"] : !setup.credentials ? ["trackon_credentials_missing_or_invalid"] : []), ...(env.TRACKON_TRACKING_TIMEZONE!=="Asia/Kolkata"?["trackon_scan_timezone_unconfirmed"]:[]), "trackon_booking_labels_pickup_not_verified","trackon_webhook_contract_unverified"], capabilities: [...(callsEnabled && trackonConfigured ? ["tracking"] : []), ...(trackonWebhookConfigured ? ["webhooks"] : [])] },
           xpressbees: { ...providerHealth("xpressbees"), configured: xpressbeesConfigured, enabled: callsEnabled && xpressbeesConfigured, webhook_configured: false, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!xpressbeesConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(!env.XPRESSBEES_SERVICEABILITY_URL ? ["serviceability_endpoint_missing"] : [])], capabilities: ["tracking", "quotes", ...(env.XPRESSBEES_SERVICEABILITY_URL ? ["serviceability"] : [])] },
           rivigo: { ...providerHealth("rivigo"), configured: rivigoConfigured, enabled: callsEnabled && rivigoCallsEnabled && rivigoConfigured, webhook_configured: rivigoWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!rivigoConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(rivigoCallsEnabled ? [] : ["disabled_by_go_live_gate"]), "rivigo_booking_tracking_pickup_rates_unverified", "rivigo_webhook_contract_unverified"], capabilities: callsEnabled && rivigoCallsEnabled && rivigoConfigured ? ["serviceability"] : [] },
         } }, 200, headers);
@@ -6190,8 +6231,9 @@ const worker = {
           const safeRow = { ...record };
           delete safeRow.credential_secret_name;
           const eligibility = providerAccountEligibility(env, record);
+          if (record.provider === "trackon") Object.assign(safeRow,{booking_enabled:0,quotes_enabled:0,tracking_enabled:eligibility.tracking_enabled,capabilities_json:eligibility.tracking_enabled?'["tracking"]':"[]"});
           if (record.provider === "rivigo") Object.assign(safeRow, {booking_enabled:0, tracking_enabled:0, quotes_enabled:0, capabilities_json:"[]"});
-          return { ...safeRow, capabilities: record.provider === "rivigo" ? [] : (() => { try { return JSON.parse(String(record.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, eligible_for_pickup: record.provider !== "trackon" && record.provider !== "rivigo" && String(record.status) === "active" && (String(record.client_id ?? "") === clientId || Boolean(Number(record.policy_enabled))) && isConfigured && String(record.activation_status) === "ready" && String(record.health_status) !== "error", explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
+          return { ...safeRow, capabilities: record.provider === "rivigo" ? [] : (() => { try { return JSON.parse(String(safeRow.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, eligible_for_pickup: record.provider !== "trackon" && record.provider !== "rivigo" && String(record.status) === "active" && (String(record.client_id ?? "") === clientId || Boolean(Number(record.policy_enabled))) && isConfigured && String(record.activation_status) === "ready" && String(record.health_status) !== "error", explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
         });
         return json({ ok: true, data: shapeProviderAccountsForPickup(providerAccounts, pickupOnly) }, 200, headers);
       }

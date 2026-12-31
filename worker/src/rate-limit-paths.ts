@@ -58,6 +58,7 @@ export const KNOWN_STATIC_RATE_PATHS=[
   "/tasks",
   "/tickets",
   "/tickets/messages",
+  "/trackon/connection-test",
   "/wallet",
   "/warehouses",
   "/webhook-events",

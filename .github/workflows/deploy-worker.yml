@@ -92,7 +92,7 @@ jobs:
         run: node --experimental-strip-types --test worker/tools/shared-pricing-concurrency.test.mjs
       - name: Verify Trackon and Rivigo carrier contracts and operational gates
         timeout-minutes: 5
-        run: node --experimental-strip-types --test worker/tools/trackon-tracking.test.mjs worker/tools/trackon-operational-gate.test.mjs worker/tools/trackon-booking-label.test.mjs worker/tools/rivigo-serviceability.test.mjs
+        run: node --experimental-strip-types --test worker/tools/trackon-tracking.test.mjs worker/tools/trackon-operational-gate.test.mjs worker/tools/trackon-booking-label.test.mjs worker/tools/trackon-transport.test.mjs worker/tools/rivigo-serviceability.test.mjs
       - name: Verify document upload idempotency and bounded dataset source
         timeout-minutes: 5
         run: node --experimental-strip-types --test worker/tools/document-upload-concurrency-http.test.mjs

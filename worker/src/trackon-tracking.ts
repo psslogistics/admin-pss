@@ -12,6 +12,7 @@ export type TrackonStatus = "booked" | "picked_up" | "in_transit" | "out_for_del
 export type TrackonEvent = { status: TrackonStatus; location: string; description: string; eventTime: string };
 export type TrackonFailure = "TRACKON_HTTP_ERROR" | "TRACKON_AUTH_FAILED" | "TRACKON_TIMEOUT" | "TRACKON_REQUEST_FAILED" | "TRACKON_INVALID_RESPONSE" | "TRACKON_REFERENCE_MISMATCH" | "TRACKON_RESPONSE_TOO_LARGE" | "TRACKON_THROTTLED";
 type TrackonResult = { ok: true; httpStatus: number; events: TrackonEvent[] } | { ok: false; httpStatus: number; code: TrackonFailure };
+export const TRACKON_CUSTOMER_URL="https://api.trackon.in/CrmApi/t1/AWBTrackingCustomer";
 const maxBodyBytes = 512 * 1024;
 const validReference = /^[A-Za-z0-9_-]{1,128}$/;
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -22,13 +23,13 @@ export function parseTrackonAccountCredential(raw: unknown): TrackonCredentials 
   try {
     const v: unknown = JSON.parse(raw);
     if (!isRecord(v)) return null;
-    const pick = (a: string,b: string) => {
-      const values = [v[a],v[b]].filter(x=>x!==undefined);
+    const pick = (...names: string[]) => {
+      const values = names.map(name=>v[name]).filter(x=>x!==undefined);
       if (!values.length || values.some(x=>typeof x!=="string" || !x.trim() || x.length>512 || /[\0-\x1f\x7f]/.test(x))) return null;
       if (values.length>1 && values[0]!==values[1]) return null;
       return values[0] as string;
     };
-    const userId=pick("userId","UserID"), password=pick("password","Pass"), appKey=pick("appKey","AppKey");
+    const userId=pick("userId","UserID","userID"), password=pick("password","Pass","Password"), appKey=pick("appKey","AppKey","Appkey");
     return userId && password && appKey ? {userId,password,appKey} : null;
   } catch { return null; }
 }
@@ -36,6 +37,7 @@ export function parseTrackonAccountCredential(raw: unknown): TrackonCredentials 
 export function verifiedTrackonTrackingEndpoint(config: { TRACKON_TRACKING_CONTRACT_VERIFIED?: string; TRACKON_TRACKING_URL?: string }): URL | null {
   if (config.TRACKON_TRACKING_CONTRACT_VERIFIED !== "true" || typeof config.TRACKON_TRACKING_URL !== "string") return null;
   try {
+    if(config.TRACKON_TRACKING_URL!==TRACKON_CUSTOMER_URL)return null;
     const url = new URL(config.TRACKON_TRACKING_URL);
     // Disallow inline user/password, query credentials, fragment, and local/IP
     // hosts. An operator must confirm the exact HTTPS hostname/path with Trackon.
@@ -175,10 +177,21 @@ export function parseTrackonTrackingResponse(value: unknown, reference: string, 
   return {events:sorted};
 }
 
-export async function fetchTrackonTracking(endpoint: URL, credentials: TrackonCredentials, reference: string, timeoutMs=5000, fetcher=fetch,zone?:string): Promise<TrackonResult> {
+// Connection test: verify only credentials, envelope and exact identity. No
+// time-zone inference, shipment updates, or free-text data returned to the caller.
+export async function testTrackonConnection(credentials:TrackonCredentials,reference:string,fetcher=fetch){
+  const result=await requestTracking(new URL(TRACKON_CUSTOMER_URL),credentials,reference,5000,fetcher,undefined,true);
+  return result.ok ? {ok:true as const} : {ok:false as const,code:result.code};
+}
+
+export function fetchTrackonTracking(endpoint: URL, credentials: TrackonCredentials, reference: string, timeoutMs=5000, fetcher=fetch,zone?:string): Promise<TrackonResult> {
+  return requestTracking(endpoint, credentials,reference,timeoutMs,fetcher,zone,false);
+}
+
+async function requestTracking(endpoint:URL, credentials:TrackonCredentials, reference:string, timeoutMs:number, fetcher:typeof fetch, zone:string|undefined, checkOnly:boolean):Promise<TrackonResult> {
   if(!validReference.test(reference)||reference.length>15) return {ok:false,httpStatus:0,code:"TRACKON_INVALID_RESPONSE"};
   const url=new URL(endpoint);
-  if(url.protocol!=="https:"||url.username||url.password||url.search||url.hash) return {ok:false,httpStatus:0,code:"TRACKON_REQUEST_FAILED"};
+  if(url.href!==TRACKON_CUSTOMER_URL) return {ok:false,httpStatus:0,code:"TRACKON_REQUEST_FAILED"};
   url.searchParams.set("AWBNo",reference);
   url.searchParams.set("AppKey",credentials.appKey);
   url.searchParams.set("userID",credentials.userId);
@@ -188,9 +201,9 @@ export async function fetchTrackonTracking(endpoint: URL, credentials: TrackonCr
   let timer: ReturnType<typeof setTimeout>|undefined;
   let httpStatus=0;
   const work=async():Promise<TrackonResult>=>{
-    const response=await fetcher(url.toString(),{method:"GET",headers:{accept:"application/json"},redirect:"error",signal:controller.signal});
+    const response=await fetcher(url.toString(),{method:"GET",cache:"no-store",headers:{accept:"application/json","cache-control":"no-store"},redirect:"error",signal:controller.signal});
     httpStatus=response.status;
-    if(!response.ok){
+    if(response.status!==200){
       await response.body?.cancel().catch(()=>undefined);
       return {ok:false,httpStatus,code:response.status===401||response.status===403?"TRACKON_AUTH_FAILED":response.status===429?"TRACKON_THROTTLED":"TRACKON_HTTP_ERROR"};
     }
@@ -211,6 +224,18 @@ export async function fetchTrackonTracking(endpoint: URL, credentials: TrackonCr
     }finally{reader.releaseLock();}
     let parsed:unknown;
     try{parsed=JSON.parse(body);}catch{return {ok:false,httpStatus,code:"TRACKON_INVALID_RESPONSE"};}
+    if(checkOnly){
+      const invalid={ok:false as const,httpStatus,code:"TRACKON_INVALID_RESPONSE" as const};
+      if(!isRecord(parsed)||!isRecord(parsed.summaryTrack)||!Array.isArray(parsed.lstDetails)||!isRecord(parsed.ResponseStatus))return invalid;
+      const rs=parsed.ResponseStatus;
+      if(rs.Message!=="SUCCESS"||rs.ErrorCode!==null||rs.Errors!==null||rs.StackTrace!==null)return invalid;
+      if(referenceValue(parsed.summaryTrack.AWBNO)!==reference)return {ok:false,httpStatus,code:"TRACKON_REFERENCE_MISMATCH"};
+      for(const scan of [parsed.summaryTrack,...parsed.lstDetails]){
+        if(!isRecord(scan)||typeof scan.TRACKING_CODE!=="string"||!scan.TRACKING_CODE.trim())return invalid;
+        for(const [k,v] of Object.entries(scan))if(refKeys.has(keyOf(k))&&referenceValue(v)!==reference)return {ok:false,httpStatus,code:"TRACKON_REFERENCE_MISMATCH"};
+      }
+      return {ok:true,httpStatus,events:[]};
+    }
     const result=parseTrackonTrackingResponse(parsed,reference,credentials,Date.now(),zone);
     return "events" in result?{ok:true,httpStatus,events:result.events}:{ok:false,httpStatus,code:result.code};
   };
