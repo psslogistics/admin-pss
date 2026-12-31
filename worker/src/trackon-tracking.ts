@@ -1,6 +1,6 @@
 /**
  * Trackon D22808's legacy request contract uses AWBNo, AppKey, userID and
- * Password query parameters. The current supplied endpoints are HTTP. Never
+ * Password query parameters. The Dec 31 specification lists an HTTPS endpoint. Never
  * send these credentials until Trackon verifies an HTTPS URL and confirms
  * this authentication and response contract with an approved test AWB.
  *
@@ -120,8 +120,10 @@ function customerTracking(body: Record<string,unknown>, reference:string, creden
     }
     const status=scanCodes.get(scan.TRACKING_CODE);
     const date=/^(\d{2})\/(\d{2})\/(\d{4})$/.exec(scan.EVENTDATE);
-    if(!status || !date || !/^\d{2}:\d{2}:\d{2}$/.test(scan.EVENTTIME))return invalid;
-    const eventTime=dateValue(date[3]+"-"+date[2]+"-"+date[1]+"T"+scan.EVENTTIME+"+05:30",now);
+    // The field table specifies HH:MM; the response example also includes seconds.
+    if(!status || !date || !/^\d{2}:\d{2}(?::\d{2})?$/.test(scan.EVENTTIME))return invalid;
+    const clock=scan.EVENTTIME.length===5 ? scan.EVENTTIME+":00" : scan.EVENTTIME;
+    const eventTime=dateValue(date[3]+"-"+date[2]+"-"+date[1]+"T"+clock+"+05:30",now);
     if(!eventTime || (history.length && eventTime>history[0].eventTime))return invalid;
     history.push({status,eventTime,city:safeLocation(scan.CURRENT_CITY,credentials)});
   }

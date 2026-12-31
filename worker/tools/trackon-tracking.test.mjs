@@ -273,3 +273,22 @@ test("Trackon Customer Tracking PDF: staff refresh binds sibling details, requir
  assert.equal((await refresh()).body.provider_status,"accepted");
  assert.equal(f.eventCount(),3);
 });
+
+test("December 31 HTTPS tracking contract: GET, minute and second precision, no network",async()=>{
+ const url=new URL("https://api.trackon.in/CrmApi/t1/AWBTrackingCustomer");
+ const sample=(clock)=>({summaryTrack:{AWBNO:AWB,EVENTDATE:"20/12/2026",EVENTTIME:clock,TRACKING_CODE:"DDUB"},lstDetails:[{TRACKING_CODE:"BOKN",EVENTDATE:"20/12/2026",EVENTTIME:"09:13"}],ResponseStatus:{Message:"SUCCESS",Errors:null,ErrorCode:null,StackTrace:null}});
+ for(const [clock,expected] of [["11:57","2026-12-20T06:27:00.000Z"],["11:57:02","2026-12-20T06:27:02.000Z"]]){
+  let captured;
+  const mock=async (input,options)=>{captured={url:new URL(input),options};return Response.json(sample(clock))};
+  const result=await fetchTrackonTracking(url,credential,AWB,5000,mock,"Asia/Kolkata");
+  assert.equal(captured.options.method,"GET");assert.equal(captured.options.redirect,"error");
+  assert.equal(captured.url.origin+captured.url.pathname,url.href);
+  assert.deepEqual(Object.fromEntries(captured.url.searchParams),{AWBNo:AWB,AppKey:credential.appKey,userID:credential.userId,Password:credential.password});
+  assert.equal(result.ok,true);assert.equal(result.events.length,2);
+  assert.equal(result.events.at(-1).eventTime,expected);
+ }
+ for(const invalid of ["24:00","00:60","10:4","11:","-2:33","11:34:60"]){
+  assert.equal(parseTrackonTrackingResponse(sample(invalid),AWB,credential,Date.now(),"Asia/Kolkata").code,"TRACKON_INVALID_RESPONSE");
+ }
+ assert.equal(parseTrackonTrackingResponse(sample("11:57"),AWB,credential).code,"TRACKON_INVALID_RESPONSE");
+});
