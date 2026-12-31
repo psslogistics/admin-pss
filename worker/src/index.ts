@@ -1114,7 +1114,8 @@ function providerAccountConfigured(env: Env, secretName: string) {
 
 function providerAccountEligibility(env: Env, row: Record<string, unknown>): ProviderAccountEligibility {
   const trackon = row.provider === "trackon";
-  const configured = trackon ? Boolean(trackonConfiguredAccount(env,row.account_name,row.credential_secret_name)) : providerAccountConfigured(env, String(row.credential_secret_name ?? ""));
+  const rivigo = row.provider === "rivigo";
+  const configured = trackon ? Boolean(trackonConfiguredAccount(env,row.account_name,row.credential_secret_name)) : rivigo ? Boolean(rivigoAccountConfigured(env,row.credential_secret_name)) : providerAccountConfigured(env, String(row.credential_secret_name ?? ""));
   const policyExists = row.policy_exists === true || Number(row.policy_exists ?? 0) === 1;
   const policyEnabled = Number(row.policy_enabled ?? 0) === 1;
   const blockers: string[] = [];
@@ -1124,14 +1125,15 @@ function providerAccountEligibility(env: Env, row: Record<string, unknown>): Pro
   if (Number(row.available_for_clients ?? 0) !== 1) blockers.push("not_available_for_clients");
   if (!policyExists || !policyEnabled) blockers.push("client_policy_not_enabled");
   if (Number(row.booking_enabled ?? 0) !== 1) blockers.push("booking_not_enabled");
+  if(rivigo) blockers.push("rivigo_booking_contract_unverified");
   if(trackon) { blockers.push("trackon_booking_not_verified"); if(!configured) blockers.push("trackon_tracking_contract_unverified"); }
   if (String(row.health_status ?? "unknown") === "error") blockers.push("provider_health_error");
   return {
     id: String(row.id ?? ""), provider: String(row.provider ?? ""), account_name: String(row.account_name ?? ""),
     account_type: String(row.account_type ?? ""), client_id: row.client_id ? String(row.client_id) : null,
     status: String(row.status ?? ""), activation_status: String(row.activation_status ?? "pending_verification"),
-    available_for_clients: Number(row.available_for_clients ?? 0), booking_enabled: Number(row.booking_enabled ?? 0),
-    tracking_enabled: trackon && (!configured || String(env.ENABLE_PROVIDER_CALLS)!=="true") ? 0 : Number(row.tracking_enabled ?? 0), quotes_enabled: trackon ? 0 : Number(row.quotes_enabled ?? 0),
+    available_for_clients: Number(row.available_for_clients ?? 0), booking_enabled: rivigo ? 0 : Number(row.booking_enabled ?? 0),
+    tracking_enabled: rivigo ? 0 : trackon && (!configured || String(env.ENABLE_PROVIDER_CALLS)!=="true") ? 0 : Number(row.tracking_enabled ?? 0), quotes_enabled: trackon || rivigo ? 0 : Number(row.quotes_enabled ?? 0),
     health_status: String(row.health_status ?? "unknown"), policy_exists: policyExists, policy_enabled: policyEnabled,
     configured, blockers,
   };
@@ -3113,7 +3115,8 @@ function rivigoEndpoints(env: Env) {
   try {
     const base = new URL(env.RIVIGO_API_BASE_URL ?? "");
     const auth = new URL(env.RIVIGO_AUTH_URL ?? base.href.replace(/\/$/, "") + "/oauth/token");
-    for (const url of [base, auth]) {
+    const tracking = new URL(env.RIVIGO_TRACKING_URL ?? base.href.replace(/\/$/, "") + "/operations/tracking");
+    for (const url of [base, auth, tracking]) {
       if (url.protocol !== "https:" || url.port || url.username || url.password || url.search || url.hash ||
           !url.hostname.endsWith(".rivigo.com") || url.origin !== base.origin) return false;
     }
@@ -3132,6 +3135,10 @@ function rivigoCredentials(raw?: string) {
     const clientCode = String(parsed.clientCode ?? parsed.client_code ?? "").trim();
     return appUuid && appSecret ? { appUuid, appSecret, ...(clientCode ? { clientCode } : {}) } : null;
   } catch { return null; }
+}
+
+function rivigoAccountConfigured(env: Env, secret: unknown) {
+  return typeof secret === "string" && /^RIVIGO_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/.test(secret) && rivigoEndpoints(env) && Boolean(rivigoCredentials((env as unknown as Record<string,string>)[secret]));
 }
 
 function rivigoAddress(value: unknown, fallbackName: string) {
@@ -3410,7 +3417,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   if (provider === "xpressbees" && operation === "serviceability" && !env.XPRESSBEES_SERVICEABILITY_URL) return { enabled: false, status: "not_configured" as const, reason: "XpressBees serviceability endpoint is not configured" };
   if (provider === "xpressbees" && !new Set(["tracking", "shipments", "pickups", "quotes", "serviceability"]).has(operation)) return { enabled: false, status: "unsupported" as const, reason: "XpressBees operation is not enabled" };
   if (provider === "rivigo" && String((env as unknown as Record<string, unknown>).RIVIGO_ENABLE_PROVIDER_CALLS) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "Rivigo provider calls are disabled until the developer-portal app and go-live approval are verified" };
-  if (provider === "rivigo" && !new Set(["tracking", "shipments", "serviceability", "updates", "cancellations"]).has(operation)) return { enabled: false, status: "unsupported" as const, reason: "Rivigo operation is not supported" };
+  if (provider === "rivigo" && operation !== "serviceability") return { enabled: false, status: "unsupported" as const, reason: "Rivigo operation is not supported" };
   const requestedAccountId = providerAccountId(payload);
   if (provider === "rivigo" && (!clientId || !requestedAccountId || !rivigoEndpoints(env))) {
     return { enabled: false, status: "not_configured" as const, reason: "Rivigo requires an assigned account and approved secure endpoints" };
@@ -3476,7 +3483,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   if (account && (account.activation_status !== "ready" || Number(account.available_for_clients) !== 1 || (operation === "shipments" && Number(account.booking_enabled) !== 1) || (operation === "tracking" && Number(account.tracking_enabled) !== 1) || (operation === "quotes" && Number(account.quotes_enabled) !== 1))) return { enabled: false, status: "not_configured" as const, reason: `Provider account '${account.account_name}' is not ready for ${operation}` };
   if (provider === "delhivery" && !account) return { enabled: false, status: "not_configured" as const, reason: defaultDelhiveryAccountName ? `The configured Delhivery account '${defaultDelhiveryAccountName}' is not active` : "A Delhivery account must be selected before booking" };
   const secretBag = env as unknown as Record<string, unknown>;
-  const configuredCredential = provider === "delhivery" ? env.DELHIVERY_API_TOKEN : provider === "ekart" ? env.EKART_API_KEY : provider === "xpressbees" ? env.XPRESSBEES_CREDENTIALS_JSON : provider === "rivigo" ? env.RIVIGO_CREDENTIALS_JSON : undefined;
+  const configuredCredential = provider === "delhivery" ? env.DELHIVERY_API_TOKEN : provider === "ekart" ? env.EKART_API_KEY : provider === "xpressbees" ? env.XPRESSBEES_CREDENTIALS_JSON : undefined;
   const credential = account ? (typeof secretBag[account.credential_secret_name] === "string" ? String(secretBag[account.credential_secret_name]) : undefined) : configuredCredential;
   const parsedDelhiveryCredential = provider === "delhivery" ? delhiveryB2bCredential(credential) : null;
   const rivigo = provider === "rivigo" ? account && /^RIVIGO_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/.test(account.credential_secret_name) ? rivigoCredentials(credential) : null : null;
@@ -5825,7 +5832,7 @@ const worker = {
     }
     if (url.pathname === "/v1/webhooks/delhivery/labels" && request.method === "POST") return await handleDelhiveryLabelWebhook(request, env, id, headers);
     if (url.pathname === "/v1/webhooks/delhivery/documents" && request.method === "POST") return await handleDelhiveryDocumentWebhook(request, env, id, headers);
-    if (url.pathname === "/v1/webhooks/rivigo" && request.method === "POST") return await handleRivigoWebhook(request, env, id, headers);
+    if (url.pathname === "/v1/webhooks/rivigo" && request.method === "POST") return error("RIVIGO_WEBHOOK_CONTRACT_UNVERIFIED", "Rivigo webhook contract is not enabled", 409, id, headers);
     const publicWebhook = url.pathname.match(/^\/v1\/webhooks\/(delhivery|ekart|trackon)$/);
     if (publicWebhook && request.method === "POST") return await handleProviderWebhook(request, env, publicWebhook[1] as "delhivery" | "ekart" | "trackon", id, headers);
     if (!url.pathname.startsWith("/v1/")) return error("NOT_FOUND", "Not found", 404, id, headers);
@@ -6045,7 +6052,7 @@ const worker = {
              AND COALESCE(p.enabled, 0) = 1
              AND pa.activation_status = 'ready'
              AND pa.available_for_clients = 1
-             AND (pa.quotes_enabled = 1 OR (pa.provider='trackon' AND pa.tracking_enabled=1))
+             AND (pa.quotes_enabled = 1 OR pa.provider='rivigo' OR (pa.provider='trackon' AND pa.tracking_enabled=1))
            ORDER BY pa.provider`).bind(clientId, clientId, clientId).all<{ provider: string; capabilities_json: string | null; credential_secret_name: string | null; account_name: string; tracking_enabled: number; booking_enabled:number; quotes_enabled:number }>();
         const recentRequests = await latestProviderHealth(env.DB, clientId);
         const secretBag = env as unknown as Record<string, unknown>;
@@ -6078,9 +6085,9 @@ const worker = {
           // Older active accounts predate capability metadata. Keep their existing
           // operational behavior until an administrator explicitly supplies flags.
           const legacyDefaults = record.capabilities.size === 0;
-          const supports = (name: string) => provider==="trackon"?name==="tracking"&&record.trackonReady:legacyDefaults || record.capabilities.has(name);
-          const providerConfigured = provider==="trackon"?record.trackonReady:record.secretNames.size > 0 ? [...record.secretNames].some((secretName) => typeof secretBag[secretName] === "string" && String(secretBag[secretName]).trim().length > 0) : configured(provider);
-          const availability = effectiveProviderAvailability(provider, env, providerConfigured, {booking:record.bookingEnabled && supports("shipment_creation"),tracking:record.trackingEnabled && supports("tracking"),labels:supports("labels"),rates:record.quotesEnabled && supports("quotes")});
+          const supports = (name: string) => provider==="rivigo"?false:provider==="trackon"?name==="tracking"&&record.trackonReady:legacyDefaults || record.capabilities.has(name);
+          const providerConfigured = provider==="rivigo"?[...record.secretNames].some(secret=>rivigoAccountConfigured(env,secret)):provider==="trackon"?record.trackonReady:record.secretNames.size > 0 ? [...record.secretNames].some((secretName) => typeof secretBag[secretName] === "string" && String(secretBag[secretName]).trim().length > 0) : configured(provider);
+          const availability = effectiveProviderAvailability(provider, env, provider !== "rivigo" && providerConfigured, {booking:record.bookingEnabled && supports("shipment_creation"),tracking:record.trackingEnabled && supports("tracking"),labels:supports("labels"),rates:record.quotesEnabled && supports("quotes")});
           const capabilities = ["booking", "tracking", "labels", "rates"].filter(name=>name==="booking"?availability.booking_enabled:name==="tracking"?availability.tracking_enabled:name==="labels"?availability.label_enabled:availability.rate_enabled);
           return [provider, {
             courier: provider,
@@ -6108,9 +6115,10 @@ const worker = {
         const trackonConfigured = Boolean(trackonAccount && trackonConfiguredAccount(env,trackonAccount.account_name,trackonAccount.credential_secret_name));
         const trackonWebhookConfigured = false; // Inbound Trackon contract is not verified or tenant-scoped.
         const xpressbeesConfigured = Boolean(env.XPRESSBEES_API_BASE_URL && env.XPRESSBEES_CREDENTIALS_JSON);
-        const rivigoConfigured = Boolean(rivigoEndpoints(env) && rivigoCredentials(env.RIVIGO_CREDENTIALS_JSON));
+        const rivigoAccounts = await env.DB.prepare("SELECT credential_secret_name FROM provider_accounts WHERE provider='rivigo' AND status='active' AND activation_status='ready' AND available_for_clients=1").all<{credential_secret_name:string}>();
+        const rivigoConfigured = rivigoAccounts.results.some(row=>rivigoAccountConfigured(env,row.credential_secret_name));
         const rivigoCallsEnabled = String((env as unknown as Record<string, unknown>).RIVIGO_ENABLE_PROVIDER_CALLS) === "true";
-        const rivigoWebhookConfigured = Boolean(env.RIVIGO_WEBHOOK_SECRET?.trim());
+        const rivigoWebhookConfigured = false; // No verified account-scoped inbound contract.
         // Read-only provider probes must not remain pending forever. Reconcile
         // only tracking/serviceability rows older than the terminalization
         // window; shipment, pickup, billing, and webhook records are untouched.
@@ -6137,7 +6145,7 @@ const worker = {
           ekart: { ...providerHealth("ekart"), configured: ekartConfigured, enabled: callsEnabled && ekartConfigured && ekartCallsEnabled, webhook_configured: ekartWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!ekartConfigured ? ["provider_credentials_missing"] : []), ...(ekartCallsEnabled ? [] : ["disabled_by_agreed_scope"]), ...(!ekartWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", "shipment_creation", ...(ekartWebhookConfigured ? ["webhooks"] : [])] },
           trackon: { ...providerHealth("trackon"), configured: trackonConfigured, enabled: callsEnabled && trackonConfigured, webhook_configured: trackonWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!trackonEndpoint ? ["trackon_https_tracking_contract_unverified"] : []), ...(!trackonConfigured ? ["trackon_verified_account_or_credentials_missing"] : []), "trackon_booking_labels_pickup_not_verified","trackon_webhook_contract_unverified"], capabilities: [...(callsEnabled && trackonConfigured ? ["tracking"] : []), ...(trackonWebhookConfigured ? ["webhooks"] : [])] },
           xpressbees: { ...providerHealth("xpressbees"), configured: xpressbeesConfigured, enabled: callsEnabled && xpressbeesConfigured, webhook_configured: false, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!xpressbeesConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(!env.XPRESSBEES_SERVICEABILITY_URL ? ["serviceability_endpoint_missing"] : [])], capabilities: ["tracking", "quotes", ...(env.XPRESSBEES_SERVICEABILITY_URL ? ["serviceability"] : [])] },
-          rivigo: { ...providerHealth("rivigo"), configured: rivigoConfigured, enabled: callsEnabled && rivigoCallsEnabled && rivigoConfigured, webhook_configured: rivigoWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!rivigoConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(rivigoCallsEnabled ? [] : ["disabled_by_go_live_gate"]), ...(!rivigoWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", "serviceability", "shipment_creation", "shipment_update", "shipment_cancellation", ...(rivigoWebhookConfigured ? ["event_webhooks"] : [])] },
+          rivigo: { ...providerHealth("rivigo"), configured: rivigoConfigured, enabled: callsEnabled && rivigoCallsEnabled && rivigoConfigured, webhook_configured: rivigoWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!rivigoConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(rivigoCallsEnabled ? [] : ["disabled_by_go_live_gate"]), "rivigo_booking_tracking_pickup_rates_unverified", "rivigo_webhook_contract_unverified"], capabilities: callsEnabled && rivigoCallsEnabled && rivigoConfigured ? ["serviceability"] : [] },
         } }, 200, headers);
       }
       if (route === "/provider-account-policies" && request.method === "GET") {
@@ -6178,11 +6186,12 @@ const worker = {
         };
         const providerAccounts = rows.results.map((row) => {
           const record = row as Record<string, unknown>;
-          const isConfigured = record.provider === "trackon" ? Boolean(trackonConfiguredAccount(env,record.account_name,record.credential_secret_name)) : configured(record);
+          const isConfigured = record.provider === "rivigo" ? Boolean(rivigoAccountConfigured(env,record.credential_secret_name)) : record.provider === "trackon" ? Boolean(trackonConfiguredAccount(env,record.account_name,record.credential_secret_name)) : configured(record);
           const safeRow = { ...record };
           delete safeRow.credential_secret_name;
           const eligibility = providerAccountEligibility(env, record);
-          return { ...safeRow, capabilities: (() => { try { return JSON.parse(String(record.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, eligible_for_pickup: record.provider !== "trackon" && String(record.status) === "active" && (String(record.client_id ?? "") === clientId || Boolean(Number(record.policy_enabled))) && isConfigured && String(record.activation_status) === "ready" && String(record.health_status) !== "error", explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
+          if (record.provider === "rivigo") Object.assign(safeRow, {booking_enabled:0, tracking_enabled:0, quotes_enabled:0, capabilities_json:"[]"});
+          return { ...safeRow, capabilities: record.provider === "rivigo" ? [] : (() => { try { return JSON.parse(String(record.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, eligible_for_pickup: record.provider !== "trackon" && record.provider !== "rivigo" && String(record.status) === "active" && (String(record.client_id ?? "") === clientId || Boolean(Number(record.policy_enabled))) && isConfigured && String(record.activation_status) === "ready" && String(record.health_status) !== "error", explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
         });
         return json({ ok: true, data: shapeProviderAccountsForPickup(providerAccounts, pickupOnly) }, 200, headers);
       }
@@ -6203,6 +6212,7 @@ const worker = {
         const data = rows.results.map((row) => {
           const eligibility = providerAccountEligibility(env, { ...row, policy_exists: Number(row.policy_count ?? 0) > 0, policy_enabled: Number(row.enabled_policy_count ?? 0) > 0 });
           const safe = { ...row }; delete safe.credential_secret_name;
+          if (row.provider === "rivigo") Object.assign(safe,{booking_enabled:0,tracking_enabled:0,quotes_enabled:0});
           return { ...safe, configured: eligibility.configured, blockers: eligibility.blockers, eligible_for_booking: eligibility.blockers.length === 0, policy_count: Number(row.policy_count ?? 0), enabled_policy_count: Number(row.enabled_policy_count ?? 0) };
         });
         return json({ ok: true, data }, 200, headers);
@@ -6775,6 +6785,7 @@ const worker = {
         }
         const provider = typeof payload.provider === "string" && ["delhivery", "ekart", "trackon", "xpressbees", "rivigo"].includes(payload.provider) ? payload.provider : (hasRole(auth, ["employee", "admin", "super_admin"]) ? "delhivery" : null);
         if ((auth.kind === "api" || hasRole(auth, ["client"])) && provider !== "delhivery") return error("DELHIVERY_B2B_ONLY", "Client shipment booking is currently limited to Delhivery B2B", 409, id, headers);
+        if (provider === "rivigo") return error("RIVIGO_BOOKING_NOT_VERIFIED", "Rivigo booking is not enabled in PSS", 409, id, headers);
         const documentMode = String(payload.document_mode ?? "invoice").trim().toLowerCase();
         if (documentMode !== "invoice" && documentMode !== "delivery_challan") return error("DOCUMENT_MODE_INVALID", "Document mode must be invoice or delivery_challan", 400, id, headers);
         if (documentMode === "delivery_challan" && !fujiyamaClient) return error("DOCUMENT_MODE_NOT_ALLOWED", "Delivery Challan mode is only available for Fujiyama API bookings", 403, id, headers);
@@ -7786,6 +7797,7 @@ const worker = {
         // Trackon's verified feature is read-only tracking. Preserve cached
         // historical responses, but don't create a new local pickup/attempt
         // for a carrier booking contract that cannot be submitted.
+        if (provider === "rivigo") return error("RIVIGO_PICKUP_NOT_VERIFIED", "Rivigo pickup scheduling is not enabled in PSS", 409, id, headers);
         if (provider === "trackon") return error("TRACKON_PICKUP_NOT_VERIFIED", "Trackon pickup scheduling is unavailable in PSS. Use its existing carrier portal.", 409, id, headers);
         const manifestShipmentIds = payload.selection_mode === "manifested" || Array.isArray(payload.shipment_ids)
           ? Array.from(new Set((Array.isArray(payload.shipment_ids) ? payload.shipment_ids : []).filter((value): value is string => typeof value === "string" && Boolean(value.trim())).map((value) => value.trim())))

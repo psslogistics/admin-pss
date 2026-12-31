@@ -13,7 +13,7 @@ const {default:worker,providerRequest}=await import("data:text/javascript;base64
 async function fixture(t) {
  const sql=new DatabaseSync(":memory:");t.after(()=>sql.close());
  for(const file of ["schema.sql","migrations/20260917_production_contract.sql","migrations/20260919_provider_accounts.sql","migrations/20260924_trackon_provider.sql","migrations/20260925_xpressbees_rivigo_providers.sql","migrations/20260925_provider_account_client_policies.sql","migrations/20261105_provider_account_readiness.sql"])sql.exec(await readFile(new URL(file,root),"utf8"));
- const db={prepare(query){const bind=(...values)=>({bind,first:async()=>sql.prepare(query).get(...values)??null,all:async()=>({results:sql.prepare(query).all(...values)}),run:()=>({success:true,meta:{changes:Number(sql.prepare(query).run(...values).changes)}})});return bind();},async batch(statements){sql.exec("BEGIN");try{const result=statements.map(s=>s.run());sql.exec("COMMIT");return result;}catch(e){sql.exec("ROLLBACK");throw e;}}};
+ const db={prepare(query){const bind=(...values)=>({bind,first:async()=>sql.prepare(query).get(...values)??null,all:async()=>({success:true,results:sql.prepare(query).all(...values)}),run:()=>/^\s*SELECT/i.test(query)?({success:true,results:sql.prepare(query).all(...values)}):({success:true,meta:{changes:Number(sql.prepare(query).run(...values).changes)}})});return bind();},async batch(statements){sql.exec("BEGIN");try{const result=statements.map(s=>s.run());sql.exec("COMMIT");return result;}catch(e){sql.exec("ROLLBACK");throw e;}}};
  sql.prepare("INSERT INTO provider_accounts(id,provider,account_name,credential_secret_name,status,activation_status,available_for_clients,booking_enabled,tracking_enabled,quotes_enabled,created_by_user_id) VALUES ('rivigo-test','rivigo','Synthetic Rivigo','RIVIGO_CREDENTIALS_JSON_SYNTHETIC','active','ready',1,1,1,1,'fixture')").run();
  sql.exec("INSERT INTO provider_account_client_policies(provider_account_id,client_id,enabled) VALUES('rivigo-test','fixture-client',1)");
  const contexts={
@@ -46,13 +46,13 @@ async function fixture(t) {
  };
  const env={DB:db,SUPABASE_URL:"https://isolated.supabase.invalid",SUPABASE_PUBLISHABLE_KEY:"synthetic-publishable",SUPABASE_SERVICE_ROLE_KEY:"synthetic-service",ENABLE_PROVIDER_CALLS:"true",ENVIRONMENT:"staging",RIVIGO_API_BASE_URL:"https://sandbox.rivigo.com",RIVIGO_ENABLE_PROVIDER_CALLS:"true",RIVIGO_CREDENTIALS_JSON_SYNTHETIC:JSON.stringify({appUuid:"fixture",appSecret:"fixture-secret"})};
  const request=async(path,actor,body,idempotency="fixture-"+crypto.randomUUID(),method="POST")=>{
-   const pending=[];const result=await worker.fetch(new Request("https://isolated.test/v1/"+path,{method,headers:{Authorization:actor==="api"?"ApiKey "+key:"Bearer "+actor,"Content-Type":"application/json","Idempotency-Key":idempotency},body:JSON.stringify(body)}),env,{waitUntil(p){pending.push(p);},passThroughOnException(){}});
+   const pending=[];const result=await worker.fetch(new Request("https://isolated.test/v1/"+path,{method,headers:{Authorization:actor==="api"?"ApiKey "+key:"Bearer "+actor,"Content-Type":"application/json","Idempotency-Key":idempotency},body:method==="GET"?undefined:JSON.stringify(body)}),env,{waitUntil(p){pending.push(p);},passThroughOnException(){}});
    await Promise.all(pending);return {status:result.status,body:await result.json()};
  };
 
  const lane={origin_pincode:"110001",destination_pincode:"201301"};
  const run=(client="fixture-client")=>providerRequest(env,"rivigo","serviceability",{...lane,provider_account_id:"rivigo-test"},"test",client);
- return {env,run,calls,scenario,sql,http:()=>request("serviceability","api",lane)};
+ return {env,run,calls,scenario,sql,request,http:()=>request("serviceability","api",lane)};
 }
 test("scoped serviceability through Worker HTTP",async t=>{
  const f=await fixture(t);
@@ -102,4 +102,47 @@ test("reject noncoverage, directional mismatch and 200 errors",async t=>{
  assert.equal((await f.run()).status,"failed");
  f.scenario.reply={success:false,error:"private"};
  assert.equal((await f.run()).status,"failed");
+});
+
+test("actual panel capability endpoints never represent Rivigo as booking, pickup, tracking or rates ready",async t=>{
+ const f=await fixture(t);
+ const capabilities=async path=>(await f.request(path,"master",undefined,undefined,"GET"));
+ const client=await capabilities("client-courier-capabilities?client_id=fixture-client");
+ assert.equal(client.status,200,JSON.stringify(client));
+ assert.deepEqual(client.body.data.rivigo.capabilities,[]);
+ assert.equal(client.body.data.rivigo.enabled,false);
+ const policies=await capabilities("provider-account-policies?client_id=fixture-client");
+ assert.equal(policies.status,200,JSON.stringify(policies));
+ const account=policies.body.data.find(row=>row.id==="rivigo-test");
+ assert.equal(account.configured,true);
+ for(const flag of ["eligible_for_pickup","eligible_for_booking","eligible_for_tracking","eligible_for_quotes"])assert.equal(account[flag],false,flag);
+ const master=await capabilities("provider-capabilities");
+ assert.equal(master.status,200,JSON.stringify(master));
+ assert.deepEqual(master.body.data.rivigo.capabilities,["serviceability"]);
+ delete f.env.RIVIGO_CREDENTIALS_JSON_SYNTHETIC;
+ f.env.RIVIGO_CREDENTIALS_JSON=JSON.stringify({appUuid:"global",appSecret:"fallback"});
+ assert.equal((await capabilities("provider-capabilities")).body.data.rivigo.configured,false);
+ assert.equal((await capabilities("client-courier-capabilities?client_id=fixture-client")).body.data.rivigo.configured,false);
+ assert.deepEqual(f.calls,[]);
+});
+test("unverified tracking, mutations and webhook cannot perform provider calls or write rows",async t=>{
+ const f=await fixture(t);
+ for(const op of ["tracking","shipments","pickups","updates","cancellations","quotes","labels"]){
+   const result=await providerRequest(f.env,"rivigo",op,{provider_account_id:"rivigo-test",shipment_id:"ghost"},"test","fixture-client");
+   assert.equal(result.enabled,false,op);
+ }
+ f.env.RIVIGO_WEBHOOK_SECRET="synthetic-only";
+ const webhook=await f.request("webhooks/rivigo","master",{EventName:"DELIVERED"});
+ assert.equal(webhook.status,409,JSON.stringify(webhook));
+ assert.equal(f.sql.prepare("SELECT COUNT(*) n FROM webhook_events WHERE provider='rivigo'").get().n,0);
+ assert.equal(f.sql.prepare("SELECT COUNT(*) n FROM shipments WHERE provider='rivigo'").get().n,0);
+ assert.deepEqual(f.calls,[]);
+});
+test("insecure tracking override closes all candidate Rivigo capabilities",async t=>{
+ const f=await fixture(t);
+ for(const url of ["http://sandbox.rivigo.com/operations/tracking","https://evil.example/track","https://other.rivigo.com/track"]){
+   f.env.RIVIGO_TRACKING_URL=url;
+   assert.equal((await f.run()).enabled,false);
+ }
+ assert.deepEqual(f.calls,[]);
 });
