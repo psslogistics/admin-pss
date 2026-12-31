@@ -26,6 +26,9 @@
     "@modelcontextprotocol/sdk": "1.32.0",
     "shadcn": {
       "zod": "4.6.6"
+    },
+    "miniflare": {
+      "ws": "8.23.4"
     }
   },
   "scripts": {
