@@ -12,10 +12,12 @@ const {default:worker,payloadFingerprint}=await import("data:text/javascript;bas
 
 async function fixture(t) {
  const sql=new DatabaseSync(":memory:");t.after(()=>sql.close());
- for(const file of ["schema.sql","migrations/20260917_production_contract.sql","migrations/20260919_provider_accounts.sql","migrations/20260924_trackon_provider.sql","migrations/20260925_provider_account_client_policies.sql","migrations/20261105_provider_account_readiness.sql"])sql.exec(await readFile(new URL(file,root),"utf8"));
+ for(const file of ["schema.sql","migrations/20260917_production_contract.sql","migrations/20260919_provider_accounts.sql","migrations/20260924_trackon_provider.sql","migrations/20260925_xpressbees_rivigo_providers.sql","migrations/20260925_provider_account_client_policies.sql","migrations/20261105_provider_account_readiness.sql"])sql.exec(await readFile(new URL(file,root),"utf8"));
  const db={prepare(query){const bind=(...values)=>({bind,first:async()=>sql.prepare(query).get(...values)??null,all:async()=>({results:sql.prepare(query).all(...values)}),run:()=>({success:true,meta:{changes:Number(sql.prepare(query).run(...values).changes)}})});return bind();},async batch(statements){sql.exec("BEGIN");try{const result=statements.map(s=>s.run());sql.exec("COMMIT");return result;}catch(e){sql.exec("ROLLBACK");throw e;}}};
  sql.prepare("INSERT INTO provider_accounts(id,provider,account_name,credential_secret_name,status,activation_status,available_for_clients,booking_enabled,tracking_enabled,quotes_enabled,created_by_user_id) VALUES ('trackon-test','trackon','D22808','TRACKON_CREDENTIALS_JSON_SYNTHETIC','active','ready',1,1,1,1,'fixture')").run();
  sql.exec("INSERT INTO provider_account_client_policies(provider_account_id,client_id,enabled) VALUES('trackon-test','fixture-client',1)");
+ sql.prepare("INSERT INTO provider_accounts(id,provider,account_name,credential_secret_name,status,activation_status,available_for_clients,booking_enabled,tracking_enabled,quotes_enabled,created_by_user_id) VALUES ('rivigo-test','rivigo','Synthetic Rivigo','RIVIGO_CREDENTIALS_JSON_SYNTHETIC','active','ready',1,1,1,1,'fixture')").run();
+ sql.exec("INSERT INTO provider_account_client_policies(provider_account_id,client_id,enabled) VALUES('rivigo-test','fixture-client',1)");
  const contexts={
   staff:{roles:[{scope:"employee",role_code:"operations"}],audience:"employee",permissions:[{permission_key:"admin.booking.create"},{permission_key:"admin.pickup.create"},{permission_key:"admin.pickup.cancel"}]},
   master:{roles:[{scope:"system",role_code:"super_admin"}],audience:"system",permissions:[]},
@@ -52,14 +54,14 @@ async function fixture(t) {
  const counts=()=>Object.fromEntries(["shipments","tracking_events","pickup_requests","pickup_request_shipments","pickup_request_attempts","idempotency_keys","wallet_transactions","billing_records","integration_requests"].map(table=>[table,sql.prepare("SELECT COUNT(*) n FROM "+table).get().n]));
  return {request,env,sql,booking,pickup,counts,carrierCalls:()=>carrierCalls};
 }
-test("unavailable Trackon booking stays blocked by existing staff credit and client/API Delhivery checks",async t=>{
+test("Trackon staff booking reports the carrier gate before credit; client/API scopes unchanged",async t=>{
  const f=await fixture(t);const before=f.counts();
  for (const flag of ["false","true"]) {
   f.env.TRACKON_TRACKING_CONTRACT_VERIFIED=flag;
   for(const actor of ["staff","master","client","api"]){
    const out=await f.request("shipments",actor,f.booking);
    assert.equal(out.status,409,JSON.stringify(out));
-   assert.equal(out.body.error.code,actor==="staff"?"CREDIT_PRICING_REQUIRED":"DELHIVERY_B2B_ONLY");
+   assert.equal(out.body.error.code,actor==="staff"?"TRACKON_BOOKING_NOT_VERIFIED":"DELHIVERY_B2B_ONLY");
   }
  }
  assert.deepEqual(f.counts(),before);assert.equal(f.carrierCalls(),0);
@@ -90,9 +92,9 @@ test("existing historical pickup idempotency replay remains unchanged while new 
  assert.deepEqual(f.counts(),before);assert.equal(f.carrierCalls(),0);
 });
 
-test("historical Trackon failed pickup cannot create another carrier attempt; local cancellation stays available",async t=>{
+for(const carrier of ["trackon","rivigo"]) test("historical "+carrier+" failed pickup cannot create another carrier attempt; local cancellation stays available",async t=>{
  const f=await fixture(t);
- f.sql.prepare("INSERT INTO pickup_requests(id,client_id,requested_date,requested_time_slot,pickup_address,contact_name,contact_phone,status,created_by_user_id,provider,provider_account_id,provider_status,provider_error_code,failure_reason,city,state,pincode,country,pieces,total_weight_kg,updated_at) VALUES('historical','fixture-client','2099-01-01','09:00','Fixture road','Synthetic','0000000000','failed','fixture','trackon','trackon-test','unsupported','unsupported','Trackon only supports verified read-only tracking','Delhi','Delhi','110001','India',1,20,'2026-12-01T00:00:00Z')").run();
+ f.sql.prepare("INSERT INTO pickup_requests(id,client_id,requested_date,requested_time_slot,pickup_address,contact_name,contact_phone,status,created_by_user_id,provider,provider_account_id,provider_status,provider_error_code,failure_reason,city,state,pincode,country,pieces,total_weight_kg,updated_at) VALUES('historical','fixture-client','2099-01-01','09:00','Fixture road','Synthetic','0000000000','failed','fixture',?,?,'unsupported','unsupported','Pickup unavailable','Delhi','Delhi','110001','India',1,20,'2026-12-01T00:00:00Z')").run(carrier,carrier+'-test');
  const row=()=>f.sql.prepare("SELECT * FROM pickup_requests WHERE id='historical'").get(),original=row();
  const oldKey="synthetic-previous-retry", oldRetry={ok:true,data:{id:"historical",status:"provider_pending"}};
  f.sql.prepare("INSERT INTO idempotency_keys(idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at) VALUES(?,?,'PATCH /v1/pickups/historical',?,202,?,datetime('now','+1 day'))").run(oldKey,"fixture-client",await payloadFingerprint({retry:true}),JSON.stringify(oldRetry));
@@ -104,8 +106,22 @@ test("historical Trackon failed pickup cannot create another carrier attempt; lo
    const out=await f.request("pickups/historical",actor,{retry:true},undefined,"PATCH");
    observed.push([actor,out.status,out.body.error?.code]);
  }
- assert.deepEqual(observed,["staff","master","client","api"].map(actor=>[actor,409,"TRACKON_PICKUP_NOT_VERIFIED"]),JSON.stringify({observed,rows:f.counts()}));
+ assert.deepEqual(observed,["staff","master","client","api"].map(actor=>[actor,409,carrier.toUpperCase()+"_PICKUP_NOT_VERIFIED"]),JSON.stringify({observed,rows:f.counts()}));
  assert.deepEqual(f.counts(),before);assert.deepEqual(row(),original);assert.equal(f.carrierCalls(),0);
  const cancel=await f.request("pickups/historical","staff",{status:"cancelled"},undefined,"PATCH");
  assert.equal(cancel.status,200,JSON.stringify(cancel));assert.equal(row().status,"cancelled");assert.equal(f.carrierCalls(),0);
+});
+
+test("Rivigo creation cannot leave an unpriced shipment or failed pickup behind",async t=>{
+ const f=await fixture(t); const before=f.counts();
+ for(const actor of ["staff","master","client","api"]) {
+  const account={provider:"rivigo",provider_account_id:"rivigo-test"};
+  const booking=await f.request("shipments",actor,{...f.booking,...account});
+  assert.equal(booking.status,409);
+  assert.equal(booking.body.error.code,actor==="staff"?"RIVIGO_BOOKING_NOT_VERIFIED":"DELHIVERY_B2B_ONLY");
+  const pickup=await f.request("pickups",actor,{...f.pickup,...account});
+  assert.equal(pickup.status,409);
+  assert.equal(pickup.body.error.code,"RIVIGO_PICKUP_NOT_VERIFIED");
+ }
+ assert.deepEqual(f.counts(),before);assert.equal(f.carrierCalls(),0);
 });
