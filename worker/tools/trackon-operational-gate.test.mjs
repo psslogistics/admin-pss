@@ -18,6 +18,10 @@ async function fixture(t) {
  sql.exec("INSERT INTO provider_account_client_policies(provider_account_id,client_id,enabled) VALUES('trackon-test','fixture-client',1)");
  sql.prepare("INSERT INTO provider_accounts(id,provider,account_name,credential_secret_name,status,activation_status,available_for_clients,booking_enabled,tracking_enabled,quotes_enabled,created_by_user_id) VALUES ('rivigo-test','rivigo','Synthetic Rivigo','RIVIGO_CREDENTIALS_JSON_SYNTHETIC','active','ready',1,1,1,1,'fixture')").run();
  sql.exec("INSERT INTO provider_account_client_policies(provider_account_id,client_id,enabled) VALUES('rivigo-test','fixture-client',1)");
+ for(const carrier of ["ekart","xpressbees","delhivery"]){
+  sql.prepare("INSERT INTO provider_accounts(id,provider,account_name,credential_secret_name,status,activation_status,available_for_clients,booking_enabled,tracking_enabled,quotes_enabled,created_by_user_id) VALUES (?,?,?,'SYNTHETIC_SECRET','active','ready',1,1,1,1,'fixture')").run(carrier+"-test",carrier,"Synthetic "+carrier);
+  sql.prepare("INSERT INTO provider_account_client_policies(provider_account_id,client_id,enabled) VALUES(?,'fixture-client',1)").run(carrier+"-test");
+ }
  const contexts={
   staff:{roles:[{scope:"employee",role_code:"operations"}],audience:"employee",permissions:[{permission_key:"admin.booking.create"},{permission_key:"admin.pickup.create"},{permission_key:"admin.pickup.cancel"}]},
   master:{roles:[{scope:"system",role_code:"super_admin"}],audience:"system",permissions:[]},
@@ -43,7 +47,7 @@ async function fixture(t) {
    if(url.pathname==="/rest/v1/client_accounts")return Response.json([{id:"fixture-client",status:"active"}]);
    throw Error("Unexpected isolated auth endpoint");
  };
- const env={DB:db,SUPABASE_URL:"https://isolated.supabase.invalid",SUPABASE_PUBLISHABLE_KEY:"synthetic-publishable",SUPABASE_SERVICE_ROLE_KEY:"synthetic-service",ENABLE_PROVIDER_CALLS:"true",ENVIRONMENT:"staging",TRACKON_TRACKING_CONTRACT_VERIFIED:"false",TRACKON_TRACKING_URL:"https://trackon-fixture.invalid/verified-tracking",TRACKON_TRACKING_VERIFIED_ACCOUNT:"D22808",TRACKON_CREDENTIALS_JSON_SYNTHETIC:JSON.stringify({userId:"synthetic-user",password:"synthetic-pass",appKey:"synthetic-key"})};
+ const env={DB:db,SYNTHETIC_SECRET:"fixture",DELHIVERY_ENABLE_PICKUP_CREATION:"true",XPRESSBEES_ENABLE_PICKUP_CREATION:"false",SUPABASE_URL:"https://isolated.supabase.invalid",SUPABASE_PUBLISHABLE_KEY:"synthetic-publishable",SUPABASE_SERVICE_ROLE_KEY:"synthetic-service",ENABLE_PROVIDER_CALLS:"true",ENVIRONMENT:"staging",TRACKON_TRACKING_CONTRACT_VERIFIED:"false",TRACKON_TRACKING_URL:"https://trackon-fixture.invalid/verified-tracking",TRACKON_TRACKING_VERIFIED_ACCOUNT:"D22808",TRACKON_CREDENTIALS_JSON_SYNTHETIC:JSON.stringify({userId:"synthetic-user",password:"synthetic-pass",appKey:"synthetic-key"})};
  const request=async(path,actor,body,idempotency="fixture-"+crypto.randomUUID(),method="POST")=>{
    const pending=[];const result=await worker.fetch(new Request("https://isolated.test/v1/"+path,{method,headers:{Authorization:actor==="api"?"ApiKey "+key:"Bearer "+actor,"Content-Type":"application/json","Idempotency-Key":idempotency},body:JSON.stringify(body)}),env,{waitUntil(p){pending.push(p);},passThroughOnException(){}});
    await Promise.all(pending);return {status:result.status,body:await result.json()};
@@ -92,7 +96,7 @@ test("existing historical pickup idempotency replay remains unchanged while new 
  assert.deepEqual(f.counts(),before);assert.equal(f.carrierCalls(),0);
 });
 
-for(const carrier of ["trackon","rivigo"]) test("historical "+carrier+" failed pickup cannot create another carrier attempt; local cancellation stays available",async t=>{
+for(const carrier of ["trackon","rivigo","ekart","xpressbees"]) test("historical "+carrier+" failed pickup cannot create another carrier attempt; local cancellation stays available",async t=>{
  const f=await fixture(t);
  f.sql.prepare("INSERT INTO pickup_requests(id,client_id,requested_date,requested_time_slot,pickup_address,contact_name,contact_phone,status,created_by_user_id,provider,provider_account_id,provider_status,provider_error_code,failure_reason,city,state,pincode,country,pieces,total_weight_kg,updated_at) VALUES('historical','fixture-client','2099-01-01','09:00','Fixture road','Synthetic','0000000000','failed','fixture',?,?,'unsupported','unsupported','Pickup unavailable','Delhi','Delhi','110001','India',1,20,'2026-12-01T00:00:00Z')").run(carrier,carrier+'-test');
  const row=()=>f.sql.prepare("SELECT * FROM pickup_requests WHERE id='historical'").get(),original=row();
@@ -106,7 +110,7 @@ for(const carrier of ["trackon","rivigo"]) test("historical "+carrier+" failed p
    const out=await f.request("pickups/historical",actor,{retry:true},undefined,"PATCH");
    observed.push([actor,out.status,out.body.error?.code]);
  }
- assert.deepEqual(observed,["staff","master","client","api"].map(actor=>[actor,409,carrier.toUpperCase()+"_PICKUP_NOT_VERIFIED"]),JSON.stringify({observed,rows:f.counts()}));
+ assert.deepEqual(observed,["staff","master","client","api"].map(actor=>[actor,409,carrier==="xpressbees"?"XPRESSBEES_PICKUP_DISABLED":carrier.toUpperCase()+"_PICKUP_NOT_VERIFIED"]),JSON.stringify({observed,rows:f.counts()}));
  assert.deepEqual(f.counts(),before);assert.deepEqual(row(),original);assert.equal(f.carrierCalls(),0);
  const cancel=await f.request("pickups/historical","staff",{status:"cancelled"},undefined,"PATCH");
  assert.equal(cancel.status,200,JSON.stringify(cancel));assert.equal(row().status,"cancelled");assert.equal(f.carrierCalls(),0);
@@ -122,6 +126,37 @@ test("Rivigo creation cannot leave an unpriced shipment or failed pickup behind"
   const pickup=await f.request("pickups",actor,{...f.pickup,...account});
   assert.equal(pickup.status,409);
   assert.equal(pickup.body.error.code,"RIVIGO_PICKUP_NOT_VERIFIED");
+ }
+ assert.deepEqual(f.counts(),before);assert.equal(f.carrierCalls(),0);
+});
+
+test("pickup account list reflects actual Ekart and XpressBees support without hiding Delhivery",async t=>{
+ const f=await fixture(t);
+ for(const enabled of [false,true]){
+   f.env.XPRESSBEES_ENABLE_PICKUP_CREATION=String(enabled);
+   f.env.EKART_ENABLE_PROVIDER_CALLS=String(enabled);
+   const res=await f.request("provider-account-policies?client_id=fixture-client","master",undefined,undefined,"GET");
+   assert.equal(res.status,200,JSON.stringify(res));
+   const eligible=Object.fromEntries(res.body.data.map(row=>[row.provider,row.eligible_for_pickup]));
+   assert.equal(eligible.delhivery,true);
+   assert.equal(eligible.ekart,false);
+   assert.equal(eligible.xpressbees,enabled);
+ }
+ assert.equal(f.carrierCalls(),0);
+});
+
+for(const carrier of ["ekart","xpressbees"])test("blocked "+carrier+" pickup does not write a failed request or change cached results",async t=>{
+ const f=await fixture(t);
+ const payload={...f.pickup,provider:carrier,provider_account_id:carrier+"-test"};
+ const key="prior-"+carrier;
+ const response={ok:false,error:{code:"PROVIDER_REQUEST_FAILED"}};
+ f.sql.prepare("INSERT INTO idempotency_keys(idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at) VALUES(?,?,'POST /v1/pickups',?,502,?,datetime('now','+1 day'))").run(key,"fixture-client",await payloadFingerprint(payload),JSON.stringify(response));
+ const before=f.counts();
+ assert.deepEqual((await f.request("pickups","staff",payload,key)).body,response);
+ for(const actor of ["staff","master","client","api"]){
+   const out=await f.request("pickups",actor,payload);
+   assert.equal(out.status,409,JSON.stringify({out,rows:f.counts()}));
+   assert.equal(out.body.error.code,carrier==="ekart"?"EKART_PICKUP_NOT_VERIFIED":"XPRESSBEES_PICKUP_DISABLED");
  }
  assert.deepEqual(f.counts(),before);assert.equal(f.carrierCalls(),0);
 });

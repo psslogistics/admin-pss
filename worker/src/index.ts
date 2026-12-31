@@ -1115,6 +1115,16 @@ function providerAccountConfigured(env: Env, secretName: string) {
   return Boolean(secretName && typeof value === "string" && value.trim());
 }
 
+// Keep the pickup selector aligned with providerRequest. A configured account
+// alone cannot enable an unimplemented or operations-disabled pickup.
+function additionalPickupBlocker(env: Env, provider: unknown) {
+  if (provider === "ekart") return { code: "EKART_PICKUP_NOT_VERIFIED", message: "Ekart pickup scheduling is unavailable in PSS." };
+  if (provider === "xpressbees" && (env.ENABLE_PROVIDER_CALLS !== "true" || env.XPRESSBEES_ENABLE_PICKUP_CREATION !== "true")) {
+    return { code: "XPRESSBEES_PICKUP_DISABLED", message: "XpressBees pickup scheduling is disabled in PSS." };
+  }
+  return null;
+}
+
 function providerAccountEligibility(env: Env, row: Record<string, unknown>): ProviderAccountEligibility {
   const trackon = row.provider === "trackon";
   const rivigo = row.provider === "rivigo";
@@ -6250,7 +6260,7 @@ const worker = {
           const eligibility = providerAccountEligibility(env, record);
           if (record.provider === "trackon") Object.assign(safeRow,{booking_enabled:0,quotes_enabled:0,tracking_enabled:eligibility.tracking_enabled,capabilities_json:eligibility.tracking_enabled?'["tracking"]':"[]"});
           if (record.provider === "rivigo") Object.assign(safeRow, {booking_enabled:0, tracking_enabled:0, quotes_enabled:0, capabilities_json:"[]"});
-          return { ...safeRow, capabilities: record.provider === "rivigo" ? [] : (() => { try { return JSON.parse(String(safeRow.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, eligible_for_pickup: record.provider !== "trackon" && record.provider !== "rivigo" && String(record.status) === "active" && (String(record.client_id ?? "") === clientId || Boolean(Number(record.policy_enabled))) && isConfigured && String(record.activation_status) === "ready" && String(record.health_status) !== "error", explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
+          return { ...safeRow, capabilities: record.provider === "rivigo" ? [] : (() => { try { return JSON.parse(String(safeRow.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, eligible_for_pickup: record.provider !== "trackon" && record.provider !== "rivigo" && !additionalPickupBlocker(env, record.provider) && String(record.status) === "active" && (String(record.client_id ?? "") === clientId || Boolean(Number(record.policy_enabled))) && isConfigured && String(record.activation_status) === "ready" && String(record.health_status) !== "error", explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
         });
         return json({ ok: true, data: shapeProviderAccountsForPickup(providerAccounts, pickupOnly) }, 200, headers);
       }
@@ -7859,6 +7869,8 @@ const worker = {
         // for a carrier booking contract that cannot be submitted.
         if (provider === "rivigo") return error("RIVIGO_PICKUP_NOT_VERIFIED", "Rivigo pickup scheduling is not enabled in PSS", 409, id, headers);
         if (provider === "trackon") return error("TRACKON_PICKUP_NOT_VERIFIED", "Trackon pickup scheduling is unavailable in PSS. Use its existing carrier portal.", 409, id, headers);
+        const blocker = additionalPickupBlocker(env, provider);
+        if (blocker) return error(blocker.code, blocker.message, 409, id, headers);
         const manifestShipmentIds = payload.selection_mode === "manifested" || Array.isArray(payload.shipment_ids)
           ? Array.from(new Set((Array.isArray(payload.shipment_ids) ? payload.shipment_ids : []).filter((value): value is string => typeof value === "string" && Boolean(value.trim())).map((value) => value.trim())))
           : [];
@@ -8004,6 +8016,8 @@ const worker = {
           // historical reads and allowed local status actions unchanged.
           if (pickup.provider === "rivigo") return error("RIVIGO_PICKUP_NOT_VERIFIED", "Rivigo pickup scheduling is not enabled in PSS", 409, id, headers);
           if (pickup.provider === "trackon") return error("TRACKON_PICKUP_NOT_VERIFIED", "Trackon pickup scheduling is unavailable in PSS. Use its existing carrier portal.", 409, id, headers);
+          const blocker = additionalPickupBlocker(env, pickup.provider);
+          if (blocker) return error(blocker.code, blocker.message, 409, id, headers);
           if (!pickup.provider || !pickup.provider_account_id) return error("PROVIDER_ACCOUNT_UNAVAILABLE", "This pickup has no active provider account and cannot be retried", 409, id, headers);
           const retryAccount = await env.DB.prepare("SELECT pa.id FROM provider_accounts pa LEFT JOIN provider_account_client_policies p ON p.provider_account_id = pa.id AND p.client_id = ? WHERE pa.id = ? AND pa.provider = ? AND pa.status = 'active' AND (pa.client_id = ? OR (p.client_id = ? AND p.enabled = 1)) LIMIT 1").bind(pickup.client_id, pickup.provider_account_id, pickup.provider, pickup.client_id, pickup.client_id).first<{ id: string }>();
           if (!retryAccount) return error("PROVIDER_ACCOUNT_UNAVAILABLE", "The pickup courier account is no longer active for this client", 409, id, headers);
