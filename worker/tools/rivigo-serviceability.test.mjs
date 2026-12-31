@@ -194,3 +194,34 @@ test("Rivigo HTTP refuses an error token and never attempts coverage",async t=>{
  assert.equal((await f.http()).body.data.serviceable,false);
  assert.deepEqual(f.calls.map(c=>c[0]),["/oauth/token"]);
 });
+
+test("XpressBees coverage uses the assigned franchise and never infers COD or accepts an error as coverage",async t=>{
+ const f=await fixture(t);
+ f.sql.exec("UPDATE provider_accounts SET provider='xpressbees',credential_secret_name='XPRESSBEES_CREDENTIALS_JSON_QA' WHERE id='rivigo-test'");
+ f.env.XPRESSBEES_CREDENTIALS_JSON_QA=JSON.stringify({email:"fixture@qa.invalid",password:"private-test"});
+ f.env.XPRESSBEES_API_BASE_URL="https://ship.xpressbees.com/api";
+ f.env.XPRESSBEES_SERVICEABILITY_URL="https://shipment.xpressbees.com/api/courier/serviceability";
+ const old=globalThis.fetch;
+ const calls=[];
+ const option={name:"Test service",origin:"110001",destination:"201301"};
+ let body={status:true,message:[option]};
+ globalThis.fetch=async(input,init)=>{
+  const url=new URL(input);
+  if(url.origin==="https://isolated.supabase.invalid")return old(input,init);
+  calls.push({url,init});
+  if(url.pathname==="/api/users/franchise_login")return Response.json({status:true,data:"test-token"});
+  return Response.json(body);
+ };
+ const result=await f.http();
+ assert.equal(result.status,200);assert.equal(result.body.data.serviceable,true,JSON.stringify(result.body));
+ assert.deepEqual(calls.map(c=>c.url.href),[f.env.XPRESSBEES_API_BASE_URL+"/users/franchise_login",f.env.XPRESSBEES_SERVICEABILITY_URL]);
+ assert.equal(JSON.parse(calls[1].init.body).Cod,"prepaid");assert.equal(result.body.data.payment_modes.cod,null);
+ assert.equal(result.body.data.payment_modes.prepaid,true);
+ for(const patch of [{error:"private-test"},{message:[{...option,origin:"201301"}]},{success:false},{message:[{}]},{status:false},{message:["error"]}]){
+  body={status:true,message:[option],...patch};
+  const r=await f.http();assert.equal(r.body.data.serviceable,false);assert.doesNotMatch(JSON.stringify(r),/private-test/);
+  assert.equal(f.sql.prepare("SELECT status FROM integration_requests WHERE provider='xpressbees' ORDER BY rowid DESC LIMIT 1").get().status,"failed");
+ }
+ const n=calls.length;f.env.XPRESSBEES_SERVICEABILITY_URL="https://example.invalid/unapproved";
+ assert.equal((await f.http()).body.data.serviceable,false);assert.equal(calls.length,n);
+});

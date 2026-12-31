@@ -173,7 +173,7 @@ test("Ekart disabled booking stops before any write or carrier call",async t=>{
 });
 test("Ekart ECONOMY sample contract retains order and invoice identifiers without inventing a tracking number",async t=>{
  const f=await fixture(t);
- const input={...f.booking,provider:"ekart",tracking_number:"SYNTHETIC-TRACKING-ID",length:15,width:16,height:17};
+ const input={...f.booking,provider:"ekart",tracking_number:"PSSP0000000001",length:15,width:16,height:17};
  const request=ekartCreatePayload(input);
  const detail=request.services[0].service_details[0];
  assert.equal(request.services[0].service_code,"ECONOMY");
@@ -181,6 +181,7 @@ test("Ekart ECONOMY sample contract retains order and invoice identifiers withou
  assert.equal(detail.shipment.tracking_id,input.tracking_number);
  assert.deepEqual(detail.shipment.shipment_dimensions,{length:{value:15},breadth:{value:16},height:{value:17},weight:{value:20}});
  assert.deepEqual(detail.shipment.shipment_items[0].item_attributes,[{name:"order_id",value:input.order_id},{name:"invoice_id",value:input.invoice_reference}]);
- for(const bad of [{tracking_number:undefined},{total_weight_kg:-2},{declared_value:"bad"},{pieces:0},{length:-1}])assert.equal(ekartCreatePayload({...input,...bad}),null);
+ assert.ok(ekartCreatePayload({...input,tracking_number:"PSSC0000000002",payment_mode:"COD"}));
+ for(const bad of [{tracking_number:"PSSP1"},{tracking_number:"PSSR0000000002"},{payment_mode:"COD"},{tracking_number:undefined},{total_weight_kg:-2},{declared_value:"bad"},{pieces:0},{length:-1}])assert.equal(ekartCreatePayload({...input,...bad}),null);
  assert.equal(f.carrierCalls(),0);
 });

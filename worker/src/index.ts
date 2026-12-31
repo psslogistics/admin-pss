@@ -1,3 +1,5 @@
+import { fetchEkartScans } from "./ekart-scans";
+import { FRANCHISE_API, fetchFranchiseScans, franchiseQuote, franchiseCost, franchiseBooking, franchiseAck } from "./franchise-tracking";
 import { readBoundedRequestBytes, readBoundedRequestText } from "./bounded-request-body";
 import { BoundedTtlCache, dashboardCacheKey } from "./bounded-ttl-cache";
 import { UpstreamTimeoutError, withUpstreamDeadline } from "./upstream-deadline";
@@ -714,8 +716,8 @@ function ekartCreatePayload(payload: Record<string, unknown>) {
   if ([payload.length, payload.width, payload.height].some(dimension => !Number.isFinite(Number(dimension ?? 0)) || Number(dimension ?? 0) < 0)) return null;
   const paymentMode = String(payload.payment_mode ?? "prepaid").toLowerCase() === "cod" ? "C" : "P";
   const trackingId = typeof payload.tracking_number === "string" && payload.tracking_number.trim() ? payload.tracking_number.trim() : "";
-  // The supplied contract contains a tracking_id but no allocation rule. Never invent one.
-  if (!trackingId) return null;
+  // PSS merchant onboarding: P/C plus ten unique digits; reverse uses a separate service.
+  if(!/^PSS[PC]\d{10}$/.test(trackingId)||trackingId[3]!==paymentMode) return null;
   const item = { product_id: String(payload.product_id ?? payload.shipment_id ?? trackingId), category: String(payload.category ?? "General goods"), product_title: String(payload.description ?? "Shipment"), quantity: String(pieces), cost: { totalSaleValue: value.toFixed(2), totalTaxValue: "0.00", tax_breakup: { cgst: "0.00", sgst: "0.00", igst: "0.00" } }, seller_details: { seller_reg_name: String(payload.seller_name ?? "PSS Logistics"), vat_id: "", cst_id: "", gstin_id: String(payload.gstin ?? "") }, hsn: String(payload.hsn ?? ""), item_attributes: [
     {name:"order_id",value:String(payload.order_id ?? "").trim()},
     {name:"invoice_id",value:String(payload.invoice_reference ?? "").trim()},
@@ -1134,13 +1136,15 @@ function additionalPickupBlocker(env: Env, provider: unknown) {
 function providerAccountEligibility(env: Env, row: Record<string, unknown>): ProviderAccountEligibility {
   const trackon = row.provider === "trackon";
   const rivigo = row.provider === "rivigo";
-  const configured = trackon ? Boolean(trackonConfiguredAccount(env,row.account_name,row.credential_secret_name)) : rivigo ? Boolean(rivigoAccountConfigured(env,row.credential_secret_name)) : providerAccountConfigured(env, String(row.credential_secret_name ?? ""));
+  const configured = row.provider==="ekart"?Boolean(ekartAccount(env,row.credential_secret_name)):trackon ? Boolean(trackonConfiguredAccount(env,row.account_name,row.credential_secret_name)) : rivigo ? Boolean(rivigoAccountConfigured(env,row.credential_secret_name)) : providerAccountConfigured(env, String(row.credential_secret_name ?? ""));
   const policyExists = row.policy_exists === true || Number(row.policy_exists ?? 0) === 1;
   const policyEnabled = Number(row.policy_enabled ?? 0) === 1;
   const blockers: string[] = [];
   if (String(row.status ?? "") !== "active") blockers.push("account_disabled");
   if (String(row.activation_status ?? "pending_verification") !== "ready") blockers.push("account_not_verified");
-  if (!configured) blockers.push("credential_not_configured");
+  if (!(trackon ? trackonSecret(env,row.credential_secret_name) : configured)) blockers.push("credential_not_configured");
+  if(row.provider==="xpressbees" && env.XPRESSBEES_ENABLE_SHIPMENT_CREATION!=="true")blockers.push("xpressbees_booking_disabled");
+  if(row.provider==="ekart")blockers.push("ekart_booking_not_verified");
   if (Number(row.available_for_clients ?? 0) !== 1) blockers.push("not_available_for_clients");
   if (!policyExists || !policyEnabled) blockers.push("client_policy_not_enabled");
   if (Number(row.booking_enabled ?? 0) !== 1) blockers.push("booking_not_enabled");
@@ -1152,7 +1156,7 @@ function providerAccountEligibility(env: Env, row: Record<string, unknown>): Pro
     account_type: String(row.account_type ?? ""), client_id: row.client_id ? String(row.client_id) : null,
     status: String(row.status ?? ""), activation_status: String(row.activation_status ?? "pending_verification"),
     available_for_clients: Number(row.available_for_clients ?? 0), booking_enabled: rivigo ? 0 : Number(row.booking_enabled ?? 0),
-    tracking_enabled: rivigo ? 0 : trackon && (!configured || String(env.ENABLE_PROVIDER_CALLS)!=="true") ? 0 : Number(row.tracking_enabled ?? 0), quotes_enabled: trackon || rivigo ? 0 : Number(row.quotes_enabled ?? 0),
+    tracking_enabled: rivigo || (row.provider==="ekart" && (env.EKART_ENABLE_PROVIDER_CALLS!=="true"||env.ENABLE_PROVIDER_CALLS!=="true"||!configured)) || (row.provider==="xpressbees" && (!franchiseAccount(env,row.credential_secret_name)||env.ENABLE_PROVIDER_CALLS!=="true")) ? 0 : trackon && (!configured || String(env.ENABLE_PROVIDER_CALLS)!=="true") ? 0 : Number(row.tracking_enabled ?? 0), quotes_enabled: trackon || rivigo || row.provider==="ekart" || row.provider==="xpressbees" ? 0 : Number(row.quotes_enabled ?? 0),
     health_status: String(row.health_status ?? "unknown"), policy_exists: policyExists, policy_enabled: policyEnabled,
     configured, blockers,
   };
@@ -3057,29 +3061,30 @@ function xpressbeesCredentials(raw?: string) {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if(typeof (parsed.email??parsed.userEmail)!=="string"||typeof parsed.password!=="string"||!parsed.password.trim()||parsed.password.length>512||parsed.email&&parsed.userEmail&&parsed.email!==parsed.userEmail)return null;
     const email = String(parsed.email ?? parsed.userEmail ?? "").trim();
-    const password = String(parsed.password ?? "").trim();
+    const password = parsed.password;
     return email && password ? { email, password } : null;
   } catch { return null; }
 }
 
 async function xpressbeesToken(env: Env, credential: string, requestIdValue: string, timeoutMs = 10000) {
   const account = xpressbeesCredentials(credential);
-  if (!account || !env.XPRESSBEES_API_BASE_URL) return null;
+  if (!account || env.XPRESSBEES_API_BASE_URL!==FRANCHISE_API) return null;
   const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`${env.XPRESSBEES_API_BASE_URL.replace(/\/$/, "")}/users/franchise_login`, {
       method: "POST", headers: { "content-type": "application/json", "x-request-id": requestIdValue },
-      body: JSON.stringify({ email: account.email, password: account.password }), signal: controller.signal,
+      redirect:"error", cache:"no-store",body: JSON.stringify({ email: account.email, password: account.password }), signal: controller.signal,
     });
     if (!response.ok) return null;
     const body = await response.json() as { status?: boolean; data?: unknown };
-    return body.status && typeof body.data === "string" && body.data.trim() ? body.data.trim() : null;
+    return body.status===true && typeof body.data === "string" && body.data.trim() ? body.data.trim() : null;
   } catch { return null; } finally { clearTimeout(timeout); }
 }
 
-function xpressbeesTrackingUrl(endpoint: string) { return `${endpoint.replace(/\/$/, "")}/franchise/shipments/track_shipment`; }
-function xpressbeesTrackingBody(trackingNumber: string) { return JSON.stringify({ awb_number: trackingNumber }); }
+
+
 function xpressbeesServiceabilityBody(payload: Record<string, unknown>) {
   const cod = Boolean(payload.cod ?? String(payload.payment_mode ?? "").toLowerCase() === "cod");
   return JSON.stringify({
@@ -3088,44 +3093,6 @@ function xpressbeesServiceabilityBody(payload: Record<string, unknown>) {
     Cod: cod ? "cod" : "prepaid",
     "Order amount": Number(payload.order_amount ?? payload.declared_value ?? payload.invoice_value ?? 0),
   });
-}
-
-function xpressbeesBookingPayload(payload: Record<string, unknown>) {
-  const origin = payload.origin_address && typeof payload.origin_address === "object" ? payload.origin_address as Record<string, unknown> : {};
-  const destination = payload.destination_address && typeof payload.destination_address === "object" ? payload.destination_address as Record<string, unknown> : {};
-  const paymentMethod = String(payload.payment_mode ?? payload.payment_method ?? "prepaid").trim().toUpperCase() === "COD" ? "COD" : "prepaid";
-  const declaredValue = Number(payload.declared_value ?? payload.invoice_value ?? 0);
-  const pieces = Math.max(1, Number(payload.pieces ?? 1));
-  const dimensions = Array.isArray(payload.dimensions) && payload.dimensions.length ? payload.dimensions[0] as Record<string, unknown> : {};
-  const date = new Date().toISOString().slice(0, 10);
-  return {
-    id: String(payload.order_id ?? payload.invoice_reference ?? payload.invoice_number ?? "").slice(0, 20),
-    payment_method: paymentMethod,
-    consigner_name: String(origin.name ?? payload.consignor ?? "PSS Logistics"),
-    consigner_phone: String(origin.phone ?? payload.consignor_phone ?? ""),
-    consigner_pincode: String(origin.pincode ?? origin.pin_code ?? payload.origin_pincode ?? ""),
-    consigner_city: String(origin.city ?? ""),
-    consigner_state: String(origin.state ?? ""),
-    consigner_address: String(origin.line ?? origin.address_line1 ?? origin.address ?? payload.origin ?? ""),
-    consignee_name: String(destination.name ?? payload.consignee ?? "Consignee"),
-    consignee_phone: String(destination.phone ?? payload.consignee_phone ?? ""),
-    consignee_pincode: String(destination.pincode ?? destination.pin_code ?? payload.destination_pincode ?? ""),
-    consignee_city: String(destination.city ?? ""),
-    consignee_state: String(destination.state ?? ""),
-    consignee_address: String(destination.line ?? destination.address_line1 ?? destination.address ?? payload.destination ?? ""),
-    products: [{ product_name: String(payload.description ?? "Shipment").slice(0, 40), product_qty: String(pieces), product_price: String(declaredValue) }],
-    invoice: [{ invoice_number: String(payload.invoice_number ?? `PSS-${payload.shipment_id ?? "SHIPMENT"}`).slice(0, 40), invoice_date: date }],
-    weight: String(Math.max(1, Math.round(Number(payload.total_weight_kg ?? payload.weight ?? 0) * 1000))),
-    length: String(Number(dimensions.length ?? payload.length ?? 1)),
-    breadth: String(Number(dimensions.width ?? dimensions.breadth ?? payload.breadth ?? 1)),
-    height: String(Number(dimensions.height ?? payload.height ?? 1)),
-    courier_id: String(payload.xpressbees_courier_id ?? payload.courier_id ?? "01"),
-    pickup_location: String(payload.pickup_location ?? "franchise"),
-    shipping_charges: String(Number(payload.shipping_charges ?? 0)),
-    cod_charges: String(paymentMethod === "COD" ? Number(payload.cod_charges ?? 0) : 0),
-    discount: String(Number(payload.discount ?? 0)),
-    order_amount: String(declaredValue),
-  };
 }
 
 type RivigoCredentials = { appUuid: string; appSecret: string; clientCode?: string };
@@ -3324,7 +3291,7 @@ function providerPaymentFlags(value: Record<string, unknown> | null | undefined)
 }
 
 
-type TrackonShipment = { id: string; client_id: string; provider_account_id: string; tracking_number: string | null; provider_reference: string | null; status: string; is_test: number; credential_secret_name: string; account_name: string };
+type ScopedCarrierShipment = { id: string; client_id: string; provider_account_id: string; tracking_number: string | null; provider_reference: string | null; status: string; is_test: number; credential_secret_name: string; account_name: string };
 // Readiness is deliberately independent from production activation. The
 // operator-only check never accepts waybills, endpoints or credentials from UI.
 async function trackonSetup(env: Env) {
@@ -3350,64 +3317,85 @@ function trackonConfiguredAccount(env: Env, name: unknown, secretName: unknown) 
   return trackonSecret(env,secretName);
 }
 
-type ScopedTrackonResult = { enabled:boolean; status:"unsupported"|"not_configured"|"disabled"|"invalid_request"|"failed"|"accepted"; reason?:string; error?:string; error_code?:string; providerStatus?:number; normalized_status?:string; provider_account_id?:string; tracking_events?:Array<{status:string;location:string;description:string;event_time:string;source:string}>; artifact?:undefined };
-async function scopedTrackonTracking(env: Env, operation: string, payload: Record<string, unknown>, requestIdValue: string, clientId?: string, timeoutMsOverride?: number): Promise<ScopedTrackonResult> {
+type ScopedCarrierResult = { enabled:boolean; status:"unsupported"|"not_configured"|"disabled"|"invalid_request"|"failed"|"accepted"; reason?:string; error?:string; error_code?:string; providerStatus?:number; normalized_status?:string; provider_account_id?:string; tracking_events?:Array<{status:string;location:string;description:string;event_time:string;source:string}>; artifact?:undefined };
+function ekartAccount(env:Env,secret:unknown){
+  const base=env.EKART_API_BASE_URL;
+  if(!base || !["https://api.ekartlogistics.com","https://staging.ekartlogistics.com"].includes(base) ||
+    typeof secret!=="string"||!/^EKART_(?:API_KEY|TOKEN_[A-Z0-9_]+|CREDENTIALS_JSON(?:_[A-Z0-9_]+)?)$/.test(secret))return null;
+  const raw=(env as unknown as Record<string,unknown>)[secret];
+  if(typeof raw!=="string"||raw.length>8192)return null;
+  // Prevent sending the production credential to staging or vice versa.
+  try{
+    const c=JSON.parse(raw);
+    if(c?.merchant!=="PSS"||c.base!==base||typeof c.authorization!=="string"||!/^Basic [a-zA-Z0-9+/]+=*$/.test(c.authorization))return null;
+    return {merchant:"PSS",base,authorization:c.authorization as string};
+  }catch{return null;}
+}
+function franchiseAccount(env:Env,secret:unknown){
+  if(env.XPRESSBEES_API_BASE_URL!==FRANCHISE_API || typeof secret!=="string" ||
+      !/^XPRESSBEES_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/.test(secret))return null;
+  const raw=(env as unknown as Record<string,unknown>)[secret];
+  return typeof raw==="string"?xpressbeesCredentials(raw):null;
+}
+async function scopedCarrierTracking(env: Env, provider:"trackon"|"xpressbees"|"ekart", operation: string, payload: Record<string, unknown>, requestIdValue: string, clientId?: string, timeoutMsOverride?: number): Promise<ScopedCarrierResult> {
   // The legacy booking/label/pickup contracts have not been approved for live
   // operation. This tracking rollout may not activate those operations, even if
   // an older env flag was accidentally left on.
   if (operation !== "tracking") return { enabled: false, status: "unsupported" as const, reason: "Trackon only supports verified read-only tracking; use its portal for other operations" };
   const endpoint=verifiedTrackonTrackingEndpoint(env);
-  if (!endpoint || !env.TRACKON_TRACKING_VERIFIED_ACCOUNT || env.TRACKON_TRACKING_TIMEZONE!=="Asia/Kolkata") return { enabled: false, status: "not_configured" as const, reason: "Trackon HTTPS tracking contract and account are awaiting provider verification" };
+  if (provider==="trackon" && (!endpoint || !env.TRACKON_TRACKING_VERIFIED_ACCOUNT || env.TRACKON_TRACKING_TIMEZONE!=="Asia/Kolkata")) return { enabled: false, status: "not_configured" as const, reason: "Trackon HTTPS tracking contract and account are awaiting provider verification" };
+  const prefix=provider.toUpperCase();
   const shipmentId=typeof payload.shipment_id==="string"?payload.shipment_id.trim():"";
   const accountId=providerAccountId(payload);
   // Public unimported AWBs, arbitrary IDs, missing assignments and global
   // fallback credentials must never be submitted to an account-backed lookup.
-  if (!clientId || !shipmentId || !accountId) return { enabled: false, status: "disabled" as const, reason: "Trackon live tracking requires a stored client shipment and its exact courier account" };
+  if (!clientId || !shipmentId || !accountId) return { enabled: false, status: "disabled" as const, reason: "Carrier live tracking requires a stored client shipment and its exact courier account" };
   // This is a server-computed audience restriction, never a client payload choice.
   const hideTestData=payload.trackon_requires_non_test===true ? 1 : 0;
   const scopeQuery=`SELECT s.id,s.client_id,s.provider_account_id,s.tracking_number,s.provider_reference,s.status,COALESCE(s.is_test,0) AS is_test,pa.credential_secret_name,pa.account_name
     FROM shipments s JOIN provider_accounts pa ON pa.id=s.provider_account_id
     JOIN provider_account_client_policies p ON p.provider_account_id=pa.id AND p.client_id=s.client_id
-    WHERE s.id=? AND s.client_id=? AND s.provider_account_id=? AND s.provider='trackon' AND pa.provider='trackon'
+    WHERE s.id=? AND s.client_id=? AND s.provider_account_id=? AND s.provider=? AND pa.provider=?
       AND (pa.client_id IS NULL OR pa.client_id=s.client_id) AND pa.status='active' AND pa.activation_status='ready'
       AND pa.available_for_clients=1 AND pa.tracking_enabled=1 AND p.enabled=1
       AND (?=0 OR COALESCE(s.is_test,0)=0) LIMIT 1`;
-  const loadShipment=()=>env.DB.prepare(scopeQuery).bind(shipmentId,clientId,accountId,hideTestData).first<TrackonShipment>();
+  const loadShipment=()=>env.DB.prepare(scopeQuery).bind(shipmentId,clientId,accountId,provider,provider,hideTestData).first<ScopedCarrierShipment>();
   const shipment=await loadShipment();
-  if(!shipment) return { enabled: false, status: "disabled" as const, reason: "Trackon shipment or client courier policy is unavailable" };
-  const credentials=trackonConfiguredAccount(env,shipment.account_name,shipment.credential_secret_name);
-  if(!credentials) return { enabled: false, status: "not_configured" as const, reason: "Trackon verified account credential is missing or invalid" };
+  if(!shipment) return { enabled: false, status: "disabled" as const, reason: "Carrier shipment or client courier policy is unavailable" };
+  const credentials=provider==='ekart'?ekartAccount(env,shipment.credential_secret_name):provider==='xpressbees'?franchiseAccount(env,shipment.credential_secret_name):trackonConfiguredAccount(env,shipment.account_name,shipment.credential_secret_name);
+  if(!credentials) return { enabled: false, status: "not_configured" as const, reason: "Carrier verified account credential is missing or invalid" };
   const reference=String(shipment.tracking_number||shipment.provider_reference||"").trim();
-  if(!/^[A-Za-z0-9_-]{1,15}$/.test(reference)) return { enabled: false, status: "invalid_request" as const, reason: "A valid stored Trackon AWB is required" };
+  if(!(provider==="ekart"?/^PSS[PC]\d{10}$/:provider==="trackon"?/^[A-Za-z0-9_-]{1,15}$/:/^\d{1,20}$/).test(reference)) return { enabled: false, status: "invalid_request" as const, reason: "A valid stored carrier AWB is required" };
   const integrationId=crypto.randomUUID();
-  await env.DB.prepare("INSERT INTO integration_requests (id,provider,client_id,operation,provider_request_id,status,attempt_count) VALUES (?,'trackon',?,'tracking',?,'pending',1)").bind(integrationId,clientId,requestIdValue).run();
-  const result=await fetchTrackonTracking(endpoint,credentials,reference,timeoutMsOverride??5000,fetch,env.TRACKON_TRACKING_TIMEZONE);
+  await env.DB.prepare("INSERT INTO integration_requests (id,provider,client_id,operation,provider_request_id,status,attempt_count) VALUES (?,?,?,'tracking',?,'pending',1)").bind(integrationId,provider,clientId,requestIdValue).run();
+  const result="merchant" in credentials ? await fetchEkartScans(credentials,reference,timeoutMsOverride??5000) :
+    "email" in credentials ? await fetchFranchiseScans(credentials,reference,timeoutMsOverride??5000) : await fetchTrackonTracking(endpoint!,credentials,reference,timeoutMsOverride??5000,fetch,env.TRACKON_TRACKING_TIMEZONE);
   const latestShipment=await loadShipment();
   const sameScope=Boolean(latestShipment&&latestShipment.credential_secret_name===shipment.credential_secret_name&&latestShipment.account_name===shipment.account_name&&latestShipment.tracking_number===shipment.tracking_number&&latestShipment.provider_reference===shipment.provider_reference&&latestShipment.is_test===shipment.is_test);
   // Recheck after the await and repeat the same authorization predicate in
   // every write. Revoked/retargeted accounts cannot receive old network results.
   const guard=`EXISTS (SELECT 1 FROM shipments s JOIN provider_accounts pa ON pa.id=s.provider_account_id
     JOIN provider_account_client_policies p ON p.provider_account_id=pa.id AND p.client_id=s.client_id
-    WHERE s.id=? AND s.client_id=? AND s.provider_account_id=? AND s.provider='trackon' AND pa.provider='trackon'
+    WHERE s.id=? AND s.client_id=? AND s.provider_account_id=? AND s.provider=? AND pa.provider=?
       AND (pa.client_id IS NULL OR pa.client_id=s.client_id) AND pa.status='active' AND pa.activation_status='ready'
       AND pa.available_for_clients=1 AND pa.tracking_enabled=1 AND p.enabled=1 AND pa.account_name=? AND pa.credential_secret_name=?
       AND s.tracking_number IS ? AND s.provider_reference IS ? AND COALESCE(s.is_test,0)=?)`;
-  const guardArgs=[shipmentId,clientId,accountId,shipment.account_name,shipment.credential_secret_name,shipment.tracking_number,shipment.provider_reference,shipment.is_test];
+  const guardArgs=[shipmentId,clientId,accountId,provider,provider,shipment.account_name,shipment.credential_secret_name,shipment.tracking_number,shipment.provider_reference,shipment.is_test];
   const fail=async(code:string,httpStatus:number)=>{
-    const message=code==="TRACKON_SCOPE_CHANGED"?"Trackon account assignment changed during tracking; no result applied":code==="TRACKON_STALE_RESPONSE"?"Trackon returned older tracking data; current state retained":"Trackon live tracking could not be verified; current state retained";
+    const message=code===prefix+"_SCOPE_CHANGED"?"Carrier account assignment changed during tracking; no result applied":code===prefix+"_STALE_RESPONSE"?"Carrier returned older tracking data; current state retained":"Carrier live tracking could not be verified; current state retained";
     await env.DB.batch([
       env.DB.prepare("UPDATE integration_requests SET status='failed',error_code=?,error_message=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(code,message,integrationId),
       env.DB.prepare(`UPDATE shipments SET provider_last_attempt_at=CURRENT_TIMESTAMP,provider_last_error_code=?,provider_last_error_message=? WHERE id=? AND client_id=? AND ${guard}`).bind(code,message,shipmentId,clientId,...guardArgs)
     ]);
     return {enabled:true,status:"failed" as const,providerStatus:httpStatus,error:message,error_code:code};
   };
-  if(!sameScope||!latestShipment)return fail("TRACKON_SCOPE_CHANGED",result.httpStatus);
+  if(!sameScope||!latestShipment)return fail(prefix+"_SCOPE_CHANGED",result.httpStatus);
   if(!result.ok)return fail(result.code,result.httpStatus);
   const latest=result.events[result.events.length-1];
   const previous=await env.DB.prepare("SELECT MAX(julianday(event_time)) AS last_scan FROM tracking_events WHERE shipment_id=?").bind(shipmentId).first<{last_scan:number|null}>();
   const previousTime=previous?.last_scan;
   const newestTime=Date.parse(latest.eventTime)/86400000+2440587.5;
-  if(previousTime!=null&&newestTime+0.00000001<previousTime)return fail("TRACKON_STALE_RESPONSE",result.httpStatus);
+  if(previousTime!=null&&newestTime+0.00000001<previousTime)return fail(prefix+"_STALE_RESPONSE",result.httpStatus);
   const currentStatus=latestShipment.status.toLowerCase();
   const safeTransition=currentStatus!=="cancelled"&&(validProviderShipmentTransition(currentStatus,latest.status)||(currentStatus==="created"&&latest.status==="booked"));
   const statements:D1PreparedStatement[]=[];
@@ -3420,25 +3408,25 @@ async function scopedTrackonTracking(env: Env, operation: string, payload: Recor
   // reads idempotent without a new uniqueness migration on historical events.
   for(const event of result.events){
     statements.push(env.DB.prepare(`INSERT INTO tracking_events (id,shipment_id,status,location,description,created_by_user_id,event_time,created_at)
-      SELECT ?,?,?,?,?, 'provider:trackon',?,CURRENT_TIMESTAMP WHERE ${guard}
-      AND NOT EXISTS(SELECT 1 FROM tracking_events WHERE shipment_id=? AND created_by_user_id='provider:trackon'
-        AND julianday(event_time)=julianday(?) AND (status<>? OR COALESCE(location,'')=?))`).bind(crypto.randomUUID(),shipmentId,event.status,event.location,event.description,event.eventTime,...guardArgs,shipmentId,event.eventTime,event.status,event.location));
+      SELECT ?,?,?,?,?, ?,?,CURRENT_TIMESTAMP WHERE ${guard}
+      AND NOT EXISTS(SELECT 1 FROM tracking_events WHERE shipment_id=? AND created_by_user_id=?
+        AND julianday(event_time)=julianday(?) AND (status<>? OR COALESCE(location,'')=?))`).bind(crypto.randomUUID(),shipmentId,event.status,event.location,event.description,"provider:"+provider,event.eventTime,...guardArgs,shipmentId,"provider:"+provider,event.eventTime,event.status,event.location));
   }
   statements.push(env.DB.prepare(`UPDATE shipments SET provider_last_attempt_at=CURRENT_TIMESTAMP,provider_last_error_code=NULL,provider_last_error_message=NULL,provider_last_success_at=CURRENT_TIMESTAMP WHERE id=? AND client_id=? AND ${guard}`).bind(shipmentId,clientId,...guardArgs));
   statements.push(env.DB.prepare(`UPDATE integration_requests SET status=CASE WHEN ${guard} THEN 'succeeded' ELSE 'failed' END,
-    error_code=CASE WHEN ${guard} THEN NULL ELSE 'TRACKON_SCOPE_CHANGED' END,updated_at=CURRENT_TIMESTAMP WHERE id=?`).bind(...guardArgs,...guardArgs,integrationId));
+    error_code=CASE WHEN ${guard} THEN NULL ELSE ? END,updated_at=CURRENT_TIMESTAMP WHERE id=?`).bind(...guardArgs,...guardArgs,prefix+"_SCOPE_CHANGED",integrationId));
   await env.DB.batch(statements);
   const final=await loadShipment();
-  if(!final||final.credential_secret_name!==shipment.credential_secret_name||final.account_name!==shipment.account_name||final.tracking_number!==shipment.tracking_number||final.provider_reference!==shipment.provider_reference||final.is_test!==shipment.is_test) return {enabled:true,status:"failed" as const,providerStatus:result.httpStatus,error:"Trackon scope changed; refresh the assigned shipment",error_code:"TRACKON_SCOPE_CHANGED"};
+  if(!final||final.credential_secret_name!==shipment.credential_secret_name||final.account_name!==shipment.account_name||final.tracking_number!==shipment.tracking_number||final.provider_reference!==shipment.provider_reference||final.is_test!==shipment.is_test) return {enabled:true,status:"failed" as const,providerStatus:result.httpStatus,error:"Carrier scope changed; refresh the assigned shipment",error_code:prefix+"_SCOPE_CHANGED"};
   // Stored shipment status remains authoritative when an otherwise valid
   // response contains historical events or a disallowed terminal transition.
-  return {enabled:true,status:"accepted" as const,providerStatus:result.httpStatus,normalized_status:final.status,provider_account_id:accountId,tracking_events:result.events.map(e=>({status:e.status,location:e.location,description:e.description,event_time:e.eventTime,source:"provider:trackon"}))};
+  return {enabled:true,status:"accepted" as const,providerStatus:result.httpStatus,normalized_status:final.status,provider_account_id:accountId,tracking_events:result.events.map(e=>({status:e.status,location:e.location,description:e.description,event_time:e.eventTime,source:"provider:"+provider}))};
 }
 
 async function providerRequest(env: Env, provider: CourierProvider, operation: string, payload: Record<string, unknown>, requestIdValue: string, clientId?: string, idempotencyKey?: string, timeoutMsOverride?: number) {
   if (String(env.ENABLE_PROVIDER_CALLS) !== "true") return { enabled: false, status: "disabled" as const };
-  // Trackon must never enter the older generic provider adapters.
-  if (provider === "trackon") return scopedTrackonTracking(env, operation, payload, requestIdValue, clientId, timeoutMsOverride);
+  // Only the typed, scoped adapters can read tracking data for these carriers.
+  if (provider === "trackon" || (provider==="xpressbees" && operation==="tracking")) return scopedCarrierTracking(env, provider, operation, payload, requestIdValue, clientId, timeoutMsOverride);
   if (provider === "delhivery" && await isProviderTestDoubleEnabled(env, clientId)) {
     const testResult = providerTestDouble(operation, payload);
     if (testResult) return testResult;
@@ -3454,9 +3442,11 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   if (provider === "delhivery" && operation === "shipments" && String(env.DELHIVERY_ENABLE_SHIPMENT_CREATION) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "Delhivery shipment creation is safety-disabled until live billing approval" };
   if (provider === "delhivery" && operation === "pickups" && String(env.DELHIVERY_ENABLE_PICKUP_CREATION) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "Delhivery pickup creation is safety-disabled until live operations approval" };
   if (provider === "delhivery" && !new Set(["tracking", "freight_charges", "shipment_status", "shipments", "warehouse_prepare", "pickups", "pickup_status", "pickup_slots", "serviceability", "serviceability_route", "labels", "lr_copy", "document"]).has(operation)) return { enabled: false, status: "unsupported" as const, reason: "Delhivery operation is not supported" };
-  if (provider === "ekart" && operation === "pickups") return { enabled: false, status: "unsupported" as const, reason: "Ekart pickup contract is not verified" };
-  if (provider === "ekart" && String(env.EKART_ENABLE_PROVIDER_CALLS) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "Ekart is configured but disabled until the agreed provider scope is approved" };
-  if (provider === "ekart" && operation !== "tracking" && operation !== "shipments") return { enabled: false, status: "unsupported" as const, reason: "Ekart operation is not supported" };
+  if (provider==="ekart"){
+    if(operation!=="tracking")return {enabled:false,status:"unsupported" as const,reason:"Ekart supports verified forward tracking only"};
+    if(env.EKART_ENABLE_PROVIDER_CALLS!=="true")return {enabled:false,status:"safety_disabled" as const,reason:"Ekart tracking is disabled"};
+    return scopedCarrierTracking(env,provider,operation,payload,requestIdValue,clientId,timeoutMsOverride);
+  }
   if (provider === "xpressbees" && operation === "shipments" && String(env.XPRESSBEES_ENABLE_SHIPMENT_CREATION) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "XpressBees shipment creation is safety-disabled until live billing approval" };
   if (provider === "xpressbees" && operation === "pickups" && String(env.XPRESSBEES_ENABLE_PICKUP_CREATION) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "XpressBees pickup creation is safety-disabled until live operations approval" };
   if (provider === "xpressbees" && operation === "serviceability" && !env.XPRESSBEES_SERVICEABILITY_URL) return { enabled: false, status: "not_configured" as const, reason: "XpressBees serviceability endpoint is not configured" };
@@ -3464,6 +3454,9 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   if (provider === "rivigo" && String((env as unknown as Record<string, unknown>).RIVIGO_ENABLE_PROVIDER_CALLS) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "Rivigo provider calls are disabled until the developer-portal app and go-live approval are verified" };
   if (provider === "rivigo" && operation !== "serviceability") return { enabled: false, status: "unsupported" as const, reason: "Rivigo operation is not supported" };
   const requestedAccountId = providerAccountId(payload);
+  if(provider==="xpressbees" && (!clientId||!requestedAccountId||env.XPRESSBEES_API_BASE_URL!==FRANCHISE_API||
+     (operation==="serviceability"&&env.XPRESSBEES_SERVICEABILITY_URL!=="https://shipment.xpressbees.com/api/courier/serviceability")))
+    return {enabled:false,status:"not_configured" as const,reason:"An assigned franchise account and approved endpoints are required"};
   if (provider === "rivigo" && (!clientId || !requestedAccountId || !rivigoEndpoints(env))) {
     return { enabled: false, status: "not_configured" as const, reason: "Rivigo requires an assigned account and approved secure endpoints" };
   }
@@ -3523,13 +3516,14 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   const useDelhiveryB2b = resolvedDelhiveryB2b || defaultAccountIsB2b;
   const base = provider === "delhivery"
     ? useDelhiveryB2b ? String(env.DELHIVERY_B2B_API_BASE_URL ?? "https://ltl-clients-api.delhivery.com") : env.DELHIVERY_API_BASE_URL
-    : provider === "ekart" ? env.EKART_API_BASE_URL : provider === "xpressbees" ? env.XPRESSBEES_API_BASE_URL : env.RIVIGO_API_BASE_URL;
+    : provider === "xpressbees" ? env.XPRESSBEES_API_BASE_URL : env.RIVIGO_API_BASE_URL;
   if (clientId && requestedAccountId && !account) return { enabled: false, status: "disabled" as const, reason: "The selected courier account is not enabled for this client" };
   if (account && (account.activation_status !== "ready" || Number(account.available_for_clients) !== 1 || (operation === "shipments" && Number(account.booking_enabled) !== 1) || (operation === "tracking" && Number(account.tracking_enabled) !== 1) || (operation === "quotes" && Number(account.quotes_enabled) !== 1))) return { enabled: false, status: "not_configured" as const, reason: `Provider account '${account.account_name}' is not ready for ${operation}` };
   if (provider === "delhivery" && !account) return { enabled: false, status: "not_configured" as const, reason: defaultDelhiveryAccountName ? `The configured Delhivery account '${defaultDelhiveryAccountName}' is not active` : "A Delhivery account must be selected before booking" };
   const secretBag = env as unknown as Record<string, unknown>;
-  const configuredCredential = provider === "delhivery" ? env.DELHIVERY_API_TOKEN : provider === "ekart" ? env.EKART_API_KEY : provider === "xpressbees" ? env.XPRESSBEES_CREDENTIALS_JSON : undefined;
+  const configuredCredential = provider === "delhivery" ? env.DELHIVERY_API_TOKEN : undefined;
   const credential = account ? (typeof secretBag[account.credential_secret_name] === "string" ? String(secretBag[account.credential_secret_name]) : undefined) : configuredCredential;
+  if(provider==="xpressbees" && (!account || !franchiseAccount(env,account.credential_secret_name)))return {enabled:false,status:"not_configured" as const,reason:"Franchise account is not configured"};
   const parsedDelhiveryCredential = provider === "delhivery" ? delhiveryB2bCredential(credential) : null;
   const rivigo = provider === "rivigo" ? account && /^RIVIGO_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/.test(account.credential_secret_name) ? rivigoCredentials(credential) : null : null;
   if (!base || (provider === "rivigo" ? !rivigo : !credential)) return { enabled: false, status: "not_configured" as const };
@@ -3623,21 +3617,25 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
       return { enabled: true, status: "accepted" as const, providerStatus: 200, providerPending: false, warehouseName, warehouseId: selectedWarehouseId };
     }
   }
+  const xbBooking=provider==="xpressbees"&&operation==="shipments"?franchiseBooking(payload):null;
+  if(provider==="xpressbees"&&operation==="shipments"&&(!xbBooking||!idempotencyKey))
+    return {enabled:false,status:"invalid_request" as const,reason:"An explicit, supported franchise order and idempotency key are required"};
+  const franchisePricing=provider==="xpressbees"&&operation==="quotes"?franchiseQuote(payload):null;
+  if(provider==="xpressbees"&&operation==="quotes"&&!franchisePricing)
+    return {enabled:false,status:"invalid_request" as const,reason:"Select a B2C service with valid dimensions and payment details"};
   const xpressToken = provider === "xpressbees" ? await xpressbeesToken(env, credential!, requestIdValue, providerTimeoutMs) : null;
   if (provider === "xpressbees" && !xpressToken) return { enabled: true, status: "failed" as const, error: "XpressBees authentication failed" };
   const rivigoToken = provider === "rivigo" ? await rivigoAccessToken(env, rivigo!, requestIdValue, providerTimeoutMs) : null;
   if (provider === "rivigo" && !rivigoToken) return { enabled: true, status: "failed" as const, error: "Rivigo authentication failed" };
   const authorization = provider === "delhivery"
     ? useDelhiveryB2b ? `Bearer ${delhiveryB2bToken}` : `Token ${credential}`
-    : provider === "ekart"
-      ? credential!.trim().startsWith("Basic ") ? credential!.trim() : `Basic ${credential!.trim()}`
       : undefined;
   const headers: Record<string, string> = { "content-type": "application/json", "x-request-id": requestIdValue };
   if (authorization) headers.Authorization = authorization;
   if (provider === "xpressbees") headers.Authorization = `Bearer ${xpressToken}`;
   if (provider === "rivigo") { headers.Authorization = `Bearer ${rivigoToken}`; headers.appUuid = rivigo!.appUuid; }
-  const ekartCreate = provider === "ekart" && operation === "shipments" ? ekartCreatePayload(payload) : null;
-  if (provider === "ekart" && operation === "shipments" && !ekartCreate) return { enabled: false, status: "invalid_request" as const, reason: "Valid Ekart addresses, shipment values, dimensions, weight, and an assigned tracking identifier are required" };
+
+
   let providerPayload: Record<string, unknown> = account?.provider === "delhivery" ? { ...payload, delhivery_client_name: account.account_name } : payload;
   if (delhiveryPickupLocation) providerPayload = { ...providerPayload, delhivery_pickup_location: delhiveryPickupLocation, ...(delhiveryCanonicalOrigin ? { origin_address: delhiveryCanonicalOrigin } : {}) };
   if (provider === "delhivery" && operation === "pickups" && useDelhiveryB2b && clientId && delhiveryB2bToken) {
@@ -3765,10 +3763,6 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
           ? `${base.replace(/\/$/, "")}/tat/estimate?origin_pin=${encodeURIComponent(String(payload.origin_pincode ?? ""))}&destination_pin=${encodeURIComponent(String(payload.destination_pincode ?? ""))}`
         : provider === "delhivery" && operation === "serviceability"
           ? `${base.replace(/\/$/, "")}/pincode-service/${encodeURIComponent(String(payload.destination_pincode ?? ""))}?weight=${encodeURIComponent(String(Math.max(1, Number(payload.weight_kg ?? payload.weight ?? 0) || 0)))}`
-    : provider === "ekart"
-      ? `${base.replace(/\/$/, "")}/v2/shipments/${operation === "shipments" ? "create" : "track"}`
-      : provider === "xpressbees" && operation === "tracking"
-        ? xpressbeesTrackingUrl(base)
       : provider === "xpressbees" && operation === "serviceability"
         ? env.XPRESSBEES_SERVICEABILITY_URL!
       : provider === "xpressbees" && operation === "quotes"
@@ -3810,13 +3804,9 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
     ? useDelhiveryB2b ? delhiveryB2bManifestForm(delhiveryCreate as Record<string, unknown>, providerPayload.invoice_documents) : `format=json&data=${encodeURIComponent(JSON.stringify(delhiveryCreate))}`
      : provider === "delhivery" && operation === "pickups"
        ? JSON.stringify(delhiveryPickup)
-      : provider === "ekart" && operation === "shipments"
-        ? JSON.stringify(ekartCreate)
-      : provider === "ekart" ? JSON.stringify({ tracking_id: trackingNumber })
-        : provider === "xpressbees" && operation === "tracking" ? xpressbeesTrackingBody(trackingNumber)
         : provider === "xpressbees" && operation === "serviceability" ? xpressbeesServiceabilityBody(payload)
-        : provider === "xpressbees" && operation === "quotes" ? JSON.stringify({ order_type_user: "B2C", origin: String(payload.origin_pincode ?? payload.origin ?? ""), destination: String(payload.destination_pincode ?? payload.destination ?? ""), weight: Number(payload.weight ?? 0), length: Number(payload.length ?? 0), height: Number(payload.height ?? 0), breadth: Number(payload.breadth ?? payload.width ?? 0), cod_amount: Number(payload.cod_amount ?? 0), cod: Boolean(payload.cod) })
-        : provider === "xpressbees" && operation === "shipments" ? JSON.stringify(xpressbeesBookingPayload(payload))
+        : provider === "xpressbees" && operation === "quotes" ? franchisePricing!
+        : provider === "xpressbees" && operation === "shipments" ? JSON.stringify(xbBooking)
         : provider === "xpressbees" ? JSON.stringify(payload)
         : provider === "rivigo" && operation === "tracking" ? JSON.stringify({ entityList: [trackingNumber] })
         : provider === "rivigo" && operation === "shipments" ? JSON.stringify(rivigoCreate)
@@ -3857,7 +3847,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   let response: Response | null = null; let lastError = "provider_request_failed";
    const readOnlyProviderCall = operation === "tracking" || operation === "serviceability" || operation === "serviceability_route" || operation === "pickup_status" || operation === "pickup_slots";
   const singleManifestCall = provider === "delhivery" && operation === "shipments";
-  const maxAttempts = provider === "rivigo" || singleManifestCall || operation === "labels" ? 1 : operation === "pickups" ? 2 : readOnlyProviderCall ? (provider === "delhivery" && useDelhiveryB2b ? 2 : 1) : 3;
+  const maxAttempts = provider === "rivigo" || provider === "xpressbees" || singleManifestCall || operation === "labels" ? 1 : operation === "pickups" ? 2 : readOnlyProviderCall ? (provider === "delhivery" && useDelhiveryB2b ? 2 : 1) : 3;
   // Courier tracking/serviceability are read-only, but provider APIs can take
   // longer than a browser request under normal network load. Keep a bounded
   // timeout so public tracking does not hang indefinitely while avoiding false
@@ -3877,7 +3867,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
         headers["accept"] = "application/pdf";
         headers["X-Hq-Client-Id"] = "cms::client::4eb099bf-cada-11ed-889a-06153c838f22";
       }
-      response = await providerFetch(url, { method, headers, ...(provider === "rivigo" ? { redirect: "error" as const } : {}), body: isGet ? undefined : requestBody }, attemptTimeoutMs);
+      response = await providerFetch(url, { method, headers, ...(provider === "rivigo" || provider==="xpressbees" ? { redirect: "error" as const } : {}), body: isGet ? undefined : requestBody }, attemptTimeoutMs);
       if (!singleManifestCall && provider === "delhivery" && useDelhiveryB2b && response.status === 401 && attempt === 0 && credential) {
         const refreshedToken = await delhiveryB2bBearer(env, credential, delhiveryB2bAccountName, requestIdValue, providerTimeoutMs, true, delhiveryLabelAuthBase);
         if (refreshedToken) {
@@ -3885,15 +3875,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
           continue;
         }
       }
-      // Some XpressBees accounts expose the tracking route as GET even though
-      // the franchise documentation describes the same route as POST. A 405
-      // is safe to retry because tracking is read-only; keep shipment and
-      // pickup operations on their configured methods.
-      if (provider === "xpressbees" && operation === "tracking" && response.status === 405) {
-        const fallbackUrl = new URL(url);
-        fallbackUrl.searchParams.set("awb_number", trackingNumber);
-        response = await providerFetch(fallbackUrl.toString(), { method: "GET", headers }, attemptTimeoutMs);
-      }
+
       // Delhivery exposes the same B2B tracking contract through two hosts in
       // different account environments. Login already tries both hosts, but a
       // token may authenticate successfully while the configured host returns
@@ -3993,6 +3975,44 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
     return { enabled: true, status: "accepted" as const, providerStatus: response.status, serviceable: pickup && delivery,
       cod: flag(to.codDodAllowed) ?? undefined, to_pay: flag(to.toPayAllowed) ?? undefined,
       tat_days: tat !== null && Number.isFinite(tat) && tat > 0 ? tat : null, origin_oda: providerOdaFlag(from), destination_oda: providerOdaFlag(to) };
+  }
+  if(provider==="xpressbees" && operation==="shipments"){
+    let envelope:unknown;
+    try{envelope=JSON.parse(responseBody);}catch{/* do not retry an unknown booking */}
+    const ack=response.status===200 && xbBooking?franchiseAck(envelope,xbBooking.courier_id):null;
+    if(persistIntegration)await env.DB.prepare("UPDATE integration_requests SET status=?,error_code=?,error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+      .bind(ack?"succeeded":"failed",ack?null:"XPRESSBEES_RECONCILIATION_REQUIRED",integrationId).run();
+    if(!ack)return {enabled:true,status:"failed" as const,providerStatus:response.status,error:"Verify XpressBees booking before retrying",error_code:"XPRESSBEES_RECONCILIATION_REQUIRED"};
+    return {enabled:true,status:"accepted" as const,providerStatus:response.status,provider_account_id:account?.id,...ack};
+  }
+  if(provider==="xpressbees" && operation==="quotes"){
+    let envelope:unknown;
+    try{envelope=JSON.parse(responseBody);}catch{/* invalid carrier price */}
+    const amount=response.status===200?franchiseCost(envelope,payload.franchise_service):null;
+    if(persistIntegration)await env.DB.prepare("UPDATE integration_requests SET status=?,error_code=?,error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+      .bind(amount===null?"failed":"succeeded",amount===null?"XPRESSBEES_UNVERIFIED_PRICE":null,integrationId).run();
+    return amount===null ? {enabled:true,status:"failed" as const,error:"XpressBees price not verified",providerStatus:response.status} :
+      {enabled:true,status:"accepted" as const,amount,providerStatus:response.status,provider_account_id:account?.id};
+  }
+  if(provider==="xpressbees" && operation==="serviceability"){
+    // PSS requests prepaid coverage. A prepaid result must not imply COD.
+    let data:Record<string,unknown>|undefined;
+    try{data=JSON.parse(responseBody);}catch{/* handled below */}
+    const options=Array.isArray(data?.message)?data.message:data?.data;
+    const rejected=data?.response===false||data?.success===false||!!data?.error||
+      (Array.isArray(data?.errors)?data.errors.length>0:!!data?.errors);
+    const wrongLane=(record:Record<string,unknown>)=>
+      [record.Origin,record.origin,record.origin_pincode].some(value=>value!=null&&String(value)!==String(payload.origin_pincode))||
+      [record.Destination,record.destination,record.destination_pincode].some(value=>value!=null&&String(value)!==String(payload.destination_pincode));
+    const confirmed=response.status===200 && data?.status===true && !rejected && !wrongLane(data) && Array.isArray(options)
+      && options.every(option=>option && typeof option==="object" && !Array.isArray(option) && !wrongLane(option) &&
+        option.status!==false && option.serviceable!==false && !option.error &&
+        [option.courier_id,option.courier_name,option.name,option.id].some(v=>typeof v==="string"?v.trim().length>0:typeof v==="number"&&Number.isFinite(v)&&v>0));
+    if(persistIntegration)await env.DB.prepare("UPDATE integration_requests SET status=?,error_code=?,error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+      .bind(confirmed?"succeeded":"failed",confirmed?null:"XPRESSBEES_UNVERIFIED_COVERAGE",integrationId).run();
+    if(!confirmed)return {enabled:true,status:"failed" as const,providerStatus:response.status,error:"XpressBees coverage could not be verified"};
+    const serviceable=options.length>0;
+    return {enabled:true,status:"accepted" as const,providerStatus:response.status,serviceable,prepaid:serviceable,cod:undefined,oda:null};
   }
   const providerFailureDetail = !response.ok ? responseBody.replace(/\s+/g, " ").trim().slice(0, 300) : null;
   if (persistIntegration) await env.DB.prepare("UPDATE integration_requests SET status = ?, error_code = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(response.ok ? "succeeded" : "failed", response.ok ? null : `HTTP_${response.status}`, response.ok ? null : `${lastError}${providerFailureDetail ? `: ${providerFailureDetail}` : ""}`.slice(0, 500), integrationId).run();
@@ -4489,19 +4509,6 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   if (provider === "rivigo" && operation === "tracking" && !normalizedTracking) {
     return { enabled: true, status: "failed" as const, error: "No usable Rivigo tracking event returned" };
   }
-  if (response.ok && provider === "xpressbees" && operation === "serviceability") {
-    const body = parsedProviderBody && typeof parsedProviderBody === "object" ? parsedProviderBody as Record<string, unknown> : {};
-    const options = Array.isArray(body.message) ? body.message : Array.isArray(body.data) ? body.data : [];
-    const serviceable = body.status === true && options.length > 0;
-    return { enabled: true, status: "accepted" as const, providerStatus: response.status, serviceable, prepaid: serviceable, cod: serviceable, pickup: serviceable, oda: null };
-  }
-  if (response.ok && provider === "ekart" && operation === "shipments" && clientId && typeof payload.shipment_id === "string" && ekartCreate) {
-    let providerReference: string | null = null;
-    try { providerReference = findProviderReference(JSON.parse(responseBody), new Set(["tracking_id", "trackingid", "waybill", "awb", "shipment_id"])); } catch { providerReference = null; }
-    const requestedReference = (ekartCreate.services[0]?.service_details[0]?.shipment as { tracking_id?: string } | undefined)?.tracking_id;
-    const createdTracking = providerReference ?? requestedReference ?? null;
-    if (createdTracking) await env.DB.prepare("UPDATE shipments SET tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(provider_reference, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(createdTracking, createdTracking, payload.shipment_id, clientId).run();
-  }
   if (response.ok && provider === "rivigo" && operation === "shipments" && clientId && typeof payload.shipment_id === "string") {
     const createdReference = findProviderReference(parsedProviderBody, new Set(["cnote", "bookingId", "booking_id"]));
     if (!createdReference) return { enabled: true, status: "failed" as const, error: "Rivigo booking reference missing; reconcile before retrying" };
@@ -4518,7 +4525,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
     : /client[- ]warehouse.*not active|warehouse.*inactive|wrong\/inactive center/i.test(providerErrorText)
       ? "Delhivery rejected this booking because the selected pickup warehouse is inactive. Activate that exact saved warehouse for this Delhivery account, then retry."
       : `${lastError}: ${providerErrorText || "Delhivery rejected the booking"}`;
-  const providerAmountValue = provider === "delhivery" ? findDelhiveryCost(parsedProviderBody) : provider === "xpressbees" && operation === "quotes" ? findProviderAmount(parsedProviderBody) : null;
+  const providerAmountValue = provider === "delhivery" ? findDelhiveryCost(parsedProviderBody) : null;
   if (providerAccepted && provider === "delhivery" && providerAmountValue !== null && clientId && typeof payload.shipment_id === "string") {
     await env.DB.prepare("INSERT OR REPLACE INTO pricing_provider_costs (id, shipment_id, client_id, provider, provider_account_id, provider_amount, provider_status) VALUES (COALESCE((SELECT id FROM pricing_provider_costs WHERE shipment_id = ?), ?), ?, ?, ?, ?, ?, ?)")
       .bind(payload.shipment_id, crypto.randomUUID(), payload.shipment_id, clientId, provider, account?.id ?? null, providerAmountValue, "accepted").run();
@@ -4669,7 +4676,7 @@ async function safeProviderRequest(env: Env, provider: CourierProvider, operatio
     return result;
   } catch (caught) {
     if (admission?.allowed) providerReadCircuit.finish(admission.ticket, "neutral");
-    const message = provider === "trackon" ? "Trackon request failed; current tracking history retained" : providerTransportError(caught);
+    const message = provider === "trackon" || provider==="xpressbees" ? "Carrier request failed; current history retained" : providerTransportError(caught);
     const cronReadOperations = new Set(["tracking", "document", "shipment_status", "serviceability", "serviceability_route", "pickup_status", "pickup_slots", "freight_charges"]);
     const persistIntegration = !(requestIdValue.startsWith("cron:") && cronReadOperations.has(operation));
     if (persistIntegration) {
@@ -5813,7 +5820,7 @@ const worker = {
       // Resolve PSS, courier, and provider references in one indexed read so
       // public tracking does not pay for up to three sequential D1 round trips.
       const matches = await env.DB.prepare("SELECT id, client_id, tracking_number, lr_number, provider_reference, provider, provider_account_id, status, edd, delivered_at, updated_at FROM shipments WHERE id = ? OR tracking_number = ? OR lr_number = ? OR provider_reference = ? LIMIT 2").bind(reference, reference, reference, reference).all<PublicShipment>();
-      if(matches.results.length>1&&matches.results.some(candidate=>candidate.provider==="trackon"))return json({ok:true,data:null,status:"not_found",request_id:id},200,withCors(request,env,{"cache-control":"private, no-store"}));
+      if(matches.results.length>1&&matches.results.some(candidate=>candidate.provider==="trackon"||candidate.provider==="xpressbees"||candidate.provider==="ekart"))return json({ok:true,data:null,status:"not_found",request_id:id},200,withCors(request,env,{"cache-control":"private, no-store"}));
       const shipment=matches.results[0]??null;
       if (shipment) {
         const events = await env.DB.prepare("SELECT status, location, description, created_by_user_id, event_time FROM tracking_events WHERE shipment_id = ? ORDER BY event_time ASC LIMIT 50").bind(shipment.id).all();
@@ -6108,7 +6115,7 @@ const worker = {
              AND COALESCE(p.enabled, 0) = 1
              AND pa.activation_status = 'ready'
              AND pa.available_for_clients = 1
-             AND (pa.quotes_enabled = 1 OR pa.provider='rivigo' OR (pa.provider='trackon' AND pa.tracking_enabled=1))
+             AND (pa.quotes_enabled = 1 OR pa.provider='rivigo' OR (pa.provider IN ('trackon','xpressbees','ekart') AND pa.tracking_enabled=1))
            ORDER BY pa.provider`).bind(clientId, clientId, clientId).all<{ provider: string; capabilities_json: string | null; credential_secret_name: string | null; account_name: string; tracking_enabled: number; booking_enabled:number; quotes_enabled:number }>();
         const recentRequests = await latestProviderHealth(env.DB, clientId);
         const secretBag = env as unknown as Record<string, unknown>;
@@ -6122,11 +6129,11 @@ const worker = {
           return (credentials[provider] ?? []).every((key) => typeof secretBag[key] === "string" && String(secretBag[key]).trim().length > 0);
         };
         const displayNames: Record<string, string> = { delhivery: "Delhivery", ekart: "Ekart", trackon: "Trackon", xpressbees: "XpressBees", rivigo: "Rivigo" };
-        const providerRows = new Map<string, { capabilities: Set<string>; accountCount: number; secretNames: Set<string>; trackonReady: boolean; bookingEnabled:boolean; trackingEnabled:boolean; quotesEnabled:boolean }>();
+        const providerRows = new Map<string, { capabilities: Set<string>; accountCount: number; secretNames: Set<string>; scopedReady: boolean; bookingEnabled:boolean; trackingEnabled:boolean; quotesEnabled:boolean }>();
         for (const row of rows.results) {
           const provider = row.provider.toLowerCase();
-          const current = providerRows.get(provider) ?? { capabilities: new Set<string>(), accountCount: 0, secretNames: new Set<string>(),trackonReady:false,bookingEnabled:false,trackingEnabled:false,quotesEnabled:false };
-          if(provider==="trackon"&&Number(row.tracking_enabled)===1&&trackonConfiguredAccount(env,row.account_name,row.credential_secret_name))current.trackonReady=true;
+          const current = providerRows.get(provider) ?? { capabilities: new Set<string>(), accountCount: 0, secretNames: new Set<string>(),scopedReady:false,bookingEnabled:false,trackingEnabled:false,quotesEnabled:false };
+          if(Number(row.tracking_enabled)===1 && ((provider==="trackon" && trackonConfiguredAccount(env,row.account_name,row.credential_secret_name)) || (provider==="ekart" && ekartAccount(env,row.credential_secret_name)) || (provider==="xpressbees" && franchiseAccount(env,row.credential_secret_name))))current.scopedReady=true;
           current.accountCount += 1;
           current.bookingEnabled ||= Number(row.booking_enabled) === 1;
           current.trackingEnabled ||= Number(row.tracking_enabled) === 1;
@@ -6141,8 +6148,8 @@ const worker = {
           // Older active accounts predate capability metadata. Keep their existing
           // operational behavior until an administrator explicitly supplies flags.
           const legacyDefaults = record.capabilities.size === 0;
-          const supports = (name: string) => provider==="rivigo"?false:provider==="trackon"?name==="tracking"&&record.trackonReady:legacyDefaults || record.capabilities.has(name);
-          const providerConfigured = provider==="rivigo"?[...record.secretNames].some(secret=>rivigoAccountConfigured(env,secret)):provider==="trackon"?record.trackonReady:record.secretNames.size > 0 ? [...record.secretNames].some((secretName) => typeof secretBag[secretName] === "string" && String(secretBag[secretName]).trim().length > 0) : configured(provider);
+          const supports = (name: string) => provider==="rivigo"?false:["trackon","ekart","xpressbees"].includes(provider)?name==="tracking"&&record.scopedReady:legacyDefaults || record.capabilities.has(name);
+          const providerConfigured = provider==="rivigo"?[...record.secretNames].some(secret=>rivigoAccountConfigured(env,secret)):["trackon","ekart","xpressbees"].includes(provider)?record.scopedReady:record.secretNames.size > 0 ? [...record.secretNames].some((secretName) => typeof secretBag[secretName] === "string" && String(secretBag[secretName]).trim().length > 0) : configured(provider);
           const availability = effectiveProviderAvailability(provider, env, provider !== "rivigo" && providerConfigured, {booking:record.bookingEnabled && supports("shipment_creation"),tracking:record.trackingEnabled && supports("tracking"),labels:supports("labels"),rates:record.quotesEnabled && supports("quotes")});
           const capabilities = ["booking", "tracking", "labels", "rates"].filter(name=>name==="booking"?availability.booking_enabled:name==="tracking"?availability.tracking_enabled:name==="labels"?availability.label_enabled:availability.rate_enabled);
           return [provider, {
@@ -6179,7 +6186,8 @@ const worker = {
         if (!hasScope(auth, "integrations.read")) return error("FORBIDDEN", "Integration visibility permission required", 403, id, headers);
         const callsEnabled = String(env.ENABLE_PROVIDER_CALLS) === "true";
         const delhiveryConfigured = Boolean(env.DELHIVERY_API_BASE_URL && env.DELHIVERY_API_TOKEN);
-        const ekartConfigured = Boolean(env.EKART_API_BASE_URL && env.EKART_API_KEY);
+        const scopedAccounts=await env.DB.prepare("SELECT provider,credential_secret_name FROM provider_accounts WHERE provider IN ('ekart','xpressbees') AND status='active' AND activation_status='ready' AND available_for_clients=1 AND tracking_enabled=1").all<{provider:string;credential_secret_name:string}>();
+        const ekartConfigured = scopedAccounts.results.some(row=>row.provider==="ekart"&&ekartAccount(env,row.credential_secret_name));
         const ekartCallsEnabled = String(env.EKART_ENABLE_PROVIDER_CALLS) === "true";
         const delhiveryWebhookConfigured = Boolean(env.DELHIVERY_WEBHOOK_SECRET?.trim());
         const ekartWebhookConfigured = Boolean(env.EKART_WEBHOOK_SECRET?.trim());
@@ -6188,7 +6196,7 @@ const worker = {
         const trackonAccount=setup.account;
         const trackonConfigured = Boolean(trackonAccount && trackonConfiguredAccount(env,trackonAccount.account_name,trackonAccount.credential_secret_name));
         const trackonWebhookConfigured = false; // Inbound Trackon contract is not verified or tenant-scoped.
-        const xpressbeesConfigured = Boolean(env.XPRESSBEES_API_BASE_URL && env.XPRESSBEES_CREDENTIALS_JSON);
+        const xpressbeesConfigured = scopedAccounts.results.some(row=>row.provider==="xpressbees"&&franchiseAccount(env,row.credential_secret_name));
         const rivigoAccounts = await env.DB.prepare("SELECT credential_secret_name FROM provider_accounts WHERE provider='rivigo' AND status='active' AND activation_status='ready' AND available_for_clients=1").all<{credential_secret_name:string}>();
         const rivigoConfigured = rivigoAccounts.results.some(row=>rivigoAccountConfigured(env,row.credential_secret_name));
         const rivigoCallsEnabled = String((env as unknown as Record<string, unknown>).RIVIGO_ENABLE_PROVIDER_CALLS) === "true";
@@ -6216,9 +6224,9 @@ const worker = {
         };
         return json({ ok: true, data: {
           delhivery: { ...providerHealth("delhivery"), configured: delhiveryConfigured, enabled: callsEnabled && delhiveryConfigured, webhook_configured: delhiveryWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!delhiveryConfigured ? ["provider_credentials_missing"] : []), ...(!delhiveryWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", ...(delhiveryWebhookConfigured ? ["scan_webhooks", "document_webhooks"] : [])] },
-          ekart: { ...providerHealth("ekart"), configured: ekartConfigured, enabled: callsEnabled && ekartConfigured && ekartCallsEnabled, webhook_configured: ekartWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!ekartConfigured ? ["provider_credentials_missing"] : []), ...(ekartCallsEnabled ? [] : ["disabled_by_agreed_scope"]), ...(!ekartWebhookConfigured ? ["webhook_secret_missing"] : [])], capabilities: ["tracking", "shipment_creation", ...(ekartWebhookConfigured ? ["webhooks"] : [])] },
+          ekart: { ...providerHealth("ekart"), configured:ekartConfigured, enabled:callsEnabled&&ekartConfigured&&ekartCallsEnabled, webhook_configured:ekartWebhookConfigured, activation_blockers:[...(!callsEnabled?["provider_calls_disabled"]:[]),...(!ekartConfigured?["ekart_account_or_credentials_not_ready"]:[]),...(!ekartCallsEnabled?["ekart_tracking_disabled"]:[]),"ekart_booking_pickup_unverified"], capabilities:callsEnabled&&ekartConfigured&&ekartCallsEnabled?["tracking"]:[] },
           trackon: { ...providerHealth("trackon"), ...(auth.system && auth.roles.has("super_admin") ? {connection_test_ready:!!setup.pilot, tracking_account:trackonAccount?.account_name??null} : {}), configured: trackonConfigured, enabled: callsEnabled && trackonConfigured, webhook_configured: trackonWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!trackonEndpoint ? ["trackon_https_tracking_contract_unverified"] : []), ...(!trackonAccount ? ["trackon_account_not_ready"] : !setup.credentials ? ["trackon_credentials_missing_or_invalid"] : []), ...(env.TRACKON_TRACKING_TIMEZONE!=="Asia/Kolkata"?["trackon_scan_timezone_unconfirmed"]:[]), "trackon_booking_labels_pickup_not_verified","trackon_webhook_contract_unverified"], capabilities: [...(callsEnabled && trackonConfigured ? ["tracking"] : []), ...(trackonWebhookConfigured ? ["webhooks"] : [])] },
-          xpressbees: { ...providerHealth("xpressbees"), configured: xpressbeesConfigured, enabled: callsEnabled && xpressbeesConfigured, webhook_configured: false, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!xpressbeesConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(!env.XPRESSBEES_SERVICEABILITY_URL ? ["serviceability_endpoint_missing"] : [])], capabilities: ["tracking", "quotes", ...(env.XPRESSBEES_SERVICEABILITY_URL ? ["serviceability"] : [])] },
+          xpressbees: { ...providerHealth("xpressbees"), configured:xpressbeesConfigured, enabled:callsEnabled&&xpressbeesConfigured, webhook_configured:false, activation_blockers:[...(!callsEnabled?["provider_calls_disabled"]:[]),...(!xpressbeesConfigured?["franchise_account_or_credentials_not_ready"]:[]),"booking_and_tariffs_not_verified","pickup_requires_verified_manifest"], capabilities:callsEnabled&&xpressbeesConfigured?["tracking",...(env.XPRESSBEES_SERVICEABILITY_URL==="https://shipment.xpressbees.com/api/courier/serviceability"?["serviceability"]:[])]:[] },
           rivigo: { ...providerHealth("rivigo"), configured: rivigoConfigured, enabled: callsEnabled && rivigoCallsEnabled && rivigoConfigured, webhook_configured: rivigoWebhookConfigured, activation_blockers: [...(!callsEnabled ? ["provider_calls_disabled"] : []), ...(!rivigoConfigured ? ["provider_credentials_or_endpoint_missing"] : []), ...(rivigoCallsEnabled ? [] : ["disabled_by_go_live_gate"]), "rivigo_booking_tracking_pickup_rates_unverified", "rivigo_webhook_contract_unverified"], capabilities: callsEnabled && rivigoCallsEnabled && rivigoConfigured ? ["serviceability"] : [] },
         } }, 200, headers);
       }
@@ -6260,11 +6268,11 @@ const worker = {
         };
         const providerAccounts = rows.results.map((row) => {
           const record = row as Record<string, unknown>;
-          const isConfigured = record.provider === "rivigo" ? Boolean(rivigoAccountConfigured(env,record.credential_secret_name)) : record.provider === "trackon" ? Boolean(trackonConfiguredAccount(env,record.account_name,record.credential_secret_name)) : configured(record);
+          const isConfigured = record.provider==="ekart" ? Boolean(ekartAccount(env,record.credential_secret_name)) : record.provider === "rivigo" ? Boolean(rivigoAccountConfigured(env,record.credential_secret_name)) : record.provider === "trackon" ? Boolean(trackonConfiguredAccount(env,record.account_name,record.credential_secret_name)) : configured(record);
           const safeRow = { ...record };
           delete safeRow.credential_secret_name;
           const eligibility = providerAccountEligibility(env, record);
-          if (record.provider === "trackon") Object.assign(safeRow,{booking_enabled:0,quotes_enabled:0,tracking_enabled:eligibility.tracking_enabled,capabilities_json:eligibility.tracking_enabled?'["tracking"]':"[]"});
+          if (record.provider === "trackon" || record.provider==="ekart" || record.provider==="xpressbees") Object.assign(safeRow,{booking_enabled:0,quotes_enabled:0,tracking_enabled:eligibility.tracking_enabled,capabilities_json:eligibility.tracking_enabled?'["tracking"]':"[]"});
           if (record.provider === "rivigo") Object.assign(safeRow, {booking_enabled:0, tracking_enabled:0, quotes_enabled:0, capabilities_json:"[]"});
           return { ...safeRow, capabilities: record.provider === "rivigo" ? [] : (() => { try { return JSON.parse(String(safeRow.capabilities_json ?? "[]")); } catch { return []; } })(), configured: isConfigured, enabled: internalProviderView ? Boolean(Number(record.enabled)) : eligibility.blockers.length === 0, eligible_for_pickup: record.provider !== "trackon" && record.provider !== "rivigo" && !additionalPickupBlocker(env, record.provider) && String(record.status) === "active" && (String(record.client_id ?? "") === clientId || Boolean(Number(record.policy_enabled))) && isConfigured && String(record.activation_status) === "ready" && String(record.health_status) !== "error", explicitly_configured: Boolean(Number(record.explicitly_configured)), policy_exists: eligibility.policy_exists, eligible_for_booking: eligibility.blockers.length === 0, eligible_for_tracking: eligibility.tracking_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), eligible_for_quotes: eligibility.quotes_enabled === 1 && eligibility.blockers.every((blocker) => blocker !== "account_disabled" && blocker !== "account_not_verified" && blocker !== "credential_not_configured" && blocker !== "not_available_for_clients" && blocker !== "client_policy_not_enabled" && blocker !== "provider_health_error"), blockers: eligibility.blockers };
         });
@@ -6862,7 +6870,8 @@ const worker = {
         if ((auth.kind === "api" || hasRole(auth, ["client"])) && provider !== "delhivery") return error("DELHIVERY_B2B_ONLY", "Client shipment booking is currently limited to Delhivery B2B", 409, id, headers);
         if (provider === "trackon") return error("TRACKON_BOOKING_NOT_VERIFIED", "Trackon booking is not enabled. The tracking connection does not authorize dispatch.", 409, id, headers);
         if (provider === "rivigo") return error("RIVIGO_BOOKING_NOT_VERIFIED", "Rivigo booking is not enabled in PSS", 409, id, headers);
-        if (provider === "ekart" && (env.ENABLE_PROVIDER_CALLS !== "true" || env.EKART_ENABLE_PROVIDER_CALLS !== "true")) return error("EKART_BOOKING_DISABLED", "Ekart booking is disabled until its approved provider scope is verified.", 409, id, headers);
+        if (provider === "xpressbees" && (env.ENABLE_PROVIDER_CALLS!=="true" || env.XPRESSBEES_ENABLE_SHIPMENT_CREATION!=="true")) return error("XPRESSBEES_BOOKING_DISABLED","XpressBees booking is not enabled.",409,id,headers);
+        if (provider === "ekart") return error("EKART_BOOKING_DISABLED", "Ekart booking is disabled until its approved provider scope is verified.", 409, id, headers);
         const documentMode = String(payload.document_mode ?? "invoice").trim().toLowerCase();
         if (documentMode !== "invoice" && documentMode !== "delivery_challan") return error("DOCUMENT_MODE_INVALID", "Document mode must be invoice or delivery_challan", 400, id, headers);
         if (documentMode === "delivery_challan" && !fujiyamaClient) return error("DOCUMENT_MODE_NOT_ALLOWED", "Delivery Challan mode is only available for Fujiyama API bookings", 403, id, headers);
@@ -7689,8 +7698,8 @@ const worker = {
               provider_account_id: providerAccountId,
             }, id, shipment.client_id);
           }
-          const trackonRefreshDenied = provider === "trackon" && auth.audience === "employee" && !hasScope(auth,"tracking.refresh");
-          const providerResult = trackonRefreshDenied ? {enabled:false,status:"not_requested" as const} : provider ? await safeProviderRequest(env, provider, "tracking", { shipment_id: String(shipment.id), tracking_number: shipment.tracking_number, lr_number: shipment.lr_number, provider_reference: shipment.provider_reference, provider_account_id: providerAccountId, ...(provider === "trackon" ? { trackon_requires_non_test: hidesClientTestData(auth) } : {}) }, id, shipment.client_id) : { enabled: false, status: "not_requested" as const };
+          const scopedRefreshDenied = (provider === "trackon" || provider==="xpressbees" || provider==="ekart") && auth.audience === "employee" && !hasScope(auth,"tracking.refresh");
+          const providerResult = scopedRefreshDenied ? {enabled:false,status:"not_requested" as const} : provider ? await safeProviderRequest(env, provider, "tracking", { shipment_id: String(shipment.id), tracking_number: shipment.tracking_number, lr_number: shipment.lr_number, provider_reference: shipment.provider_reference, provider_account_id: providerAccountId, ...((provider === "trackon" || provider==="xpressbees" || provider==="ekart") ? { trackon_requires_non_test: hidesClientTestData(auth) } : {}) }, id, shipment.client_id) : { enabled: false, status: "not_requested" as const };
           // safeProviderRequest persists a new normalized event before returning.
           // Read the timeline after that provider call so the Client receives the
           // picked-up/in-transit event in the same response.
@@ -10299,7 +10308,7 @@ const worker = {
         const routeServiceable = routeResults.some((result) => result.routeServiceable);
         const delhiveryRouteResults = routeResults.filter((result) => result.provider === "delhivery" && result.routeServiceable);
         const modeAvailability = (mode: "prepaid" | "cod") => {
-          const applicableRoutes = delhiveryRouteResults.length ? delhiveryRouteResults : routeResults.filter(r => r.provider === "rivigo" && r.routeServiceable);
+          const applicableRoutes = delhiveryRouteResults.length ? delhiveryRouteResults : routeResults.filter(r => (r.provider === "rivigo"||r.provider==="xpressbees") && r.routeServiceable);
           const values = applicableRoutes.map((result) => {
             const destinationValue = (result.destination as { prepaid?: boolean | null; cod?: boolean | null })[mode];
             const routeValue = (result.route as { prepaid?: boolean | null; cod?: boolean | null })[mode];

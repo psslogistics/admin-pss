@@ -78,6 +78,7 @@ async function fixture(t){
  db.sql.exec(await readFile(new URL("migrations/20260917_production_contract.sql",root),"utf8"));
  db.sql.exec(await readFile(new URL("migrations/20260919_provider_accounts.sql",root),"utf8"));
  db.sql.exec(await readFile(new URL("migrations/20260924_trackon_provider.sql",root),"utf8"));
+ db.sql.exec(await readFile(new URL("migrations/20260925_xpressbees_rivigo_providers.sql",root),"utf8"));
  db.sql.exec(await readFile(new URL("migrations/20260925_provider_account_client_policies.sql",root),"utf8"));
  db.sql.exec(await readFile(new URL("migrations/20261105_provider_account_readiness.sql",root),"utf8"));
  for(const col of ["pss_reference","lr_number","master_awb","box_awbs_json","provider_booking_id","provider_pickup_id","weight_source","weight_override_kg","weight_updated_at","dimensions_json"])db.sql.exec("ALTER TABLE shipments ADD COLUMN "+col+" TEXT;");
@@ -340,5 +341,154 @@ test("Only documented HTTPS endpoint and unambiguous credential spellings",async
  for(const u of [endpoint+"/",endpoint.replace("api.","other."),endpoint.replace("/t1/","/t2/")]){
    assert.equal(verifiedTrackonTrackingEndpoint({...verified,TRACKON_TRACKING_URL:u}),null);
    let called=false;assert.equal((await fetchTrackonTracking(new URL(u),credential,AWB,20,async()=>{called=true})).ok,false);assert.equal(called,false);
+ }
+});
+
+async function franchiseFixture(t){
+ const f=await fixture(t);
+ f.db.sql.exec("UPDATE provider_accounts SET provider='xpressbees',credential_secret_name='XPRESSBEES_CREDENTIALS_JSON_TEST' WHERE id='account-one';UPDATE shipments SET provider='xpressbees' WHERE id='own'");
+ f.env.XPRESSBEES_API_BASE_URL="https://ship.xpressbees.com/api";
+ f.env.XPRESSBEES_CREDENTIALS_JSON_TEST=JSON.stringify({email:"test@unit.invalid",password:"private-fixture"});
+ const other=globalThis.fetch,calls=[];
+ const scan=(status_code,ship_status,event_time)=>({awb_number:AWB,status_code,ship_status,event_time,location:"private address",message:"private name",rto_awb:""});
+ const data={response:true,tracking_data:{delivered:[scan("DLVD","delivered","1648215180")],"pending pickup":[scan("DRC","pending pickup","1648215100")],"in transit":[scan("PUD","in transit","1648215110"),scan("RAD","in transit","1648215120")],"out for delivery":[scan("OFD","out for delivery","1648215170")]}};
+ let callback=()=>Response.json(data);
+ globalThis.fetch=async (input,init)=>{
+   const u=new URL(input);
+   if(u.origin==="https://isolated.supabase.invalid")return other(input,init);
+   calls.push({u,init});
+   if(u.pathname==="/api/users/franchise_login")return Response.json({status:true,data:"test-bearer"});
+   return callback();
+ };
+ return {...f,data,requests:calls,respond:g=>callback=g};
+}
+test("XpressBees PSS franchise contract: account login and POST, full epoch timeline, no invented booking",async t=>{
+ const f=await franchiseFixture(t);
+ assert.equal((await f.get(undefined,"foreign")).status,404);
+ assert.equal((await f.get(undefined,"reader")).body.provider_status,"not_requested");
+ assert.equal(f.requests.length,0);
+ const before=f.own();
+ const r=await f.get("shipments/own/tracking?refresh=1","refresher");
+ assert.equal(r.body.provider_status,"accepted",JSON.stringify(r));
+ assert.deepEqual(f.requests.map(r=>r.u.href),["https://ship.xpressbees.com/api/users/franchise_login","https://ship.xpressbees.com/api/franchise/shipments/track_shipment"]);
+ for(const request of f.requests){assert.equal(request.init.method,"POST");assert.equal(request.init.redirect,"error");}
+ assert.deepEqual(JSON.parse(f.requests[1].init.body),{awb_number:AWB});
+ assert.equal(f.requests[1].init.headers.Authorization,"Bearer test-bearer");
+ assert.deepEqual(r.body.data.map(e=>e.status),["booked","picked_up","in_transit","out_for_delivery","delivered"]);
+ assert.ok(r.body.data.every(e=>e.created_by_user_id==="provider:xpressbees"));
+ assert.equal(f.own().delivered_at,new Date(1648215180000).toISOString());assert.equal(f.own().total_weight_kg,before.total_weight_kg);
+ assert.equal((await f.get()).body.provider_status,"accepted");assert.equal(f.eventCount(),5);
+ assert.doesNotMatch(JSON.stringify([r,f.integration()]),/private name|private address|test-bearer|private-fixture/);
+});
+test("XpressBees rejects wrong waybills, status failures, bad timestamps and partial or contradictory histories",async t=>{
+ const f=await franchiseFixture(t);
+ const good=f.data.tracking_data.delivered[0];
+ for(const bad of [{awb_number:"wrong"},{event_time:"yesterday"},{status_code:"NEW"},{ship_status:"in transit"},{rto_awb:"other"}]){
+   f.respond(()=>Response.json({response:true,tracking_data:{...f.data.tracking_data,delivered:[{...good,...bad}]}}));
+   assert.equal((await f.get()).body.provider_status,"failed");
+ }
+ for(const patch of [{response:false},{status:false},{error:"secret"},{tracking_data:{}},{tracking_data:{delivered:[good,good],"out for delivery":[{...good,status_code:"OFD",ship_status:"out for delivery"}]}}]){
+   f.respond(()=>Response.json({...f.data,...patch}));assert.equal((await f.get()).body.provider_status,"failed");
+ }
+ f.respond(()=>new Response("private-fixture",{status:405}));const start=f.requests.length;
+ assert.equal((await f.get()).body.provider_status,"failed");assert.equal(f.requests.length-start,2);
+ assert.equal(f.eventCount(),0);assert.equal(f.own().status,"booked");assert.doesNotMatch(JSON.stringify(f.integration()),/private-fixture/);
+});
+test("XpressBees does not fall back to another secret or public AWB and rechecks reassignment",async t=>{
+ const f=await franchiseFixture(t);const saved=f.env.XPRESSBEES_CREDENTIALS_JSON_TEST;
+ f.env.XPRESSBEES_CREDENTIALS_JSON=saved;delete f.env.XPRESSBEES_CREDENTIALS_JSON_TEST;
+ assert.equal((await f.get()).body.provider_status,"not_configured");
+ f.env.XPRESSBEES_CREDENTIALS_JSON_TEST=saved;
+ assert.equal((await f.get("public/track?provider=xpressbees&reference=123456789",null)).body.data,null);
+ assert.equal(f.requests.length,0);
+ f.respond(()=>{f.db.sql.exec("UPDATE provider_account_client_policies SET enabled=0");return Response.json(f.data)});
+ assert.equal((await f.get()).body.provider_status,"failed");assert.equal(f.eventCount(),0);assert.equal(f.integration().error_code,"XPRESSBEES_SCOPE_CHANGED");
+});
+
+test("Ekart: real Worker GET stays gated, then a mocked PSS staging AWB refreshes only the matching account",async t=>{
+ const f=await fixture(t),awb="PSSP0000000001",base="https://staging.ekartlogistics.com";
+ f.db.sql.exec("UPDATE provider_accounts SET provider='ekart',credential_secret_name='EKART_CREDENTIALS_JSON_QA' WHERE id='account-one'");
+ f.db.sql.prepare("UPDATE shipments SET provider='ekart',tracking_number=?,provider_reference=? WHERE id='own'").run(awb,awb);
+ const account={merchant:"PSS",base,authorization:"Basic c3ludGhldGlj"};
+ f.env.EKART_CREDENTIALS_JSON_QA=JSON.stringify(account);
+ f.env.EKART_API_BASE_URL=base;
+ const authFetch=globalThis.fetch,seen=[];
+ const scan={status:"delivered",event_date_iso8601:"2018-08-28T18:03:33.000+05:30",location:"private data"};
+ globalThis.fetch=async(input,init)=>{
+   const url=new URL(input);
+   if(url.origin==="https://isolated.supabase.invalid")return authFetch(input,init);
+   seen.push({url,init});
+   if(url.pathname==="/auth/token")return Response.json({Authorization:"Bearer synthetic.token"});
+   return Response.json({[awb]:{shipment_id:awb,external_tracking_id:awb,history:[scan]}});
+ };
+ const caps=async()=> (await f.get("provider-capabilities","master")).body.data.ekart;
+ assert.equal((await caps()).enabled,false);
+ await f.get();assert.equal(seen.length,0);
+ f.env.EKART_ENABLE_PROVIDER_CALLS="true";f.env.EKART_API_BASE_URL="https://api.ekartlogistics.com";
+ await f.get();assert.equal(seen.length,0);
+ f.env.EKART_API_BASE_URL=base;
+ assert.deepEqual((await caps()).capabilities,["tracking"]);
+ assert.equal((await f.get(undefined,"reader")).body.provider_status,"not_requested");
+ assert.equal((await f.get(undefined,"foreign")).status,404);assert.equal(seen.length,0);
+ const r=await f.get(undefined,"refresher");
+ assert.equal(r.body.provider_status,"accepted",JSON.stringify(r));assert.equal(r.body.data.length,1);
+ assert.equal(r.body.data[0].created_by_user_id,"provider:ekart");
+ assert.equal(f.own().status,"delivered");
+ assert.deepEqual(seen.map(c=>c.url.href),[base+"/auth/token",base+"/v2/shipments/track"]);
+ assert.deepEqual(JSON.parse(seen[1].init.body).tracking_ids,[awb]);
+ assert.doesNotMatch(JSON.stringify([r,f.integration()]),/synthetic.token|private data|c3ludGhldGlj/);
+ f.db.sql.exec("UPDATE provider_account_client_policies SET enabled=0");
+ await f.get();assert.equal(seen.length,2);assert.equal(f.eventCount(),1);
+});
+test("Trackon credentials present with sync off are not reported as missing",async t=>{
+ const f=await fixture(t);f.env.TRACKON_TRACKING_CONTRACT_VERIFIED="false";
+ const r=await f.get("provider-account-policies?client_id=client-a","master");
+ assert.equal(r.status,200);
+ const row=r.body.data.find(x=>x.id==="account-one");
+ assert.equal(row.eligible_for_tracking,false);assert.equal(row.eligible_for_booking,false);
+ assert.ok(row.blockers.includes("trackon_tracking_contract_unverified"));assert.ok(!row.blockers.includes("credential_not_configured"));
+});
+
+test("XpressBees franchise quotes require explicit B2C service, exact itemized total and correct COD",async t=>{
+ const f=await franchiseFixture(t);
+ const payload={provider_account_id:"account-one",origin_pincode:"110001",destination_pincode:"201301",service_level:"b2c",franchise_service:"B2C surface",weight_kg:0.5,length:10,width:12,height:9,payment_mode:"prepaid"};
+ const run=patch=>providerRequest(f.env,"xpressbees","quotes",{...payload,...patch},"fixture","client-a");
+ for(const patch of [{service_level:"b2b"},{franchise_service:undefined},{width:0},{payment_mode:"cod",cod_amount:0},{cod_amount:200}]){
+   assert.equal((await run(patch)).status,"invalid_request");
+ }
+ assert.equal(f.requests.length,0);
+ const surface={name:"B2C surface",courier_charges:20.8,cod_charges:0,total_price:20.8};
+ const air={name:"B2C Air",courier_charges:40,cod_charges:0,total_price:40};
+ f.respond(()=>Response.json({status:true,message:[air,surface]}));
+ const r=await run({});assert.equal(r.status,"accepted",JSON.stringify(r));assert.equal(r.amount,20.8);
+ assert.equal(f.requests.at(-1).u.pathname,"/api/franchise/shipments/calculate_pricing");
+ assert.deepEqual(JSON.parse(f.requests.at(-1).init.body),{order_type_user:"ecom",origin:"110001",destination:"201301",weight:"0.5",length:"10",height:"9",breadth:"12",cod_amount:"0",cod:"no"});
+ assert.equal((await run({payment_mode:"cod",cod_amount:23})).status,"accepted");
+ assert.equal(JSON.parse(f.requests.at(-1).init.body).cod,"yes");
+ for(const message of [[air],[surface,surface],[{...surface,total_price:1}],[{...surface,total_price:-1}],[],[{...surface,error:"private"}]]){
+   f.respond(()=>Response.json({status:true,message}));const bad=await run({});assert.equal(bad.status,"failed");assert.equal(bad.amount,undefined);
+ }
+ assert.equal(f.eventCount(),0);
+});
+
+test("XpressBees forward shipment contract: grams, one parcel, no defaults, exact courier and carrier acknowledgement",async t=>{
+ const f=await franchiseFixture(t);
+ const address={name:"Fixture",line:"Test",city:"Delhi",state:"Delhi",pincode:"110001",phone:"0000000000"};
+ const payload={provider_account_id:"account-one",origin_address:address,destination_address:address,invoice_reference:"SYN-INV",invoice_date:"2026-12-31",order_id:"QA-01",description:"Not for dispatch",xpressbees_courier_id:"01",pickup_location:"franchise",declared_value:100,order_amount:100,shipping_charges:0,discount:0,cod_charges:0,payment_mode:"prepaid",pieces:1,total_weight_kg:0.7,dimensions:[{length:11,width:12,height:13}]};
+ const run=patch=>providerRequest(f.env,"xpressbees","shipments",{...payload,...patch},"mock","client-a","qa-"+crypto.randomUUID());
+ assert.equal((await run({})).status,"safety_disabled");
+ f.env.XPRESSBEES_ENABLE_SHIPMENT_CREATION="true";
+ for(const patch of [{pieces:2},{xpressbees_courier_id:""},{invoice_reference:null},{invoice_date:"2026-02-30"},{dimensions:[]},{order_id:"x".repeat(21)},{order_amount:200},{declared_value:50000,order_amount:50000}]){
+   assert.equal((await run(patch)).status,"invalid_request");
+ }
+ assert.equal(f.requests.length,0);
+ const ack={response:true,message:"booked",shipping_id:35,awb_number:AWB,courier_id:1,label:"https://private.invalid/not-public"};
+ f.respond(()=>Response.json(ack));const r=await run({});
+ assert.equal(r.status,"accepted",JSON.stringify(r));assert.equal(r.providerReference,AWB);assert.equal(r.providerBookingId,"35");
+ assert.doesNotMatch(JSON.stringify(r),/private.invalid/);
+ const data=JSON.parse(f.requests.at(-1).init.body);assert.equal(data.weight,"700");assert.equal(data.breadth,"12");assert.equal(data.invoice[0].invoice_date,payload.invoice_date);
+ for(const patch of [{response:false},{error:"private data"},{courier_id:2},{awb_number:""},{shipping_id:null}]){
+   f.respond(()=>Response.json({...ack,...patch}));const count=f.requests.length;
+   const bad=await run({});assert.equal(bad.status,"failed");assert.equal(bad.error_code,"XPRESSBEES_RECONCILIATION_REQUIRED");assert.equal(f.requests.length-count,2);
  }
 });
