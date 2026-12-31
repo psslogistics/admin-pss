@@ -1,0 +1,105 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
+import { build } from "esbuild";
+import { fileURLToPath } from "node:url";
+const root=new URL("../",import.meta.url);
+const source=new URL("src/index.ts",root);
+const bundle=await build({stdin:{contents:(await readFile(source,"utf8"))+"\nexport {providerRequest};",loader:"ts",resolveDir:fileURLToPath(new URL(".",source))},bundle:true,format:"esm",platform:"node",write:false,logLevel:"silent"});
+const {default:worker,providerRequest}=await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
+
+async function fixture(t) {
+ const sql=new DatabaseSync(":memory:");t.after(()=>sql.close());
+ for(const file of ["schema.sql","migrations/20260917_production_contract.sql","migrations/20260919_provider_accounts.sql","migrations/20260924_trackon_provider.sql","migrations/20260925_xpressbees_rivigo_providers.sql","migrations/20260925_provider_account_client_policies.sql","migrations/20261105_provider_account_readiness.sql"])sql.exec(await readFile(new URL(file,root),"utf8"));
+ const db={prepare(query){const bind=(...values)=>({bind,first:async()=>sql.prepare(query).get(...values)??null,all:async()=>({results:sql.prepare(query).all(...values)}),run:()=>({success:true,meta:{changes:Number(sql.prepare(query).run(...values).changes)}})});return bind();},async batch(statements){sql.exec("BEGIN");try{const result=statements.map(s=>s.run());sql.exec("COMMIT");return result;}catch(e){sql.exec("ROLLBACK");throw e;}}};
+ sql.prepare("INSERT INTO provider_accounts(id,provider,account_name,credential_secret_name,status,activation_status,available_for_clients,booking_enabled,tracking_enabled,quotes_enabled,created_by_user_id) VALUES ('rivigo-test','rivigo','Synthetic Rivigo','RIVIGO_CREDENTIALS_JSON_SYNTHETIC','active','ready',1,1,1,1,'fixture')").run();
+ sql.exec("INSERT INTO provider_account_client_policies(provider_account_id,client_id,enabled) VALUES('rivigo-test','fixture-client',1)");
+ const contexts={
+  staff:{roles:[{scope:"employee",role_code:"operations"}],audience:"employee",permissions:[{permission_key:"admin.booking.create"},{permission_key:"admin.pickup.create"},{permission_key:"admin.pickup.cancel"}]},
+  master:{roles:[{scope:"system",role_code:"super_admin"}],audience:"system",permissions:[]},
+  client:{roles:[{scope:"client",role_code:"client_user"}],audience:"client",permissions:[{permission_key:"shipments.create"},{permission_key:"pickups.create"},{permission_key:"pickups.manage"}]},
+  reader:{roles:[{scope:"employee",role_code:"operations"}],audience:"employee",permissions:[]},
+  foreign:{roles:[{scope:"employee",role_code:"operations"}],audience:"employee",permissions:[{permission_key:"admin.pickup.create"}]},
+ };
+ const key="synthetic-rivigo-gate-api-key";
+ sql.prepare("INSERT INTO api_keys(id,client_id,name,key_prefix,key_hash,environment,status,created_by_user_id) VALUES('key','fixture-client','fixture','fixture',?,'test','active','fixture')").run(createHash("sha256").update(key).digest("hex"));
+ sql.exec("INSERT INTO api_key_scopes(api_key_id,scope) VALUES('key','quotes.create'),('key','pickups.create'),('key','pickups.manage')");
+ const calls=[];
+ const scenario={reply:{payload:{tat:3,fromPincodeDTO:{pickupServiceability:true},toPincodeDTO:{deliveryServiceability:true,codDodAllowed:"false"}}}};
+ const oldFetch=globalThis.fetch;t.after(()=>{globalThis.fetch=oldFetch;});
+ globalThis.fetch=async(input,init)=>{
+   const url=new URL(String(input));const token=new Headers(init?.headers).get("authorization")?.replace(/^Bearer /i,"");
+   if(url.origin!=="https://isolated.supabase.invalid"){calls.push([url.pathname, init.redirect, token]);
+     if(url.pathname==="/oauth/token")return Response.json({access_token:"fake.jwt.test"});
+     return Response.json(scenario.reply);}
+   if(url.pathname==="/rest/v1/rpc/get_auth_context"){
+     const c=contexts[token];return Response.json(c?{...c,user_id:"fixture-"+token,profile_status:"active",employment_status:"active",active_client_ids:token==="foreign"?["another-client"]:["fixture-client"]}:{});
+   }
+   if(url.pathname==="/rest/v1/client_kyc_profiles"){
+     assert.equal(url.searchParams.get("client_id"),"eq.fixture-client");
+     return Response.json([{status:"approved",gst_number:"SYNTHETIC-GST",pan_number:"SYNTHETIC-PAN",aadhaar_number:"SYNTHETIC-ID",kyc_version:1}]);
+   }
+   if(url.pathname==="/rest/v1/client_accounts")return Response.json([{id:"fixture-client",status:"active"}]);
+   throw Error("Unexpected isolated auth endpoint");
+ };
+ const env={DB:db,SUPABASE_URL:"https://isolated.supabase.invalid",SUPABASE_PUBLISHABLE_KEY:"synthetic-publishable",SUPABASE_SERVICE_ROLE_KEY:"synthetic-service",ENABLE_PROVIDER_CALLS:"true",ENVIRONMENT:"staging",RIVIGO_API_BASE_URL:"https://sandbox.rivigo.com",RIVIGO_ENABLE_PROVIDER_CALLS:"true",RIVIGO_CREDENTIALS_JSON_SYNTHETIC:JSON.stringify({appUuid:"fixture",appSecret:"fixture-secret"})};
+ const request=async(path,actor,body,idempotency="fixture-"+crypto.randomUUID(),method="POST")=>{
+   const pending=[];const result=await worker.fetch(new Request("https://isolated.test/v1/"+path,{method,headers:{Authorization:actor==="api"?"ApiKey "+key:"Bearer "+actor,"Content-Type":"application/json","Idempotency-Key":idempotency},body:JSON.stringify(body)}),env,{waitUntil(p){pending.push(p);},passThroughOnException(){}});
+   await Promise.all(pending);return {status:result.status,body:await result.json()};
+ };
+
+ const lane={origin_pincode:"110001",destination_pincode:"201301"};
+ const run=(client="fixture-client")=>providerRequest(env,"rivigo","serviceability",{...lane,provider_account_id:"rivigo-test"},"test",client);
+ return {env,run,calls,scenario,sql,http:()=>request("serviceability","api",lane)};
+}
+test("scoped serviceability through Worker HTTP",async t=>{
+ const f=await fixture(t);
+ const res=await f.http();
+ assert.equal(res.status,200,JSON.stringify(res));
+ assert.deepEqual(f.calls.map(c=>c.slice(0,2)),[["/oauth/token","error"],["/operations/serviceable/pincode","error"]],JSON.stringify(res));
+ assert.equal(f.calls[1][2],"fake.jwt.test");
+ assert.equal(res.body.data.serviceable,true);
+ assert.equal(res.body.data.payment_modes.cod,false);
+ assert.equal(res.body.data.eta_days,3);
+ f.scenario.reply.payload.fromPincodeDTO.pickupServiceability="false";
+ const rejected=(await f.http()).body.data;
+ assert.equal(rejected.serviceable,false);
+ assert.match(rejected.serviceability_rows[0].reason,/Rivigo/);
+ assert.doesNotMatch(JSON.stringify(res.body),/fixture-secret|fake.jwt.test/);
+});
+test("global credential never substitutes for absent assigned secret",async t=>{
+ const f=await fixture(t);
+ f.env.RIVIGO_CREDENTIALS_JSON=f.env.RIVIGO_CREDENTIALS_JSON_SYNTHETIC;
+ delete f.env.RIVIGO_CREDENTIALS_JSON_SYNTHETIC;
+ assert.equal((await f.run()).enabled,false);
+ assert.deepEqual(f.calls,[]);
+});
+test("disabled or unrelated account never calls carrier",async t=>{
+ const f=await fixture(t);
+ assert.equal((await f.run("foreign-client")).enabled,false);
+ delete f.env.RIVIGO_ENABLE_PROVIDER_CALLS;
+ assert.equal((await f.run()).enabled,false);
+ assert.deepEqual(f.calls,[]);
+});
+test("deny insecure, conflicting and unrelated endpoint configurations",async t=>{
+ const f=await fixture(t);
+ for(const url of ["http://sandbox.rivigo.com","https://other.rivigo.com/token","https://rivigo.com.invalid/token"]){
+   f.env.RIVIGO_AUTH_URL=url;
+   assert.equal((await f.run()).enabled,false);
+ }
+ assert.deepEqual(f.calls,[]);
+});
+test("reject noncoverage, directional mismatch and 200 errors",async t=>{
+ const f=await fixture(t);
+ const from=f.scenario.reply.payload.fromPincodeDTO;
+ const to=f.scenario.reply.payload.toPincodeDTO;
+ assert.equal((await f.run()).cod,false);
+ from.pickupServiceability="false";from.deliveryServiceability=true;
+ assert.equal((await f.run()).serviceable,false);
+ delete to.deliveryServiceability;to.pickupServiceability=true;
+ assert.equal((await f.run()).status,"failed");
+ f.scenario.reply={success:false,error:"private"};
+ assert.equal((await f.run()).status,"failed");
+});

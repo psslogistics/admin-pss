@@ -3109,13 +3109,26 @@ function xpressbeesBookingPayload(payload: Record<string, unknown>) {
 
 type RivigoCredentials = { appUuid: string; appSecret: string; clientCode?: string };
 
-function rivigoCredentials(env: Env, credential?: string) {
-  const raw = credential ?? env.RIVIGO_CREDENTIALS_JSON;
+function rivigoEndpoints(env: Env) {
+  try {
+    const base = new URL(env.RIVIGO_API_BASE_URL ?? "");
+    const auth = new URL(env.RIVIGO_AUTH_URL ?? base.href.replace(/\/$/, "") + "/oauth/token");
+    for (const url of [base, auth]) {
+      if (url.protocol !== "https:" || url.port || url.username || url.password || url.search || url.hash ||
+          !url.hostname.endsWith(".rivigo.com") || url.origin !== base.origin) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+function rivigoCredentials(raw?: string) {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const appUuid = String(parsed.appUuid ?? parsed.app_uuid ?? parsed.uuid ?? "").trim();
-    const appSecret = String(parsed.appSecret ?? parsed.app_secret ?? parsed.secret ?? "").trim();
+    const credentialField = (v: unknown) => typeof v === "string" && /^[!-~]+$/.test(v) ? v : "";
+    const appUuid = credentialField(parsed.appUuid ?? parsed.app_uuid ?? parsed.uuid);
+    if (appUuid.includes(":")) return null;
+    const appSecret = credentialField(parsed.appSecret ?? parsed.app_secret ?? parsed.secret);
     const clientCode = String(parsed.clientCode ?? parsed.client_code ?? "").trim();
     return appUuid && appSecret ? { appUuid, appSecret, ...(clientCode ? { clientCode } : {}) } : null;
   } catch { return null; }
@@ -3167,11 +3180,14 @@ function rivigoBookingPayload(payload: Record<string, unknown>, credentials: Riv
 async function rivigoAccessToken(env: Env, credentials: RivigoCredentials, requestIdValue: string, timeoutMs: number) {
   const authUrl = String(env.RIVIGO_AUTH_URL ?? `${env.RIVIGO_API_BASE_URL?.replace(/\/$/, "") ?? "https://client-integration-api.rivigo.com"}/oauth/token`).trim();
   const basic = btoa(`${credentials.appUuid}:${credentials.appSecret}`);
-  const response = await providerFetch(authUrl, { method: "POST", headers: { accept: "application/json", "content-type": "application/json", authorization: `Basic ${basic}`, "x-request-id": requestIdValue }, body: "{}" }, timeoutMs);
+  const response = await providerFetch(authUrl, { method: "POST", redirect: "error", headers: { accept: "application/json", "content-type": "application/json", authorization: `Basic ${basic}`, "x-request-id": requestIdValue }, body: "{}" }, timeoutMs);
   const text = await providerResponseText(response, timeoutMs);
   if (!response.ok) return null;
   let body: unknown = null; try { body = JSON.parse(text); } catch { return null; }
-  return findProviderReference(body, new Set(["access_token", "accesstoken", "token", "jwt"])) ?? null;
+  const auth = body as Record<string, unknown> | null;
+  if (!auth || auth.success === false || auth.error) return null;
+  const token = findProviderReference(body, new Set(["access_token", "accesstoken", "token", "jwt"]));
+  return token && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token) ? token : null;
 }
 
 async function providerFetch(input: RequestInfo | URL, init: RequestInit, timeoutMs: number) {
@@ -3396,6 +3412,9 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   if (provider === "rivigo" && String((env as unknown as Record<string, unknown>).RIVIGO_ENABLE_PROVIDER_CALLS) !== "true") return { enabled: false, status: "safety_disabled" as const, reason: "Rivigo provider calls are disabled until the developer-portal app and go-live approval are verified" };
   if (provider === "rivigo" && !new Set(["tracking", "shipments", "serviceability", "updates", "cancellations"]).has(operation)) return { enabled: false, status: "unsupported" as const, reason: "Rivigo operation is not supported" };
   const requestedAccountId = providerAccountId(payload);
+  if (provider === "rivigo" && (!clientId || !requestedAccountId || !rivigoEndpoints(env))) {
+    return { enabled: false, status: "not_configured" as const, reason: "Rivigo requires an assigned account and approved secure endpoints" };
+  }
   // Delhivery has multiple registered account names. Never fall back to the
   // first row in creation order: that can route a shipment through the wrong
   // billing/account configuration. The panel's explicit account id wins. For
@@ -3460,7 +3479,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   const configuredCredential = provider === "delhivery" ? env.DELHIVERY_API_TOKEN : provider === "ekart" ? env.EKART_API_KEY : provider === "xpressbees" ? env.XPRESSBEES_CREDENTIALS_JSON : provider === "rivigo" ? env.RIVIGO_CREDENTIALS_JSON : undefined;
   const credential = account ? (typeof secretBag[account.credential_secret_name] === "string" ? String(secretBag[account.credential_secret_name]) : undefined) : configuredCredential;
   const parsedDelhiveryCredential = provider === "delhivery" ? delhiveryB2bCredential(credential) : null;
-  const rivigo = provider === "rivigo" ? rivigoCredentials(env, credential) : null;
+  const rivigo = provider === "rivigo" ? account && /^RIVIGO_(?:CREDENTIALS_JSON(?:_[A-Z0-9_]+)?|TOKEN_[A-Z0-9_]+)$/.test(account.credential_secret_name) ? rivigoCredentials(credential) : null : null;
   if (!base || (provider === "rivigo" ? !rivigo : !credential)) return { enabled: false, status: "not_configured" as const };
   const providerDefaultTimeoutMs = provider === "delhivery" && operation === "shipments" ? 30000 : provider === "delhivery" && operation === "labels" ? 3000 : 10000;
   const providerTimeoutMs = Math.min(timeoutMsOverride ?? providerDefaultTimeoutMs, providerDefaultTimeoutMs);
@@ -3786,7 +3805,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   let response: Response | null = null; let lastError = "provider_request_failed";
    const readOnlyProviderCall = operation === "tracking" || operation === "serviceability" || operation === "serviceability_route" || operation === "pickup_status" || operation === "pickup_slots";
   const singleManifestCall = provider === "delhivery" && operation === "shipments";
-  const maxAttempts = singleManifestCall || operation === "labels" ? 1 : operation === "pickups" ? 2 : readOnlyProviderCall ? (provider === "delhivery" && useDelhiveryB2b ? 2 : 1) : 3;
+  const maxAttempts = provider === "rivigo" || singleManifestCall || operation === "labels" ? 1 : operation === "pickups" ? 2 : readOnlyProviderCall ? (provider === "delhivery" && useDelhiveryB2b ? 2 : 1) : 3;
   // Courier tracking/serviceability are read-only, but provider APIs can take
   // longer than a browser request under normal network load. Keep a bounded
   // timeout so public tracking does not hang indefinitely while avoiding false
@@ -3806,7 +3825,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
         headers["accept"] = "application/pdf";
         headers["X-Hq-Client-Id"] = "cms::client::4eb099bf-cada-11ed-889a-06153c838f22";
       }
-      response = await providerFetch(url, { method, headers, body: isGet ? undefined : requestBody }, attemptTimeoutMs);
+      response = await providerFetch(url, { method, headers, ...(provider === "rivigo" ? { redirect: "error" as const } : {}), body: isGet ? undefined : requestBody }, attemptTimeoutMs);
       if (!singleManifestCall && provider === "delhivery" && useDelhiveryB2b && response.status === 401 && attempt === 0 && credential) {
         const refreshedToken = await delhiveryB2bBearer(env, credential, delhiveryB2bAccountName, requestIdValue, providerTimeoutMs, true, delhiveryLabelAuthBase);
         if (refreshedToken) {
@@ -4385,14 +4404,27 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
     const pickup = hasPickupFlag ? String(postal?.pickup ?? "").toUpperCase() === "Y" : null;
     return { enabled: true, status: "accepted" as const, providerStatus: response.status, serviceable: postal !== null && (prepaid === true || cod === true || pickup === true), prepaid, cod, pickup, oda: providerOdaFlag(postal), facility_city: String(postal?.city ?? postal?.district ?? "").trim() || undefined, facility_state: String(postal?.state ?? "").trim() || undefined };
   }
+  if (provider === "rivigo" && (!response.ok || !providerBodyRecord || providerBodyRecord.success === false ||
+      providerBodyRecord.error || providerBodyRecord.ok === false || /^(failed|failure|error|rejected)$/i.test(String(providerBodyRecord.status)))) {
+    return { enabled: true, status: "failed" as const, providerStatus: response.status, error: "Rivigo rejected the request or returned an invalid response" };
+  }
+  if (provider === "rivigo" && operation === "tracking" && !normalizedTracking) {
+    return { enabled: true, status: "failed" as const, error: "No usable Rivigo tracking event returned" };
+  }
   if (response.ok && provider === "rivigo" && operation === "serviceability") {
     const payloadBody = parsedProviderBody && typeof parsedProviderBody === "object" ? (parsedProviderBody as Record<string, unknown>).payload : null;
     const body = payloadBody && typeof payloadBody === "object" ? payloadBody as Record<string, unknown> : {};
     const from = body.fromPincodeDTO && typeof body.fromPincodeDTO === "object" ? body.fromPincodeDTO as Record<string, unknown> : {};
     const to = body.toPincodeDTO && typeof body.toPincodeDTO === "object" ? body.toPincodeDTO as Record<string, unknown> : {};
-    const fromServiceable = Object.keys(from).length > 0 && Boolean(from.deliveryServiceability ?? from.pickupServiceability);
-    const toServiceable = Object.keys(to).length > 0 && Boolean(to.deliveryServiceability ?? to.pickupServiceability);
-    return { enabled: true, status: "accepted" as const, providerStatus: response.status, serviceable: fromServiceable && toServiceable, cod: Boolean(to.codDodAllowed), to_pay: Boolean(to.toPayAllowed), tat_days: Number(body.tat ?? 0) || null, origin_oda: providerOdaFlag(from), destination_oda: providerOdaFlag(to) };
+    const flag = (v: unknown) => v === true || v === "true" || v === 1 ? true :
+      v === false || v === "false" || v === 0 ? false : null;
+    const pickup = flag(from.pickupServiceability);
+    const delivery = flag(to.deliveryServiceability);
+    if (pickup === null || delivery === null) return { enabled: true, status: "failed" as const, error: "Missing Rivigo pickup or delivery coverage" };
+    const tat = Number(body.tat);
+    return { enabled: true, status: "accepted" as const, providerStatus: response.status, serviceable: pickup && delivery,
+      cod: flag(to.codDodAllowed) === true, to_pay: flag(to.toPayAllowed) === true,
+      tat_days: Number.isFinite(tat) && tat > 0 ? tat : null, origin_oda: providerOdaFlag(from), destination_oda: providerOdaFlag(to) };
   }
   if (response.ok && provider === "xpressbees" && operation === "serviceability") {
     const body = parsedProviderBody && typeof parsedProviderBody === "object" ? parsedProviderBody as Record<string, unknown> : {};
@@ -4409,7 +4441,8 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   }
   if (response.ok && provider === "rivigo" && operation === "shipments" && clientId && typeof payload.shipment_id === "string") {
     const createdReference = findProviderReference(parsedProviderBody, new Set(["cnote", "bookingId", "booking_id"]));
-    if (createdReference) await env.DB.prepare("UPDATE shipments SET tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(provider_reference, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ?").bind(createdReference, createdReference, payload.shipment_id, clientId).run();
+    if (!createdReference) return { enabled: true, status: "failed" as const, error: "Rivigo booking reference missing; reconcile before retrying" };
+    await env.DB.prepare("UPDATE shipments SET tracking_number = COALESCE(tracking_number, ?), provider_reference = COALESCE(provider_reference, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND client_id = ? AND provider = 'rivigo'").bind(createdReference, createdReference, payload.shipment_id, clientId).run();
   }
   const providerAccepted = response.ok && !providerBodyRejected;
   const providerError = providerAccepted
@@ -6075,7 +6108,7 @@ const worker = {
         const trackonConfigured = Boolean(trackonAccount && trackonConfiguredAccount(env,trackonAccount.account_name,trackonAccount.credential_secret_name));
         const trackonWebhookConfigured = false; // Inbound Trackon contract is not verified or tenant-scoped.
         const xpressbeesConfigured = Boolean(env.XPRESSBEES_API_BASE_URL && env.XPRESSBEES_CREDENTIALS_JSON);
-        const rivigoConfigured = Boolean(env.RIVIGO_API_BASE_URL && env.RIVIGO_CREDENTIALS_JSON);
+        const rivigoConfigured = Boolean(rivigoEndpoints(env) && rivigoCredentials(env.RIVIGO_CREDENTIALS_JSON));
         const rivigoCallsEnabled = String((env as unknown as Record<string, unknown>).RIVIGO_ENABLE_PROVIDER_CALLS) === "true";
         const rivigoWebhookConfigured = Boolean(env.RIVIGO_WEBHOOK_SECRET?.trim());
         // Read-only provider probes must not remain pending forever. Reconcile
@@ -10152,7 +10185,7 @@ const worker = {
               : originResult.status === "not_configured" || destinationRecord.status === "not_configured" ? "Not configured" : "Provider error";
             const accountReason = accountStatus === "Available"
               ? undefined
-              : String((!originServiceable ? originResult.error ?? originResult.reason : !destinationServiceable ? destinationRecord.error ?? destinationRecord.reason : originResult.error ?? destinationRecord.error ?? originResult.reason ?? destinationRecord.reason) ?? (accountStatus === "Unavailable" ? "Delhivery does not currently support this route for the selected account" : "Delhivery could not verify this route")).slice(0, 300);
+              : String((!originServiceable ? originResult.error ?? originResult.reason : !destinationServiceable ? destinationRecord.error ?? destinationRecord.reason : originResult.error ?? destinationRecord.error ?? originResult.reason ?? destinationRecord.reason) ?? (accountStatus === "Unavailable" ? `${providerLabel(account.provider)} does not currently support this route for the selected account` : `${providerLabel(account.provider)} could not verify this route`)).slice(0, 300);
             const originOda = account.provider === "delhivery" ? (originResult as { oda?: boolean | null }).oda ?? null : (originResult as { origin_oda?: boolean | null }).origin_oda ?? null;
             const destinationOda = account.provider === "delhivery" ? (destinationResult as { oda?: boolean | null } | null)?.oda ?? null : (originResult as { destination_oda?: boolean | null }).destination_oda ?? null;
             serviceabilityRows.push(
@@ -10172,7 +10205,8 @@ const worker = {
         const routeServiceable = routeResults.some((result) => result.routeServiceable);
         const delhiveryRouteResults = routeResults.filter((result) => result.provider === "delhivery" && result.routeServiceable);
         const modeAvailability = (mode: "prepaid" | "cod") => {
-          const values = delhiveryRouteResults.map((result) => {
+          const applicableRoutes = delhiveryRouteResults.length ? delhiveryRouteResults : routeResults.filter(r => r.provider === "rivigo" && r.routeServiceable);
+          const values = applicableRoutes.map((result) => {
             const destinationValue = (result.destination as { prepaid?: boolean | null; cod?: boolean | null })[mode];
             const routeValue = (result.route as { prepaid?: boolean | null; cod?: boolean | null })[mode];
             // The Delhivery B2B pincode endpoint currently returns a legacy
@@ -10180,7 +10214,7 @@ const worker = {
             // manifest form offers Collect on delivery for this account. The
             // account-level B2B capability therefore wins for COD; retain
             // explicit provider negatives for other modes/providers.
-            if ((mode === "cod" || mode === "prepaid") && delhiveryAccountIsB2b(result.accountName)) return true;
+            if ((mode === "cod" || mode === "prepaid") && result.provider === "delhivery" && delhiveryAccountIsB2b(result.accountName)) return true;
             if (destinationValue === false || routeValue === false) return false;
             // The route/TAT response is authoritative for the live lane. A
             // pincode payload can carry account-specific or legacy negatives
@@ -10202,8 +10236,8 @@ const worker = {
           return null;
         };
         const paymentModes = { prepaid: modeAvailability("prepaid"), cod: modeAvailability("cod") };
-        const routeTatDays = delhiveryRouteResults
-          .map((result) => Number((result.route as { tat_days?: unknown }).tat_days))
+        const routeTatDays = (delhiveryRouteResults.length ? delhiveryRouteResults : routeResults.filter(r => r.provider === "rivigo" && r.routeServiceable))
+          .map((result) => Number(((result.provider === "rivigo" ? result.destination : result.route) as { tat_days?: unknown }).tat_days))
           .filter((value) => Number.isFinite(value) && value > 0);
         const etaDays = routeTatDays.length ? Math.min(...routeTatDays) : null;
         const acceptedResult = routeResults.some((result) => result.origin.status === "accepted" && result.destination.status === "accepted");
