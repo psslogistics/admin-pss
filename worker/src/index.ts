@@ -70,6 +70,7 @@ export interface Env extends Omit<Cloudflare.Env, "SUPABASE_PUBLISHABLE_KEY" | "
   TRACKON_TRACKING_URL?: string;
   TRACKON_TRACKING_CONTRACT_VERIFIED?: string;
   TRACKON_TRACKING_VERIFIED_ACCOUNT?: string;
+  TRACKON_TRACKING_TIMEZONE?: string;
   TRACKON_LABEL_URL?: string;
   TRACKON_ENABLE_SHIPMENT_CREATION?: string;
   TRACKON_ENABLE_PICKUP_CREATION?: string;
@@ -3312,7 +3313,7 @@ async function scopedTrackonTracking(env: Env, operation: string, payload: Recor
   if(!/^[A-Za-z0-9_-]{1,128}$/.test(reference)) return { enabled: false, status: "invalid_request" as const, reason: "A valid stored Trackon AWB is required" };
   const integrationId=crypto.randomUUID();
   await env.DB.prepare("INSERT INTO integration_requests (id,provider,client_id,operation,provider_request_id,status,attempt_count) VALUES (?,'trackon',?,'tracking',?,'pending',1)").bind(integrationId,clientId,requestIdValue).run();
-  const result=await fetchTrackonTracking(endpoint,credentials,reference,timeoutMsOverride??5000);
+  const result=await fetchTrackonTracking(endpoint,credentials,reference,timeoutMsOverride??5000,fetch,env.TRACKON_TRACKING_TIMEZONE);
   const latestShipment=await loadShipment();
   const sameScope=Boolean(latestShipment&&latestShipment.credential_secret_name===shipment.credential_secret_name&&latestShipment.account_name===shipment.account_name&&latestShipment.tracking_number===shipment.tracking_number&&latestShipment.provider_reference===shipment.provider_reference&&latestShipment.is_test===shipment.is_test);
   // Recheck after the await and repeat the same authorization predicate in

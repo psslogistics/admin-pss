@@ -251,3 +251,25 @@ test("visible empty timelines stay 200 and authorized staff QA tracking remains 
  const staff=await f.get(undefined,"refresher");assert.equal(staff.status,200);assert.equal(staff.body.provider_status,"accepted");assert.equal(staff.body.data.length,2);
  assert.equal(f.eventCount(),2);assert.equal((await f.get()).status,404);
 });
+
+test("Trackon Customer Tracking PDF: staff refresh binds sibling details, requires confirmed timezone and rejects ambiguous events",async t=>{
+ const f=await fixture(t);
+ const scan=(TRACKING_CODE,EVENTTIME)=>({TRACKING_CODE,EVENTDATE:"20/12/2026",EVENTTIME,CURRENT_CITY:"NOIDA",CURRENT_STATUS:"private consignee"});
+ const sample={summaryTrack:{AWBNO:AWB,...scan("DDUB","11:57:00")},lstDetails:[scan("DDUB","11:57:00"),scan("MFTD","10:05:00"),scan("BOKN","08:30:00")],ResponseStatus:{ErrorCode:null,Message:"SUCCESS",StackTrace:null,Errors:null}};
+ const refresh=()=>f.get("shipments/own/tracking?refresh=1","refresher");
+ f.setReply(()=>Response.json(sample));
+ assert.equal((await refresh()).body.provider_status,"failed");
+ f.env.TRACKON_TRACKING_TIMEZONE="Asia/Kolkata";
+ for(const patch of [{ResponseStatus:{...sample.ResponseStatus,Message:"FAIL"}}, {lstDetails:[{...sample.lstDetails[1],AWBNo:"foreign"}]}, {lstDetails:[scan("ZZZZ","08:10:00")]}, {lstDetails:[scan("MFTD","12:10:00")]}, {lstDetails:[{...sample.lstDetails[1],EVENTDATE:"31/02/2026"}]}, {lstDetails:[scan("BOKN","11:57:00")]}]){
+   f.setReply(()=>Response.json({...sample,...patch}));
+   assert.equal((await refresh()).body.provider_status,"failed");
+   assert.equal(f.eventCount(),0);
+ }
+ f.setReply(()=>new Response(JSON.stringify(sample),{headers:{"content-type":"text/json; charset=utf-8"}}));
+ const result=await refresh();
+ assert.equal(result.body.provider_status,"accepted");
+ assert.equal(f.own().delivered_at,"2026-12-20T06:27:00.000Z");
+ assert.equal(JSON.stringify(result).includes("private consignee"),false);
+ assert.equal((await refresh()).body.provider_status,"accepted");
+ assert.equal(f.eventCount(),3);
+});

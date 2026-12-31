@@ -89,8 +89,48 @@ function safeLocation(value: unknown, credentials: TrackonCredentials) {
   if(Object.values(credentials).some(secret=>location.toLowerCase().includes(secret.toLowerCase()))) return "";
   return location;
 }
-export function parseTrackonTrackingResponse(value: unknown, reference: string, credentials: TrackonCredentials, now=Date.now()): {events: TrackonEvent[]} | {code: TrackonFailure} {
+// LatestCustomerTrackingAPI: status prose can contain names and references.
+// Only the carrier's documented code is used, never the free text.
+const scanCodes = new Map<string,TrackonStatus>();
+for (const [status,codes] of Object.entries({
+  booked:"BOKD BOKN",
+  picked_up:"PRSS RPSS",
+  in_transit:"SPHO MFTD MFTF MMFT VFWD CDOT CDIN IMMF VMMF IMFT ISMT ISMD DRMG DRBG RELE",
+  out_for_delivery:"DRSG DRSF",
+  delivered:"DDUB DDUF DDUA",
+  exception:"PRSN RPSN CDIE IMFE IMFS IMFD ISTE ISDE ISMS ISDD ISSS MIRT MIRB DNUB DNUF DNUA HELD",
+  rto:"RSET RMFT RIST RISR RITE RIRE RHOB RHOD RHON",
+})) for(const code of codes.split(" ")) scanCodes.set(code,status as TrackonStatus);
+
+function customerTracking(body: Record<string,unknown>, reference:string, credentials:TrackonCredentials, now:number, zone?:string) {
+  const invalid={code:"TRACKON_INVALID_RESPONSE"} as const;
+  const {summaryTrack:summary,lstDetails:details,ResponseStatus:response}=body;
+  // Carrier samples omit timezone. Never substitute server or browser local time.
+  if(zone!=="Asia/Kolkata" || !isRecord(summary) || !Array.isArray(details) || !isRecord(response)
+    || response.Message!=="SUCCESS" || response.ErrorCode!==null || response.Errors!==null || response.StackTrace!==null
+    || Object.keys(body).some(k=>!["summaryTrack","lstDetails","ResponseStatus"].includes(k))) return invalid;
+  if(referenceValue(summary.AWBNO)!==reference) return {code:"TRACKON_REFERENCE_MISMATCH"} as const;
+  if(details.length>40)return {code:"TRACKON_RESPONSE_TOO_LARGE"} as const;
+  const history:Array<{status:TrackonStatus;eventTime:string;city:string}>=[];
+  for(const scan of [summary,...details]){
+    if(!isRecord(scan) || typeof scan.TRACKING_CODE!=="string" || typeof scan.EVENTDATE!=="string" || typeof scan.EVENTTIME!=="string")return invalid;
+    for(const [k,v] of Object.entries(scan)){
+      if(refKeys.has(keyOf(k)) && referenceValue(v)!==reference)return {code:"TRACKON_REFERENCE_MISMATCH"} as const;
+      if(v!==null && typeof v==="object")return invalid;
+    }
+    const status=scanCodes.get(scan.TRACKING_CODE);
+    const date=/^(\d{2})\/(\d{2})\/(\d{4})$/.exec(scan.EVENTDATE);
+    if(!status || !date || !/^\d{2}:\d{2}:\d{2}$/.test(scan.EVENTTIME))return invalid;
+    const eventTime=dateValue(date[3]+"-"+date[2]+"-"+date[1]+"T"+scan.EVENTTIME+"+05:30",now);
+    if(!eventTime || (history.length && eventTime>history[0].eventTime))return invalid;
+    history.push({status,eventTime,city:safeLocation(scan.CURRENT_CITY,credentials)});
+  }
+  return parseTrackonTrackingResponse({AWBNo:reference,history},reference,credentials,now);
+}
+
+export function parseTrackonTrackingResponse(value: unknown, reference: string, credentials: TrackonCredentials, now=Date.now(), zone?:string): {events: TrackonEvent[]} | {code: TrackonFailure} {
   if(!validReference.test(reference) || (!isRecord(value)&&!Array.isArray(value))) return {code:"TRACKON_INVALID_RESPONSE"};
+  if(isRecord(value) && ("summaryTrack" in value || "lstDetails" in value || "ResponseStatus" in value)) return customerTracking(value,reference,credentials,now,zone);
   const refs = new Set<string>();
   const events: TrackonEvent[]=[];
   let visited=0, malformed=false, rejected=false, unauthorized=false;
@@ -133,8 +173,8 @@ export function parseTrackonTrackingResponse(value: unknown, reference: string, 
   return {events:sorted};
 }
 
-export async function fetchTrackonTracking(endpoint: URL, credentials: TrackonCredentials, reference: string, timeoutMs=5000, fetcher=fetch): Promise<TrackonResult> {
-  if(!validReference.test(reference)) return {ok:false,httpStatus:0,code:"TRACKON_INVALID_RESPONSE"};
+export async function fetchTrackonTracking(endpoint: URL, credentials: TrackonCredentials, reference: string, timeoutMs=5000, fetcher=fetch,zone?:string): Promise<TrackonResult> {
+  if(!validReference.test(reference)||reference.length>15) return {ok:false,httpStatus:0,code:"TRACKON_INVALID_RESPONSE"};
   const url=new URL(endpoint);
   if(url.protocol!=="https:"||url.username||url.password||url.search||url.hash) return {ok:false,httpStatus:0,code:"TRACKON_REQUEST_FAILED"};
   url.searchParams.set("AWBNo",reference);
@@ -146,14 +186,14 @@ export async function fetchTrackonTracking(endpoint: URL, credentials: TrackonCr
   let timer: ReturnType<typeof setTimeout>|undefined;
   let httpStatus=0;
   const work=async():Promise<TrackonResult>=>{
-    const response=await fetcher(url.toString(),{method:"GET",headers:{accept:"application/json","x-trackon-app-key":credentials.appKey},redirect:"error",signal:controller.signal});
+    const response=await fetcher(url.toString(),{method:"GET",headers:{accept:"application/json"},redirect:"error",signal:controller.signal});
     httpStatus=response.status;
     if(!response.ok){
       await response.body?.cancel().catch(()=>undefined);
       return {ok:false,httpStatus,code:response.status===401||response.status===403?"TRACKON_AUTH_FAILED":response.status===429?"TRACKON_THROTTLED":"TRACKON_HTTP_ERROR"};
     }
     // Do not read HTML/login pages, follow redirects, or retain response text.
-    if(response.redirected||!/^(?:application\/(?:[a-z0-9.+-]+\+)?json)(?:\s*;|$)/i.test(response.headers.get("content-type")??"")) {
+    if(response.redirected||!/^(?:application\/(?:[a-z0-9.+-]+\+)?json|text\/json)(?:\s*;|$)/i.test(response.headers.get("content-type")??"")) {
       await response.body?.cancel().catch(()=>undefined);
       return {ok:false,httpStatus,code:"TRACKON_INVALID_RESPONSE"};
     }
@@ -169,7 +209,7 @@ export async function fetchTrackonTracking(endpoint: URL, credentials: TrackonCr
     }finally{reader.releaseLock();}
     let parsed:unknown;
     try{parsed=JSON.parse(body);}catch{return {ok:false,httpStatus,code:"TRACKON_INVALID_RESPONSE"};}
-    const result=parseTrackonTrackingResponse(parsed,reference,credentials);
+    const result=parseTrackonTrackingResponse(parsed,reference,credentials,Date.now(),zone);
     return "events" in result?{ok:true,httpStatus,events:result.events}:{ok:false,httpStatus,code:result.code};
   };
   try{
