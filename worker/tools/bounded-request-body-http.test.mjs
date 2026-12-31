@@ -7,8 +7,10 @@ import {fileURLToPath} from "node:url";
 import {createHmac,randomUUID} from "node:crypto";
 import {readBoundedRequestBytes,readBoundedRequestText} from "../src/bounded-request-body.ts";
 const root=new URL("../",import.meta.url);
-const bundled=await build({entryPoints:[fileURLToPath(new URL("src/index.ts",root))],bundle:true,format:"esm",platform:"node",write:false,logLevel:"silent"});
-const {default:worker}=await import("data:text/javascript;base64,"+Buffer.from(bundled.outputFiles[0].contents).toString("base64"));
+// Public Rivigo intake is disabled. Keep separate contract coverage for the
+// dormant decoder without exposing a test flag or another production route.
+const bundled=await build({stdin:{contents:readFileSync(new URL("src/index.ts",root),"utf8")+"\nexport {handleRivigoWebhook};",loader:"ts",resolveDir:fileURLToPath(new URL("src/",root))},bundle:true,format:"esm",platform:"node",write:false,logLevel:"silent"});
+const {default:worker,handleRivigoWebhook}=await import("data:text/javascript;base64,"+Buffer.from(bundled.outputFiles[0].contents).toString("base64"));
 const MAX=1024*1024, encoder=new TextEncoder();
 const secrets={delhivery:"synthetic-dl-signature",ekart:"synthetic-ek-signature",rivigo:"synthetic-rivigo-signature"};
 const path="/v1/webhooks/";
@@ -42,7 +44,12 @@ const fixture=()=>{
  const ctx={waitUntil(p){p?.catch?.(()=>undefined)},passThroughOnException(){}};
  const call=async(request)=>{const r=await worker.fetch(request,env,ctx);const json=await r.json();assert.ok(!JSON.stringify(json).includes(mockPassword));return {status:r.status,json};};
  const count=()=>sql.prepare("SELECT count(*) count FROM webhook_events").get().count;
- return {sql,env,ctx,call,count,get puts(){return puts},get patches(){return patches},get authCalls(){return authCalls},close(){globalThis.fetch=oldFetch;sql.close()}};
+ const checkHandler=async(route,request)=>{
+   if(route!=="rivigo") return call(request);
+   const r=await handleRivigoWebhook(request,env,"test",{"content-type":"application/json"});
+   const json=await r.json();assert.ok(!JSON.stringify(json).includes(mockPassword));return {status:r.status,json};
+ };
+ return {sql,env,ctx,call,checkHandler,count,get puts(){return puts},get patches(){return patches},get authCalls(){return authCalls},close(){globalThis.fetch=oldFetch;sql.close()}};
 };
 function streamRequest(url,chunks,{length,headers={},method="POST",infinite=false,fail=false}={}){
  let pulls=0,cancelled=false;
@@ -75,18 +82,18 @@ test("bounded reader: exact actual bytes including split UTF8, empty, malformed 
  const neverReq=new Request("https://worker.fixture.invalid/x",{method:"POST",body:neverCancel,duplex:"half"});
  await assert.rejects(Promise.race([readBoundedRequestBytes(neverReq,16),new Promise((_,reject)=>setTimeout(()=>reject(Error("cancel stalled")),300))]),{message:"PAYLOAD_TOO_LARGE"});
 });
-test("actual unauthenticated webhook fetch rejects before reading unbounded tail, DB, signature, logs or credential checks",async()=>{
+test("unauthenticated webhook handler rejects before reading unbounded tail, DB, signature, logs or credential checks",async()=>{
  const f=fixture();const logs=[];const old=console.error;console.error=(...args)=>logs.push(args.join(" "));
  try{
   for(const route of routes){
    for(const length of [undefined,1,MAX+1]){
     const a=streamRequest(path+route,chunksOver(MAX),{length,infinite:true});
-    const result=await f.call(a.request);assert.equal(result.status,413,route);assert.equal(result.json.error.code,"PAYLOAD_TOO_LARGE");assert.equal(a.cancelled,true);assert.equal(a.pulls,length===MAX+1?0:3);assert.equal(f.count(),0);
+    const result=await f.checkHandler(route,a.request);assert.equal(result.status,413,route);assert.equal(result.json.error.code,"PAYLOAD_TOO_LARGE");assert.equal(a.cancelled,true);assert.equal(a.pulls,length===MAX+1?0:3);assert.equal(f.count(),0);
    }
   }
   const utf8=encoder.encode(JSON.stringify({status:"क".repeat(350000)}));assert.ok(utf8.length>MAX);
   const a=streamRequest(path+"delhivery",[utf8],{length:350013});assert.equal((await f.call(a.request)).status,413);assert.equal(a.cancelled,true);
-  for(const route of routes){const broken=streamRequest(path+route,[],{fail:true});assert.equal((await f.call(broken.request)).status,400);}
+  for(const route of routes){const broken=streamRequest(path+route,[],{fail:true});assert.equal((await f.checkHandler(route,broken.request)).status,400);}
   // Existing Trackon contract stays denied without consuming body.
   const disabled=streamRequest(path+"trackon",chunksOver(MAX),{infinite:true});assert.equal((await f.call(disabled.request)).status,503);assert.equal(disabled.pulls,0);
   const sharedChunks=chunksOver(MAX);const burst=Array.from({length:12},()=>streamRequest(path+"delhivery",sharedChunks,{length:1,infinite:true}));
@@ -94,7 +101,7 @@ test("actual unauthenticated webhook fetch rejects before reading unbounded tail
   assert.equal(f.count(),0);assert.equal(f.authCalls,0);assert.ok(!logs.join(" ").includes("synthetic sensitive stream error"));
  }finally{console.error=old;f.close();}
 });
-test("actual webhook accepts exact raw signed Unicode body, preserves decoded JSON/database text and duplicate behavior",async()=>{
+test("webhook handlers accept exact raw signed Unicode body, preserves decoded JSON/database text and duplicate behavior",async()=>{
  const f=fixture();
  try{
   const raw=' { "event_type":"in_transit", "description":"क📦é" } \n';
@@ -102,9 +109,9 @@ test("actual webhook accepts exact raw signed Unicode body, preserves decoded JS
   for(const route of ["delhivery","ekart","rivigo","delhivery/documents"]){
    const provider=route.split("/")[0];const signature=createHmac("sha256",secrets[provider]).update(bytes).digest("hex");
    const a=streamRequest(path+route,split(bytes),{length:1,headers:{"X-Webhook-Signature":"sha256="+signature}});
-   const result=await f.call(a.request);assert.equal(result.status,202,JSON.stringify(result));assert.equal(result.json.accepted,true);assert.equal(a.cancelled,false);
-   const first=f.count();const same=streamRequest(path+route,split(bytes),{headers:{"X-Webhook-Signature":signature}});assert.equal((await f.call(same.request)).status,202);assert.equal(f.count(),first);
-   const modified=streamRequest(path+route,split(encoder.encode(raw+" ")),{headers:{"X-Webhook-Signature":signature}});assert.equal((await f.call(modified.request)).status,401);assert.equal(f.count(),first);
+   const result=await f.checkHandler(route,a.request);assert.equal(result.status,202,JSON.stringify(result));assert.equal(result.json.accepted,true);assert.equal(a.cancelled,false);
+   const first=f.count();const same=streamRequest(path+route,split(bytes),{headers:{"X-Webhook-Signature":signature}});assert.equal((await f.checkHandler(route,same.request)).status,202);assert.equal(f.count(),first);
+   const modified=streamRequest(path+route,split(encoder.encode(raw+" ")),{headers:{"X-Webhook-Signature":signature}});assert.equal((await f.checkHandler(route,modified.request)).status,401);assert.equal(f.count(),first);
   }
   assert.equal(f.count(),4);
   for(const row of f.sql.prepare("SELECT payload FROM webhook_events").all())assert.equal(row.payload,raw);
@@ -146,17 +153,17 @@ test("webhook authentication: no blank/missing secret, Rivigo UUID-only or inval
    for (const route of ["delhivery","ekart","rivigo","delhivery/documents"]){
      const provider=route.split("/")[0], key=provider.toUpperCase()+"_WEBHOOK_SECRET", original=f.env[key];
      delete f.env[key];if(provider==="rivigo")f.env.RIVIGO_CREDENTIALS_JSON=JSON.stringify({appUuid:"synthetic-public-uuid",appSecret:"synthetic-app-secret"});
-     assert.equal((await f.call(streamRequest(path+route,[bytes],{headers:{"X-Webhook-Signature":signed(original)}}).request)).status,401,route);
-     f.env[key]=" ";assert.equal((await f.call(streamRequest(path+route,[bytes],{headers:{"X-Webhook-Signature":signed(" ")}}).request)).status,401,route);
+     assert.equal((await f.checkHandler(route,streamRequest(path+route,[bytes],{headers:{"X-Webhook-Signature":signed(original)}}).request)).status,401,route);
+     f.env[key]=" ";assert.equal((await f.checkHandler(route,streamRequest(path+route,[bytes],{headers:{"X-Webhook-Signature":signed(" ")}}).request)).status,401,route);
      f.env[key]=original;
-     assert.equal((await f.call(streamRequest(path+route,[bytes]).request)).status,401,route);
+     assert.equal((await f.checkHandler(route,streamRequest(path+route,[bytes]).request)).status,401,route);
    }
    assert.equal((await f.call(streamRequest(path+"delhivery",[bytes],{headers:{"X-Delhivery-Webhook-Token":secrets.delhivery,"X-Webhook-Signature":"0".repeat(64)}}).request)).status,401);
-   assert.equal((await f.call(streamRequest(path+"rivigo",[bytes],{headers:{"X-Rivigo-Webhook-Token":secrets.rivigo,"X-Webhook-Signature":"0".repeat(64)}}).request)).status,401);
+   assert.equal((await f.checkHandler("rivigo",streamRequest(path+"rivigo",[bytes],{headers:{"X-Rivigo-Webhook-Token":secrets.rivigo,"X-Webhook-Signature":"0".repeat(64)}}).request)).status,401);
    assert.equal((await f.call(streamRequest(path+"trackon",[bytes],{headers:{"X-Webhook-Signature":signed("synthetic")}}).request)).status,503);
    assert.equal((await f.call(streamRequest(path+"delhivery/labels",[bytes]).request)).status,401);
    assert.equal(f.count(),0);
-   assert.equal((await f.call(streamRequest(path+"rivigo",[bytes],{headers:{"X-Rivigo-Webhook-Token":secrets.rivigo}}).request)).status,202);
+   assert.equal((await f.checkHandler("rivigo",streamRequest(path+"rivigo",[bytes],{headers:{"X-Rivigo-Webhook-Token":secrets.rivigo}}).request)).status,202);
    assert.equal(f.count(),1);
  }finally{f.close()}
 });
@@ -170,7 +177,7 @@ test("signed callbacks cannot update a different carrier or ambiguous tenant ref
    add("collision-b","tenant-b","delhivery","in_transit","shared-order","ref-b");
    add("typed-only","tenant-b","delhivery","in_transit","typed-order","typed-ref");
    f.sql.prepare("UPDATE shipments SET lr_number='shared-order' WHERE id='typed-only'").run();
-   const submit=(provider,body)=>{const bytes=encoder.encode(JSON.stringify(body));return f.call(streamRequest(path+provider,[bytes],{headers:{"X-Webhook-Signature":createHmac("sha256",secrets[provider]).update(bytes).digest("hex")}}).request)};
+   const submit=(provider,body)=>{const bytes=encoder.encode(JSON.stringify(body));return f.checkHandler(provider,streamRequest(path+provider,[bytes],{headers:{"X-Webhook-Signature":createHmac("sha256",secrets[provider]).update(bytes).digest("hex")}}).request)};
    const wrong=await submit("delhivery",{shipment_id:"own-e",status:"out_for_delivery",event_id:"wrong-provider"});
    assert.equal(wrong.status,202);assert.equal(wrong.json.matched,false);
    const dup=await submit("delhivery",{shipment_id:"shared-order",status:"out_for_delivery",event_id:"dup-order"});
@@ -234,4 +241,24 @@ test("label callback scope, hashed event-ID migration compatibility and safe doc
    const goodDoc=await doc({shipment_id:"valid-label",document_url:"https://delhivery.com/valid-pod.pdf"});
    assert.equal(goodDoc.status,202,JSON.stringify(goodDoc));assert.equal(goodDoc.json.document_stored,true);assert.equal(network,2);assert.equal(puts,2);
  }finally{globalThis.fetch=oldFetch;f.close()}
+});
+
+test("production Rivigo callback stays closed even for valid signatures: no reads, events, shipment updates or writes",async()=>{
+ const f=fixture();
+ try{
+  f.sql.prepare("INSERT INTO shipments(id,client_id,provider,status,order_id,provider_reference) VALUES(?,?,?,?,?,?)").run("r1","tenant","rivigo","in_transit","r-order","r-ref");
+  const bytes=encoder.encode(JSON.stringify({Cnote:"r1",EventName:"DELIVERED"}));
+  const signature=createHmac("sha256",secrets.rivigo).update(bytes).digest("hex");
+  const writes=()=>f.sql.prepare("SELECT total_changes() n").get().n;
+  const before=writes();
+  for(const headers of [{},{"X-Webhook-Signature":signature},{"X-Rivigo-Webhook-Token":secrets.rivigo},{"X-Webhook-Signature":"invalid"}]){
+   for(const chunks of [[bytes],chunksOver(MAX)]){
+    const incoming=streamRequest(path+"rivigo",chunks,{headers});
+    const r=await f.call(incoming.request);
+    assert.equal(r.status,409);assert.equal(r.json.error.code,"RIVIGO_WEBHOOK_CONTRACT_UNVERIFIED");
+    assert.equal(incoming.pulls,0);assert.equal(f.count(),0);assert.equal(writes(),before);
+    assert.equal(f.sql.prepare("SELECT status FROM shipments WHERE id='r1'").get().status,"in_transit");
+   }
+  }
+ }finally{f.close()}
 });
