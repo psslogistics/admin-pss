@@ -707,13 +707,19 @@ function ekartCreatePayload(payload: Record<string, unknown>) {
   const origin = ekartAddress(payload.origin_address, String(payload.origin ?? "Origin"));
   const destination = ekartAddress(payload.destination_address, String(payload.consignee ?? "Consignee"));
   if (!origin || !destination) return null;
-  const value = Math.max(Number(payload.declared_value ?? 0), 0);
-  const weight = Math.max(Number(payload.total_weight_kg ?? 0), 0);
-  const pieces = Math.max(Number(payload.pieces ?? 1), 1);
-  if (!weight) return null;
+  const value = Number(payload.declared_value ?? 0);
+  const weight = Number(payload.total_weight_kg ?? 0);
+  const pieces = Number(payload.pieces ?? 1);
+  if (!Number.isFinite(weight) || weight <= 0 || !Number.isFinite(value) || value < 0 || !Number.isSafeInteger(pieces) || pieces < 1) return null;
+  if ([payload.length, payload.width, payload.height].some(dimension => !Number.isFinite(Number(dimension ?? 0)) || Number(dimension ?? 0) < 0)) return null;
   const paymentMode = String(payload.payment_mode ?? "prepaid").toLowerCase() === "cod" ? "C" : "P";
-  const trackingId = typeof payload.tracking_number === "string" && payload.tracking_number.trim() ? payload.tracking_number.trim() : `PSS${paymentMode}${String(Date.now()).slice(-10)}`;
-  const item = { product_id: String(payload.product_id ?? payload.shipment_id ?? trackingId), category: String(payload.category ?? "General goods"), product_title: String(payload.description ?? "Shipment"), quantity: String(pieces), cost: { totalSaleValue: value.toFixed(2), totalTaxValue: "0.00", tax_breakup: { cgst: "0.00", sgst: "0.00", igst: "0.00" } }, seller_details: { seller_reg_name: String(payload.seller_name ?? "PSS Logistics"), vat_id: "", cst_id: "", gstin_id: String(payload.gstin ?? "") }, hsn: String(payload.hsn ?? ""), item_attributes: [], handling_attributes: [] };
+  const trackingId = typeof payload.tracking_number === "string" && payload.tracking_number.trim() ? payload.tracking_number.trim() : "";
+  // The supplied contract contains a tracking_id but no allocation rule. Never invent one.
+  if (!trackingId) return null;
+  const item = { product_id: String(payload.product_id ?? payload.shipment_id ?? trackingId), category: String(payload.category ?? "General goods"), product_title: String(payload.description ?? "Shipment"), quantity: String(pieces), cost: { totalSaleValue: value.toFixed(2), totalTaxValue: "0.00", tax_breakup: { cgst: "0.00", sgst: "0.00", igst: "0.00" } }, seller_details: { seller_reg_name: String(payload.seller_name ?? "PSS Logistics"), vat_id: "", cst_id: "", gstin_id: String(payload.gstin ?? "") }, hsn: String(payload.hsn ?? ""), item_attributes: [
+    {name:"order_id",value:String(payload.order_id ?? "").trim()},
+    {name:"invoice_id",value:String(payload.invoice_reference ?? "").trim()},
+  ].filter(attribute => attribute.value), handling_attributes: [] };
   return { request_Id: String(payload.request_id ?? crypto.randomUUID()), client_name: "PSS", services: [{ service_code: String(payload.service_code ?? "ECONOMY"), service_details: [{ service_leg: "FORWARD", service_data: { vendor_name: "Ekart", amount_to_collect: paymentMode === "C" ? value.toFixed(2) : "0.00", dispatch_date: new Date().toISOString().slice(0, 19).replace("T", " "), source: { address: origin }, destination: { address: destination }, return_location: { address: origin } }, shipment: { tracking_id: trackingId, shipment_value: value.toFixed(2), shipment_dimensions: { length: { value: Number(payload.length ?? 0) }, breadth: { value: Number(payload.width ?? 0) }, height: { value: Number(payload.height ?? 0) }, weight: { value: weight } }, shipment_items: [item] } }] }] };
 }
 
@@ -3631,7 +3637,7 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
   if (provider === "xpressbees") headers.Authorization = `Bearer ${xpressToken}`;
   if (provider === "rivigo") { headers.Authorization = `Bearer ${rivigoToken}`; headers.appUuid = rivigo!.appUuid; }
   const ekartCreate = provider === "ekart" && operation === "shipments" ? ekartCreatePayload(payload) : null;
-  if (provider === "ekart" && operation === "shipments" && !ekartCreate) return { enabled: false, status: "invalid_request" as const, reason: "Origin and destination addresses require valid six-digit pincodes and ten-digit phone numbers" };
+  if (provider === "ekart" && operation === "shipments" && !ekartCreate) return { enabled: false, status: "invalid_request" as const, reason: "Valid Ekart addresses, shipment values, dimensions, weight, and an assigned tracking identifier are required" };
   let providerPayload: Record<string, unknown> = account?.provider === "delhivery" ? { ...payload, delhivery_client_name: account.account_name } : payload;
   if (delhiveryPickupLocation) providerPayload = { ...providerPayload, delhivery_pickup_location: delhiveryPickupLocation, ...(delhiveryCanonicalOrigin ? { origin_address: delhiveryCanonicalOrigin } : {}) };
   if (provider === "delhivery" && operation === "pickups" && useDelhiveryB2b && clientId && delhiveryB2bToken) {
@@ -6856,6 +6862,7 @@ const worker = {
         if ((auth.kind === "api" || hasRole(auth, ["client"])) && provider !== "delhivery") return error("DELHIVERY_B2B_ONLY", "Client shipment booking is currently limited to Delhivery B2B", 409, id, headers);
         if (provider === "trackon") return error("TRACKON_BOOKING_NOT_VERIFIED", "Trackon booking is not enabled. The tracking connection does not authorize dispatch.", 409, id, headers);
         if (provider === "rivigo") return error("RIVIGO_BOOKING_NOT_VERIFIED", "Rivigo booking is not enabled in PSS", 409, id, headers);
+        if (provider === "ekart" && (env.ENABLE_PROVIDER_CALLS !== "true" || env.EKART_ENABLE_PROVIDER_CALLS !== "true")) return error("EKART_BOOKING_DISABLED", "Ekart booking is disabled until its approved provider scope is verified.", 409, id, headers);
         const documentMode = String(payload.document_mode ?? "invoice").trim().toLowerCase();
         if (documentMode !== "invoice" && documentMode !== "delivery_challan") return error("DOCUMENT_MODE_INVALID", "Document mode must be invoice or delivery_challan", 400, id, headers);
         if (documentMode === "delivery_challan" && !fujiyamaClient) return error("DOCUMENT_MODE_NOT_ALLOWED", "Delivery Challan mode is only available for Fujiyama API bookings", 403, id, headers);

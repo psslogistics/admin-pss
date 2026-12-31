@@ -7,8 +7,8 @@ import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 const root=new URL("../",import.meta.url);
 const source=new URL("src/index.ts",root);
-const bundle=await build({stdin:{contents:(await readFile(source,"utf8"))+"\nexport {payloadFingerprint};",loader:"ts",resolveDir:fileURLToPath(new URL(".",source))},bundle:true,format:"esm",platform:"node",write:false,logLevel:"silent"});
-const {default:worker,payloadFingerprint}=await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
+const bundle=await build({stdin:{contents:(await readFile(source,"utf8"))+"\nexport {payloadFingerprint,ekartCreatePayload};",loader:"ts",resolveDir:fileURLToPath(new URL(".",source))},bundle:true,format:"esm",platform:"node",write:false,logLevel:"silent"});
+const {default:worker,payloadFingerprint,ekartCreatePayload}=await import("data:text/javascript;base64,"+Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 
 async function fixture(t) {
  const sql=new DatabaseSync(":memory:");t.after(()=>sql.close());
@@ -159,4 +159,28 @@ for(const carrier of ["ekart","xpressbees"])test("blocked "+carrier+" pickup doe
    assert.equal(out.body.error.code,carrier==="ekart"?"EKART_PICKUP_NOT_VERIFIED":"XPRESSBEES_PICKUP_DISABLED");
  }
  assert.deepEqual(f.counts(),before);assert.equal(f.carrierCalls(),0);
+});
+
+test("Ekart disabled booking stops before any write or carrier call",async t=>{
+ const f=await fixture(t);
+ const before=f.counts();
+ for(const actor of ["staff","master","client","api"]){
+  const out=await f.request("shipments",actor,{...f.booking,provider:"ekart",provider_account_id:"ekart-test"});
+  assert.equal(out.status,409,JSON.stringify(out));
+  assert.equal(out.body.error.code,actor==="staff"?"EKART_BOOKING_DISABLED":"DELHIVERY_B2B_ONLY");
+ }
+ assert.deepEqual(f.counts(),before);assert.equal(f.carrierCalls(),0);
+});
+test("Ekart ECONOMY sample contract retains order and invoice identifiers without inventing a tracking number",async t=>{
+ const f=await fixture(t);
+ const input={...f.booking,provider:"ekart",tracking_number:"SYNTHETIC-TRACKING-ID",length:15,width:16,height:17};
+ const request=ekartCreatePayload(input);
+ const detail=request.services[0].service_details[0];
+ assert.equal(request.services[0].service_code,"ECONOMY");
+ assert.equal(detail.service_leg,"FORWARD");
+ assert.equal(detail.shipment.tracking_id,input.tracking_number);
+ assert.deepEqual(detail.shipment.shipment_dimensions,{length:{value:15},breadth:{value:16},height:{value:17},weight:{value:20}});
+ assert.deepEqual(detail.shipment.shipment_items[0].item_attributes,[{name:"order_id",value:input.order_id},{name:"invoice_id",value:input.invoice_reference}]);
+ for(const bad of [{tracking_number:undefined},{total_weight_kg:-2},{declared_value:"bad"},{pieces:0},{length:-1}])assert.equal(ekartCreatePayload({...input,...bad}),null);
+ assert.equal(f.carrierCalls(),0);
 });
