@@ -32,8 +32,8 @@ async function fixture(t) {
  globalThis.fetch=async(input,init)=>{
    const url=new URL(String(input));const token=new Headers(init?.headers).get("authorization")?.replace(/^Bearer /i,"");
    if(url.origin!=="https://isolated.supabase.invalid"){calls.push([url.pathname, init.redirect, token]);
-     if(url.pathname==="/oauth/token")return Response.json({access_token:"fake.jwt.test"});
-     return Response.json(scenario.reply);}
+     if(url.pathname==="/oauth/token")return Response.json(scenario.auth ?? {access_token:"fake.jwt.test"});
+     return Response.json(scenario.reply,{status:scenario.status ?? 200});}
    if(url.pathname==="/rest/v1/rpc/get_auth_context"){
      const c=contexts[token];return Response.json(c?{...c,user_id:"fixture-"+token,profile_status:"active",employment_status:"active",active_client_ids:token==="foreign"?["another-client"]:["fixture-client"]}:{});
    }
@@ -145,4 +145,52 @@ test("insecure tracking override closes all candidate Rivigo capabilities",async
    assert.equal((await f.run()).enabled,false);
  }
  assert.deepEqual(f.calls,[]);
+});
+test("Rivigo HTTP rejects contradictory coverage and logs failure without carrier details",async t=>{
+ const f=await fixture(t);
+ const coverage=f.scenario.reply.payload;
+ const audit=()=>f.sql.prepare("SELECT status,error_message,error_code FROM integration_requests WHERE provider='rivigo' ORDER BY rowid DESC LIMIT 1").get();
+ for(const reply of [
+   {success:"false",payload:coverage},
+   {errors:["private"],payload:coverage},
+   {payload:{...coverage,ok:false}},
+   {payload:{...coverage,fromPincodeDTO:{pickupServiceability:true,pincode:"201301"}}},
+   {payload:{...coverage,toPincodeDTO:{deliveryServiceability:true,pinCode:"110001"}}},
+   {payload:{...coverage,toPincodeDTO:{}}}
+ ]){
+   f.scenario.reply=reply;
+   const data=(await f.http()).body.data;
+   assert.equal(data.serviceable,false);
+   assert.equal(data.status,"provider_error");
+   assert.equal(audit().status,"failed");
+   assert.equal(audit().error_code,"RIVIGO_INVALID_COVERAGE");
+   assert.doesNotMatch(JSON.stringify([data,audit()]),/private/);
+ }
+ f.scenario.reply={error:"private"};
+ f.scenario.status=403;
+ const denied=(await f.http()).body.data;
+ assert.equal(denied.serviceable,false);
+ assert.equal(audit().error_code,"HTTP_403");
+ assert.doesNotMatch(JSON.stringify([denied,audit()]),/private/);
+});
+test("Rivigo HTTP preserves unknown payment mode, valid noncoverage and matching echoed pins",async t=>{
+ const f=await fixture(t);
+ const payload=f.scenario.reply.payload;
+ payload.fromPincodeDTO.pincode=110001;
+ payload.toPincodeDTO={deliveryServiceability:true,pinCode:"201301"};
+ payload.tat=true;
+ const data=(await f.http()).body.data;
+ assert.equal(data.serviceable,true);
+ assert.equal(data.payment_modes.cod,null);
+ assert.equal(data.eta_days,null);
+ payload.toPincodeDTO.deliveryServiceability=false;
+ const unsupported=(await f.http()).body.data;
+ assert.equal(unsupported.availability_status,"not_serviceable");
+ assert.equal(f.sql.prepare("SELECT COUNT(*) n FROM integration_requests WHERE provider='rivigo' AND status='succeeded'").get().n,2);
+});
+test("Rivigo HTTP refuses an error token and never attempts coverage",async t=>{
+ const f=await fixture(t);
+ f.scenario.auth={access_token:"fake.jwt.test",status:"REJECTED"};
+ assert.equal((await f.http()).body.data.serviceable,false);
+ assert.deepEqual(f.calls.map(c=>c[0]),["/oauth/token"]);
 });

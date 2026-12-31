@@ -3187,6 +3187,12 @@ function rivigoBookingPayload(payload: Record<string, unknown>, credentials: Riv
   };
 }
 
+function rivigoRejected(record: Record<string, unknown>) {
+  return Boolean(record.error) || (Array.isArray(record.errors) ? record.errors.length > 0 : Boolean(record.errors)) ||
+    [record.success, record.ok, record.accepted].some(v => v !== undefined && v !== true && v !== 1 && v !== "true") ||
+    [record.status, record.state].some(v => /^(failed|failure|error|rejected|declined|unauthorized|forbidden|false)$/i.test(String(v).trim()));
+}
+
 async function rivigoAccessToken(env: Env, credentials: RivigoCredentials, requestIdValue: string, timeoutMs: number) {
   const authUrl = String(env.RIVIGO_AUTH_URL ?? `${env.RIVIGO_API_BASE_URL?.replace(/\/$/, "") ?? "https://client-integration-api.rivigo.com"}/oauth/token`).trim();
   const basic = btoa(`${credentials.appUuid}:${credentials.appSecret}`);
@@ -3195,7 +3201,7 @@ async function rivigoAccessToken(env: Env, credentials: RivigoCredentials, reque
   if (!response.ok) return null;
   let body: unknown = null; try { body = JSON.parse(text); } catch { return null; }
   const auth = body as Record<string, unknown> | null;
-  if (!auth || auth.success === false || auth.error) return null;
+  if (!auth || Array.isArray(auth) || rivigoRejected(auth)) return null;
   const token = findProviderReference(body, new Set(["access_token", "accesstoken", "token", "jwt"]));
   return token && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token) ? token : null;
 }
@@ -3942,6 +3948,36 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
     if (persistIntegration) await env.DB.prepare("UPDATE integration_requests SET status = 'failed', error_code = 'PROVIDER_REQUEST_FAILED', error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(bodyError, integrationId).run();
     return { enabled: true, status: "failed" as const, providerStatus: response.status, error: bodyError };
   }
+  // Persist the validated coverage result, not just HTTP success. Never store carrier response bodies.
+  if (provider === "rivigo" && operation === "serviceability") {
+    let envelope: Record<string, unknown> | null = null;
+    try { envelope = JSON.parse(responseBody); } catch { /* invalid response */ }
+    const failed = async (error: string) => {
+      if (persistIntegration) await env.DB.prepare("UPDATE integration_requests SET status = 'failed', error_code = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .bind(response.ok ? "RIVIGO_INVALID_COVERAGE" : "HTTP_" + response.status, error, integrationId).run();
+      return { enabled: true, status: "failed" as const, providerStatus: response.status, error };
+    };
+    if (!response.ok || !envelope || rivigoRejected(envelope) || !envelope.payload || typeof envelope.payload !== "object")
+      return failed("Rivigo rejected the request or returned an invalid response");
+    const body = envelope.payload as Record<string, unknown>;
+    const from = body.fromPincodeDTO && typeof body.fromPincodeDTO === "object" ? body.fromPincodeDTO as Record<string, unknown> : {};
+    const to = body.toPincodeDTO && typeof body.toPincodeDTO === "object" ? body.toPincodeDTO as Record<string, unknown> : {};
+    const mismatch = (dto: Record<string, unknown>, expected: unknown) =>
+      [dto.pincode, dto.pinCode].some(pin => pin !== undefined && (typeof pin !== "string" && typeof pin !== "number" || String(pin).trim() !== String(expected)));
+    if (rivigoRejected(body) || mismatch(from, payload.origin_pincode ?? payload.from_pincode) ||
+        mismatch(to, payload.destination_pincode ?? payload.to_pincode))
+      return failed("Rivigo returned invalid or mismatched coverage");
+    const flag = (v: unknown) => v === true || v === "true" || v === 1 ? true :
+      v === false || v === "false" || v === 0 ? false : null;
+    const pickup = flag(from.pickupServiceability);
+    const delivery = flag(to.deliveryServiceability);
+    if (pickup === null || delivery === null) return failed("Missing Rivigo pickup or delivery coverage");
+    const tat = typeof body.tat === "number" || typeof body.tat === "string" ? Number(body.tat) : null;
+    if (persistIntegration) await env.DB.prepare("UPDATE integration_requests SET status = 'succeeded', error_code = NULL, error_message = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(integrationId).run();
+    return { enabled: true, status: "accepted" as const, providerStatus: response.status, serviceable: pickup && delivery,
+      cod: flag(to.codDodAllowed) ?? undefined, to_pay: flag(to.toPayAllowed) ?? undefined,
+      tat_days: tat !== null && Number.isFinite(tat) && tat > 0 ? tat : null, origin_oda: providerOdaFlag(from), destination_oda: providerOdaFlag(to) };
+  }
   const providerFailureDetail = !response.ok ? responseBody.replace(/\s+/g, " ").trim().slice(0, 300) : null;
   if (persistIntegration) await env.DB.prepare("UPDATE integration_requests SET status = ?, error_code = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(response.ok ? "succeeded" : "failed", response.ok ? null : `HTTP_${response.status}`, response.ok ? null : `${lastError}${providerFailureDetail ? `: ${providerFailureDetail}` : ""}`.slice(0, 500), integrationId).run();
   let parsedProviderBody: unknown = null;
@@ -4434,27 +4470,8 @@ async function providerRequest(env: Env, provider: CourierProvider, operation: s
     const pickup = hasPickupFlag ? String(postal?.pickup ?? "").toUpperCase() === "Y" : null;
     return { enabled: true, status: "accepted" as const, providerStatus: response.status, serviceable: postal !== null && (prepaid === true || cod === true || pickup === true), prepaid, cod, pickup, oda: providerOdaFlag(postal), facility_city: String(postal?.city ?? postal?.district ?? "").trim() || undefined, facility_state: String(postal?.state ?? "").trim() || undefined };
   }
-  if (provider === "rivigo" && (!response.ok || !providerBodyRecord || providerBodyRecord.success === false ||
-      providerBodyRecord.error || providerBodyRecord.ok === false || /^(failed|failure|error|rejected)$/i.test(String(providerBodyRecord.status)))) {
-    return { enabled: true, status: "failed" as const, providerStatus: response.status, error: "Rivigo rejected the request or returned an invalid response" };
-  }
   if (provider === "rivigo" && operation === "tracking" && !normalizedTracking) {
     return { enabled: true, status: "failed" as const, error: "No usable Rivigo tracking event returned" };
-  }
-  if (response.ok && provider === "rivigo" && operation === "serviceability") {
-    const payloadBody = parsedProviderBody && typeof parsedProviderBody === "object" ? (parsedProviderBody as Record<string, unknown>).payload : null;
-    const body = payloadBody && typeof payloadBody === "object" ? payloadBody as Record<string, unknown> : {};
-    const from = body.fromPincodeDTO && typeof body.fromPincodeDTO === "object" ? body.fromPincodeDTO as Record<string, unknown> : {};
-    const to = body.toPincodeDTO && typeof body.toPincodeDTO === "object" ? body.toPincodeDTO as Record<string, unknown> : {};
-    const flag = (v: unknown) => v === true || v === "true" || v === 1 ? true :
-      v === false || v === "false" || v === 0 ? false : null;
-    const pickup = flag(from.pickupServiceability);
-    const delivery = flag(to.deliveryServiceability);
-    if (pickup === null || delivery === null) return { enabled: true, status: "failed" as const, error: "Missing Rivigo pickup or delivery coverage" };
-    const tat = Number(body.tat);
-    return { enabled: true, status: "accepted" as const, providerStatus: response.status, serviceable: pickup && delivery,
-      cod: flag(to.codDodAllowed) === true, to_pay: flag(to.toPayAllowed) === true,
-      tat_days: Number.isFinite(tat) && tat > 0 ? tat : null, origin_oda: providerOdaFlag(from), destination_oda: providerOdaFlag(to) };
   }
   if (response.ok && provider === "xpressbees" && operation === "serviceability") {
     const body = parsedProviderBody && typeof parsedProviderBody === "object" ? parsedProviderBody as Record<string, unknown> : {};
