@@ -934,6 +934,37 @@ const walletBalance = () => sql.prepare("SELECT SUM(CASE WHEN type = 'debit' THE
   assert.equal((await request("shipments",input)).status,409);
   assert.equal(getProviderShipmentCalls(),providerCalls+1);
 }
+
+{
+  // Existing invoice conflicts and simultaneous completions are protected
+  // under the same transaction, regardless of settlement mode.
+  for (const credit of [false,true]){
+    const reference="COLLISION-"+credit;
+    const client="invoice-collision-client-"+credit;
+    sql.prepare("INSERT INTO wallet_transactions(id,client_id,type,amount,status) VALUES (?,?,'credit',1000,'posted')").run("credit-"+credit,client);
+    const populate=(id,reference,owner=client)=>{
+      sql.prepare("INSERT INTO shipments(id,client_id,lr_number,provider_sync_status,provider) VALUES (?,?,?,'confirmed','delhivery')").run(id,owner,reference);
+      const json=JSON.stringify({total:125,billing_settlement_mode:credit?"credit":"wallet",lines:[{code:"freight",label:"Freight",amount:125}]});
+      sql.prepare("INSERT INTO pricing_shipment_snapshots(shipment_id,client_id,client_breakdown_json,original_client_breakdown_json) VALUES (?,?,?,?)").run(id,owner,json,json);
+    };
+    const one=reference+"-1", two=reference+"-2";
+    populate(one,reference);populate(two,reference.toLowerCase());
+    const race=await Promise.all([completeShipmentBilling({DB},client,one),completeShipmentBilling({DB},client,two)]);
+    assert.equal(race.filter(r=>r.ok).length,1);
+    const winner=race[0].ok?one:two, loser=winner===one?two:one;
+    assert.equal(sql.prepare("SELECT COUNT(*) n FROM billing_records WHERE client_id=?").get(client).n,1);
+    assert.equal(sql.prepare("SELECT COUNT(*) n FROM wallet_transactions WHERE client_id=? AND type='debit'").get(client).n,credit?0:1);
+    assert.match(sql.prepare("SELECT provider_last_error FROM shipments WHERE id=?").get(loser).provider_last_error,/Finance review needed/);
+    assert.equal((await completeShipmentBilling({DB},client,winner)).ok,true);
+    assert.equal((await completeShipmentBilling({DB},client,loser)).ok,false);
+    populate(reference+"-3",reference);
+    assert.equal((await completeShipmentBilling({DB},client,reference+"-3")).ok,false);
+    populate(reference+"-4","   ");
+    assert.equal((await completeShipmentBilling({DB},client,reference+"-4")).ok,false);
+    assert.equal(sql.prepare("SELECT COUNT(*) n FROM billing_records WHERE client_id=?").get(client).n,1);
+  }
+  console.log("Invoice collisions: single invoice, single wallet debit (or credit invoice only), explicit deferred review; blank reference rejected.");
+}
 console.log("Atomic wallet rollback and deferred booking recovery passed.");
 
 // Real route: status-only edits cannot reverse paid invoices or posted wallet entries.

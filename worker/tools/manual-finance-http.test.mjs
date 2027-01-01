@@ -102,3 +102,11 @@ for(const [path,table,status] of [["wallet","wallet_transactions","posted"],["bi
   else assert.equal((await patch(route,"paid","manual-paid")).status,409);
  });
 }
+
+test("manual shipment without provider ID stays explicitly pending, never takes a supplied final invoice number",async t=>{
+ const {post,sql}=await fixture(t);
+ sql.exec("ALTER TABLE shipments ADD COLUMN lr_number TEXT; ALTER TABLE shipments ADD COLUMN master_awb TEXT; CREATE TABLE pricing_shipment_snapshots(client_id TEXT,shipment_id TEXT); INSERT INTO shipments(id,client_id) VALUES('s','c1'),('t','c1')");
+ assert.equal((await post("billing",{shipment_id:"s",invoice_number:"FINAL-01"})).status,201);
+ assert.equal((await post("billing",{shipment_id:"t",invoice_number:"FINAL-02"},"second")).status,201);
+ assert.deepEqual(sql.prepare("SELECT invoice_number,status FROM billing_records ORDER BY shipment_id").all().map(x=>[x.invoice_number,x.status]),[["INV-PENDING-REFERENCE","pending"],["INV-PENDING-REFERENCE","pending"]]);
+});

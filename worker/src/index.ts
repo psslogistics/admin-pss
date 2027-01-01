@@ -885,18 +885,26 @@ async function completeShipmentBilling(env: Env, clientId: string, shipmentId: s
   try { amount = Number((JSON.parse(snapshot.client_breakdown_json) as { total?: number }).total ?? 0); } catch { amount = 0; }
   if (!Number.isFinite(amount) || amount <= 0) return markDeferred("The completed shipment has an invalid PSS amount");
   await markDeferred("Provider reference confirmed; awaiting safe billing completion");
+  const invoiceNumber = shipmentInvoiceNumber(invoiceReference);
+  if (invoiceNumber.toUpperCase() === "INV-PENDING-REFERENCE") return markDeferred("A valid provider invoice reference is required; Finance review needed");
+  const invoiceConflictReason = "Invoice reference already belongs to another record for this client; Finance review needed";
+  // The guard is repeated inside the transaction: a preflight alone cannot
+  // prevent two confirmed shipments racing to claim the same invoice number.
+  const invoiceGuard = "NOT EXISTS (SELECT 1 FROM billing_records WHERE client_id=? AND UPPER(TRIM(invoice_number))=UPPER(?) AND (shipment_id IS NULL OR shipment_id<>?))";
+  const conflict = async () => Boolean(await env.DB.prepare("SELECT id FROM billing_records WHERE client_id=? AND UPPER(TRIM(invoice_number))=UPPER(?) AND (shipment_id IS NULL OR shipment_id<>?) LIMIT 1").bind(clientId,invoiceNumber,shipmentId).first());
+  if (await conflict()) return markDeferred(invoiceConflictReason);
   const credit = isCreditSnapshot(snapshot);
   if (credit) {
     // An internal booking creates an outstanding invoice, never a posted debit.
     // Deterministic invoice id and transactional line items protect concurrent
     // booking responses / callbacks / deferred reconciliation from duplication.
     const billingId = `shipment-${shipmentId}`;
-    const invoiceNumber = shipmentInvoiceNumber(invoiceReference);
     try {
-      await env.DB.batch([
-        env.DB.prepare("INSERT INTO billing_records (id, client_id, shipment_id, invoice_number, amount, status, paid_at) VALUES (?, ?, ?, ?, ?, 'pending', NULL)").bind(billingId, clientId, shipmentId, invoiceNumber, amount),
+      const writes = await env.DB.batch([
+        env.DB.prepare("INSERT INTO billing_records (id, client_id, shipment_id, invoice_number, amount, status, paid_at) SELECT ?, ?, ?, ?, ?, 'pending', NULL WHERE " + invoiceGuard).bind(billingId, clientId, shipmentId, invoiceNumber, amount, clientId, invoiceNumber, shipmentId),
         ...billingLineItemStatements(env, billingId, shipmentId, clientId, snapshot.client_breakdown_json, "pending"),
       ]);
+      if (!Number(writes[0].meta?.changes ?? (writes[0] as { changes?: number }).changes ?? 0)) return markDeferred(invoiceConflictReason);
     } catch (caught) {
       const winner = await env.DB.prepare("SELECT id, status FROM billing_records WHERE shipment_id = ? AND client_id = ? LIMIT 1").bind(shipmentId, clientId).first<{ id: string; status: string }>();
       if (!winner) throw caught;
@@ -911,20 +919,19 @@ async function completeShipmentBilling(env: Env, clientId: string, shipmentId: s
   // Shipment-scoped identifiers make reconciliation idempotent even if the
   // provider-status poll and the scheduled reconciler observe the LR together.
   const billingId = `shipment-${shipmentId}`;
-  const invoiceNumber = shipmentInvoiceNumber(invoiceReference);
   try {
     await env.DB.batch([
       // Check the balance inside the same D1 batch as the inserts. The earlier
       // read gives a clear error, while this conditional insert prevents two
       // simultaneous bookings from both spending the same available balance.
-      env.DB.prepare("INSERT INTO billing_records (id, client_id, shipment_id, invoice_number, amount, status, paid_at) SELECT ?, ?, ?, ?, ?, 'paid', CURRENT_TIMESTAMP WHERE (SELECT COALESCE(SUM(CASE WHEN lower(COALESCE(type, '')) IN ('debit', 'charge', 'withdrawal') THEN -ABS(amount) ELSE ABS(amount) END), 0) FROM wallet_transactions WHERE client_id = ? AND status IN ('posted', 'approved')) >= ?").bind(billingId, clientId, shipmentId, invoiceNumber, amount, clientId, amount),
+      env.DB.prepare("INSERT INTO billing_records (id, client_id, shipment_id, invoice_number, amount, status, paid_at) SELECT ?, ?, ?, ?, ?, 'paid', CURRENT_TIMESTAMP WHERE (SELECT COALESCE(SUM(CASE WHEN lower(COALESCE(type, '')) IN ('debit', 'charge', 'withdrawal') THEN -ABS(amount) ELSE ABS(amount) END), 0) FROM wallet_transactions WHERE client_id = ? AND status IN ('posted', 'approved')) >= ? AND " + invoiceGuard).bind(billingId, clientId, shipmentId, invoiceNumber, amount, clientId, amount, clientId, invoiceNumber, shipmentId),
       env.DB.prepare("INSERT INTO wallet_transactions (id, client_id, type, amount, reference, status, balance_after) SELECT ?, ?, 'debit', ?, ?, 'posted', 0 WHERE EXISTS (SELECT 1 FROM billing_records WHERE id = ? AND client_id = ? AND status = 'paid')").bind(`wallet-${shipmentId}`, clientId, amount, `SHIPMENT-${shipmentId}`, billingId, clientId),
       walletShipmentLinkStatement(env, `wallet-${shipmentId}`, clientId, shipmentId),
       ...billingLineItemStatements(env, billingId, shipmentId, clientId, snapshot.client_breakdown_json),
       walletBalanceUpdate(env, clientId),
     ]);
     const completed = await env.DB.prepare("SELECT br.status AS billing_status, wt.status AS wallet_status FROM billing_records br LEFT JOIN wallet_transactions wt ON wt.id = ? AND wt.client_id = br.client_id WHERE br.id = ? AND br.client_id = ? LIMIT 1").bind(`wallet-${shipmentId}`, billingId, clientId).first<{ billing_status: string; wallet_status: string | null }>();
-    if (!completed) return markDeferred("The client wallet balance changed before the booking charge could be committed");
+    if (!completed) return markDeferred(await conflict() ? invoiceConflictReason : "The client wallet balance changed before the booking charge could be committed");
     if (completed.billing_status !== "paid" || completed.wallet_status !== "posted") return markDeferred("The booking invoice and wallet debit could not be committed together");
   } catch (caught) {
     // The synchronous booking response and the scheduled LR reconciler can
