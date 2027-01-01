@@ -9027,19 +9027,20 @@ const worker = {
         return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
       }
 
+      const ticketVisibility = relatedShipmentVisibilityClause(auth, "support_tickets") || "1=1";
       if (route === "/tickets/messages" && request.method === "GET") {
         if (!hasScope(auth, "tickets.read")) return error("FORBIDDEN", "Ticket read permission required", 403, id, headers);
         const rows = auth.system
           ? await env.DB.prepare("SELECT m.id, m.ticket_id, m.author_user_id, m.body AS message, m.created_at FROM support_messages m JOIN support_tickets t ON t.id = m.ticket_id ORDER BY m.created_at ASC LIMIT 1000").all()
           : auth.clientIds.size
-            ? await env.DB.prepare(`SELECT m.id, m.ticket_id, m.author_user_id, m.body AS message, m.created_at FROM support_messages m JOIN support_tickets t ON t.id = m.ticket_id WHERE t.client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) ORDER BY m.created_at ASC LIMIT 1000`).bind(...auth.clientIds).all()
+            ? await env.DB.prepare(`SELECT m.id, m.ticket_id, m.author_user_id, m.body AS message, m.created_at FROM support_messages m JOIN support_tickets t ON t.id = m.ticket_id WHERE ${relatedShipmentVisibilityClause(auth, "support_tickets", "t") || "1=1"} AND t.client_id IN (${[...auth.clientIds].map(() => "?").join(",")}) ORDER BY m.created_at ASC LIMIT 1000`).bind(...auth.clientIds).all()
             : { results: [] };
         return json({ ok: true, data: rows.results }, 200, headers);
       }
       const ticketMessages = route.match(/^\/tickets\/([^/]+)\/messages$/);
       if (ticketMessages && request.method === "GET") {
         if (!hasScope(auth, "tickets.read")) return error("FORBIDDEN", "Ticket read permission required", 403, id, headers);
-        const ticket = await env.DB.prepare("SELECT client_id FROM support_tickets WHERE id = ? LIMIT 1").bind(ticketMessages[1]).first<{ client_id: string }>();
+        const ticket = await env.DB.prepare(`SELECT client_id FROM support_tickets WHERE id = ? AND ${ticketVisibility} LIMIT 1`).bind(ticketMessages[1]).first<{ client_id: string }>();
         if (!ticket || !canAccessClient(auth, ticket.client_id)) return error("NOT_FOUND", "Ticket not found", 404, id, headers);
         // Preserve the legacy ascending, 500-row response. The paginated
         // workspace opts in to newest-first reads so a long thread never hides
@@ -9061,9 +9062,9 @@ const worker = {
       }
       if (ticketMessages && ticketMessages[1] && request.method === "POST") {
         if (!canPerformTicketAction(auth, "reply")) return error("FORBIDDEN", "Ticket reply permission required", 403, id, headers);
-        const ticket = await env.DB.prepare("SELECT client_id FROM support_tickets WHERE id = ? LIMIT 1").bind(ticketMessages[1]).first<{ client_id: string }>();
+        const ticket = await env.DB.prepare(`SELECT client_id FROM support_tickets WHERE id = ? AND ${ticketVisibility} LIMIT 1`).bind(ticketMessages[1]).first<{ client_id: string }>();
         if (!ticket || !canAccessClient(auth, ticket.client_id)) return error("NOT_FOUND", "Ticket not found", 404, id, headers);
-        const payload = await bodyJson(request); const requestHash = await payloadFingerprint(payload); if (typeof payload.message !== "string" || !payload.message.trim()) return error("VALIDATION_ERROR", "Message is required", 400, id, headers);
+        const payload = await bodyJson(request); const requestHash = await payloadFingerprint(payload); if (typeof payload.message !== "string" || !payload.message.trim() || payload.message.trim().length > 10000) return error("VALIDATION_ERROR", "Message must be 1–10000 characters", 400, id, headers);
         const idempotencyKey = request.headers.get("Idempotency-Key"); if (!idempotencyKey || idempotencyKey.length > 128) return error("IDEMPOTENCY_KEY_REQUIRED", "A valid Idempotency-Key is required", 400, id, headers);
         const endpoint = `POST /v1/tickets/${ticketMessages[1]}/messages`; const existing = await idempotentResponse(env, idempotencyKey, ticket.client_id, endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
         const messageId = crypto.randomUUID();
@@ -9084,7 +9085,7 @@ const worker = {
             clientWebReply
               ? env.DB.prepare(`INSERT INTO support_messages (id, ticket_id, author_user_id, body) SELECT ?, ?, ?, ? WHERE ${openClientTicket}`).bind(messageId, ticketMessages[1], auth.userId ?? `api:${ticket.client_id}`, payload.message.trim(), ticketMessages[1], ticket.client_id)
               : env.DB.prepare("INSERT INTO support_messages (id, ticket_id, author_user_id, body) VALUES (?, ?, ?, ?)").bind(messageId, ticketMessages[1], auth.userId ?? `api:${ticket.client_id}`, payload.message.trim()),
-            env.DB.prepare(`UPDATE support_tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?${clientWebReply ? " AND lower(COALESCE(status, '')) NOT IN ('resolved', 'closed')" : ""}`).bind(ticketMessages[1]),
+            env.DB.prepare(`UPDATE support_tickets SET updated_at = CURRENT_TIMESTAMP, status = CASE WHEN ? = 1 AND lower(status) = 'waiting_for_client' THEN 'in_progress' ELSE status END WHERE id = ?${clientWebReply ? " AND lower(COALESCE(status, '')) NOT IN ('resolved', 'closed')" : ""}`).bind(clientWebReply || auth.kind === "api" ? 1 : 0, ticketMessages[1]),
           ]);
           if (clientWebReply && (results[1]?.meta?.changes ?? 0) !== 1) {
             // A concurrent successful replay can have committed immediately
@@ -9111,7 +9112,11 @@ const worker = {
         if (typeof payload.title !== "string" || !payload.title.trim() || payload.title.trim().length > 240 || typeof payload.description !== "string" || !payload.description.trim() || payload.description.trim().length > 10000) return error("VALIDATION_ERROR", "Ticket subject (1–240 characters) and initial message (1–10000 characters) are required", 400, id, headers);
         const priority = String(payload.priority ?? "normal").trim().toLowerCase();
         if (!["normal", "high", "urgent"].includes(priority)) return error("VALIDATION_ERROR", "Ticket priority must be normal, high, or urgent", 400, id, headers);
-        if (payload.shipment_id !== undefined && !(await shipmentBelongsToClient(env, payload.shipment_id, clientId))) return error("NOT_FOUND", "Shipment not found", 404, id, headers);
+        const shipmentId = typeof payload.shipment_id === "string" ? payload.shipment_id.trim() : null;
+        if (payload.shipment_id != null) {
+          const visible = relatedShipmentVisibilityClause(auth, "shipments") || "1=1";
+          if (!shipmentId || !(await env.DB.prepare(`SELECT id FROM shipments WHERE id = ? AND client_id = ? AND ${visible} LIMIT 1`).bind(shipmentId, clientId).first())) return error("NOT_FOUND", "Shipment not found", 404, id, headers);
+        }
         const key = request.headers.get("Idempotency-Key"); if (!key || key.length > 128) return error("IDEMPOTENCY_KEY_REQUIRED", "A valid Idempotency-Key is required", 400, id, headers);
         const existing = await idempotentResponse(env, key, clientId, "POST /v1/tickets", requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
         const ticketId = crypto.randomUUID();
@@ -9123,7 +9128,7 @@ const worker = {
             // Remove only this expired key and claim the response before mutating.
             env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(key,clientId,endpoint),
             env.DB.prepare("INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))").bind(key, clientId, endpoint, requestHash, 201, serialized),
-            env.DB.prepare("INSERT INTO support_tickets (id, client_id, shipment_id, title, description, priority, status, sla_due_at, escalation_state, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, 'open', datetime(CURRENT_TIMESTAMP, CASE ? WHEN 'urgent' THEN '+4 hours' WHEN 'high' THEN '+8 hours' ELSE '+24 hours' END), 'normal', ?)").bind(ticketId, clientId, typeof payload.shipment_id === "string" ? payload.shipment_id : null, payload.title.trim(), payload.description.trim(), priority, priority, auth.userId ?? `api:${clientId}`),
+            env.DB.prepare("INSERT INTO support_tickets (id, client_id, shipment_id, title, description, priority, status, sla_due_at, escalation_state, created_by_user_id) VALUES (?, ?, ?, ?, ?, ?, 'open', datetime(CURRENT_TIMESTAMP, CASE ? WHEN 'urgent' THEN '+4 hours' WHEN 'high' THEN '+8 hours' ELSE '+24 hours' END), 'normal', ?)").bind(ticketId, clientId, shipmentId, payload.title.trim(), payload.description.trim(), priority, priority, auth.userId ?? `api:${clientId}`),
             env.DB.prepare("INSERT INTO support_messages (id, ticket_id, author_user_id, body) VALUES (?, ?, ?, ?)").bind(initialMessageId, ticketId, auth.userId ?? `api:${clientId}`, payload.description.trim()),
           ]);
         } catch (cause) {
@@ -9372,14 +9377,70 @@ const worker = {
         if (entityUpdate[1] === "returns" && !hasAnyScope(auth, ["returns.manage", "cases.manage"]) && !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Returns management permission required", 403, id, headers);
         const payload = await bodyJson(request);
         if (entityUpdate[1] === "tickets") {
-          const status = typeof payload.status === "string" ? payload.status.trim().toLowerCase() : undefined;
-          if (status && !["open", "in_progress", "waiting_for_client", "resolved", "closed", "escalated"].includes(status)) return error("VALIDATION_ERROR", "Unsupported ticket status", 400, id, headers);
+          const requestHash = await payloadFingerprint(payload);
+          const status = typeof payload.status === "string" ? payload.status.trim().toLowerCase() : "";
+          if (payload.status !== undefined && !["open", "in_progress", "waiting_for_client", "resolved", "closed", "escalated"].includes(status)) return error("VALIDATION_ERROR", "Unsupported ticket status", 400, id, headers);
+          const priority = typeof payload.priority === "string" ? payload.priority.trim().toLowerCase() : "";
+          if (payload.priority !== undefined && !["normal", "high", "urgent"].includes(priority)) return error("VALIDATION_ERROR", "Unsupported ticket priority", 400, id, headers);
           const isAdmin = hasRole(auth, ["admin", "super_admin"]);
           const requiredPermission = ticketUpdatePermissions(payload).find((permission) => !isAdmin && (permission === "admin" || !hasScope(auth, permission)));
           if (requiredPermission) {
             const messages = { "tickets.reassign": "Ticket reassignment permission required", "tickets.reply": "Ticket reply permission required", "tickets.close": "Ticket resolution permission required", "tickets.escalate": "Ticket escalation permission required", admin: "Only administrators may change ticket priority" };
             return error("FORBIDDEN", messages[requiredPermission], 403, id, headers);
           }
+          const key = request.headers.get("Idempotency-Key");
+          if (!key || key.length > 128) return error("IDEMPOTENCY_KEY_REQUIRED", "A valid Idempotency-Key is required", 400, id, headers);
+          const ticketId = entityUpdate[2];
+          const endpoint = `PATCH /v1/tickets/${ticketId}`;
+          const replay = async () => {
+            const previous = await idempotentResponse(env, key, current.client_id, endpoint, requestHash);
+            return previous && new Response(previous.response_body, { status: previous.response_status, headers: { ...headers, "content-type": "application/json" } });
+          };
+          const existing = await replay();
+          if (existing) return existing;
+          const changes: Record<string, string | null> = {};
+          if (payload.assigned_to_user_id !== undefined) {
+            const value = payload.assigned_to_user_id;
+            if (value !== null && typeof value !== "string") return error("VALIDATION_ERROR", "Invalid assignee", 400, id, headers);
+            const assignee = typeof value === "string" ? value.trim() || null : null;
+            if (!(await employeeCanBeAssigned(env, auth, assignee, current.client_id))) return error("FORBIDDEN", "Assigned employee is inactive, classified as a test identity, or outside the client scope", 403, id, headers);
+            changes.assigned_to_user_id = assignee;
+          }
+          // Priority changes use the original creation time, never a new SLA window.
+          const before = await env.DB.prepare("SELECT status, priority, assigned_to_user_id, escalation_state, sla_due_at, datetime(created_at, CASE ? WHEN 'urgent' THEN '+4 hours' WHEN 'high' THEN '+8 hours' ELSE '+24 hours' END) AS new_due FROM support_tickets WHERE id = ? AND client_id = ?").bind(priority, ticketId, current.client_id).first<Record<string, string | null>>();
+          if (!before) return error("NOT_FOUND", "Ticket not found", 404, id, headers);
+          if (payload.claim_unassigned === true && (!auth.userId || changes.assigned_to_user_id !== auth.userId || before.assigned_to_user_id?.trim() || before.status === "resolved" || before.status === "closed")) return error("TICKET_CHANGED", "Ticket is no longer available to claim. Refresh before retrying.", 409, id, headers);
+          if (priority && priority !== before.priority) {
+            changes.priority = priority;
+            changes.sla_due_at = before.new_due;
+            if (before.escalation_state === "overdue") changes.escalation_state = "normal";
+          } else if (priority) changes.priority = priority;
+          if (status) {
+            changes.status = status;
+            if (status === "escalated") changes.escalation_state = "escalated";
+            else if (["resolved", "closed"].includes(status)) changes.escalation_state = "normal";
+          }
+          const fields = Object.keys(changes);
+          if (!fields.length) return error("VALIDATION_ERROR", "A supported update is required", 400, id, headers);
+          const serialized = JSON.stringify({ ok: true, data: { id: ticketId, ...changes }, request_id: id });
+          // Couple the write to the key in one transaction. Never replay an old
+          // reassignment over newer work or acknowledge a stale concurrent edit.
+          const guard = "id = ? AND client_id = ? AND status IS ? AND priority IS ? AND assigned_to_user_id IS ? AND escalation_state IS ? AND sla_due_at IS ?";
+          const match = [ticketId, current.client_id, before.status, before.priority, before.assigned_to_user_id, before.escalation_state, before.sla_due_at];
+          try {
+            const result = await env.DB.batch([
+              env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(key, current.client_id, endpoint),
+              env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key, client_id, endpoint, request_hash, response_status, response_body, expires_at) SELECT ?, ?, ?, ?, 200, ?, datetime('now', '+24 hours') WHERE EXISTS (SELECT 1 FROM support_tickets WHERE ${guard})`).bind(key, current.client_id, endpoint, requestHash, serialized, ...match),
+              env.DB.prepare(`UPDATE support_tickets SET ${fields.map(field => field + " = ?").join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE ${guard}`).bind(...Object.values(changes), ...match),
+            ]);
+            if (result[1]?.meta?.changes !== 1) return (await replay()) || error("TICKET_CHANGED", "Ticket changed. Refresh before retrying.", 409, id, headers);
+          } catch (cause) {
+            const raced = await replay();
+            if (raced) return raced;
+            throw cause;
+          }
+          await audit(env, ctx, auth, id, "tickets.updated", "tickets", ticketId, { client_id: current.client_id, fields, ...activitySnapshotPair(before, fields.map(field => ({ field, value: changes[field] }))) });
+          return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
         }
         const financeStatuses: Record<string, string[]> = { billing: ["pending", "approved", "paid", "void", "cancelled"], wallet: ["pending", "approved", "posted", "rejected", "void"] };
         const requestedStatus = payload.status === undefined ? undefined : String(payload.status);
@@ -9392,7 +9453,7 @@ const worker = {
         const requestedCaseStatus = typeof payload.status === "string" ? payload.status.trim().toLowerCase() : undefined;
         if (caseEntity && payload.assigned_to_user_id !== undefined && !hasAnyScope(auth, ["exceptions.assign", "cases.manage"]) && !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Exception assignment permission required", 403, id, headers);
         if (caseEntity && ["resolved", "closed"].includes(requestedCaseStatus ?? "") && !hasAnyScope(auth, ["exceptions.resolve", "cases.manage"]) && !hasRole(auth, ["admin", "super_admin"])) return error("FORBIDDEN", "Exception resolution permission required", 403, id, headers);
-        const requestHash = await payloadFingerprint(payload); const allowedFields = entityUpdate[1] === "warehouses" ? ["name", "address", "city", "state", "pincode", "contact", "contact_name", "is_test"] : entityUpdate[1] === "addresses" ? ["label", "address_kind", "contact_name", "phone", "address", "city", "state", "country", "pincode", "is_test"] : entityUpdate[1] === "weight-reconciliation" ? ["status", "measured_weight_kg", "billable_weight_kg"] : (entityUpdate[1] === "wallet" || entityUpdate[1] === "billing") ? ["status"] : entityUpdate[1] === "cod-remittances" ? ["status", "settled_at"] : entityUpdate[1] === "ndr" ? ["status", "assigned_to_user_id", "deadline", "notes", "attempt"] : entityUpdate[1] === "exceptions" ? ["status", "assigned_to_user_id", "severity", "details"] : entityUpdate[1] === "returns" ? ["status", "provider_reference"] : ["status", "assigned_to_user_id", "priority"]; if ((entityUpdate[1] === "ndr" || entityUpdate[1] === "exceptions" || entityUpdate[1] === "tickets") && payload.assigned_to_user_id !== undefined && !(await employeeCanBeAssigned(env, auth, payload.assigned_to_user_id, current.client_id))) return error("FORBIDDEN", "Assigned employee is inactive, classified as a test identity, or outside the client scope", 403, id, headers); let updates = allowedFields.filter((field) => typeof payload[field] === "string" || typeof payload[field] === "number" || (field === "is_test" && isTestFlag(payload[field]))).map((field) => ({ field, value: field === "address_kind" && payload[field] !== "consignee" ? "consignor" : field === "is_test" ? testFlagNumber(payload[field]) : payload[field] })); if (entityUpdate[1] === "tickets" && payload.status === "escalated") updates = [...updates, { field: "escalation_state", value: "escalated" }];
+        const requestHash = await payloadFingerprint(payload); const allowedFields = entityUpdate[1] === "warehouses" ? ["name", "address", "city", "state", "pincode", "contact", "contact_name", "is_test"] : entityUpdate[1] === "addresses" ? ["label", "address_kind", "contact_name", "phone", "address", "city", "state", "country", "pincode", "is_test"] : entityUpdate[1] === "weight-reconciliation" ? ["status", "measured_weight_kg", "billable_weight_kg"] : (entityUpdate[1] === "wallet" || entityUpdate[1] === "billing") ? ["status"] : entityUpdate[1] === "cod-remittances" ? ["status", "settled_at"] : entityUpdate[1] === "ndr" ? ["status", "assigned_to_user_id", "deadline", "notes", "attempt"] : entityUpdate[1] === "exceptions" ? ["status", "assigned_to_user_id", "severity", "details"] : entityUpdate[1] === "returns" ? ["status", "provider_reference"] : ["status", "assigned_to_user_id", "priority"]; if ((entityUpdate[1] === "ndr" || entityUpdate[1] === "exceptions") && payload.assigned_to_user_id !== undefined && !(await employeeCanBeAssigned(env, auth, payload.assigned_to_user_id, current.client_id))) return error("FORBIDDEN", "Assigned employee is inactive, classified as a test identity, or outside the client scope", 403, id, headers); let updates = allowedFields.filter((field) => typeof payload[field] === "string" || typeof payload[field] === "number" || (field === "is_test" && isTestFlag(payload[field]))).map((field) => ({ field, value: field === "address_kind" && payload[field] !== "consignee" ? "consignor" : field === "is_test" ? testFlagNumber(payload[field]) : payload[field] }));
         if (!updates.length) return error("VALIDATION_ERROR", "A supported update is required", 400, id, headers);
         const safeAuditFields = updates.map((update) => update.field).filter((field) => ["status", "escalation_state", "priority", "assigned_to_user_id", "deadline", "attempt", "severity", "settled_at", "measured_weight_kg", "billable_weight_kg"].includes(field));
         const auditBefore = safeAuditFields.length ? await env.DB.prepare(`SELECT ${safeAuditFields.join(", ")} FROM ${table} WHERE id = ? LIMIT 1`).bind(entityUpdate[2]).first<Record<string, unknown>>() : {};
