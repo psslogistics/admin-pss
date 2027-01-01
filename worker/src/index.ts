@@ -8873,25 +8873,57 @@ const worker = {
         const payload = await bodyJson(request); const requestHash = await payloadFingerprint(payload); const clientId = requireClient(auth, payload.client_id);
         if (!clientId || !canAccessClient(auth, clientId)) return error("FORBIDDEN", "Client scope is not allowed", 403, id, headers);
         if (payload.shipment_id !== undefined && !(await shipmentBelongsToClient(env, payload.shipment_id, clientId))) return error("NOT_FOUND", "Shipment not found", 404, id, headers);
-        const amount = Number(payload.amount); if (!Number.isFinite(amount) || amount <= 0) return error("VALIDATION_ERROR", "A positive amount is required", 400, id, headers);
+        const raw = typeof payload.amount === "number" || typeof payload.amount === "string" ? String(payload.amount).trim() : "";
+        const amount = Number(raw);
+        if (!/^\d+(?:\.\d{1,2})?$/.test(raw) || amount <= 0 || !Number.isSafeInteger(Math.round(amount*100))) return error("VALIDATION_ERROR","A positive amount with at most two decimal places is required",400,id,headers);
         if (route === "/wallet" && !["credit", "debit"].includes(String(payload.type ?? "").trim().toLowerCase())) return error("VALIDATION_ERROR", "Wallet type must be credit or debit", 400, id, headers);
-        const key = request.headers.get("Idempotency-Key"); if (!key) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
+        const key = request.headers.get("Idempotency-Key"); if (!key?.trim() || key.length > 128) return error("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required", 400, id, headers);
         const endpoint = `POST /v1${route}`; const existing = await idempotentResponse(env, key, clientId, endpoint, requestHash); if (existing) return new Response(existing.response_body, { status: existing.response_status, headers: { ...headers, "content-type": "application/json" } });
         const recordId = crypto.randomUUID();
+        const writes: D1PreparedStatement[] = [];
+        let invoiceNumber: string | undefined;
+        const manualShipmentId = typeof payload.shipment_id === "string" ? payload.shipment_id.trim() : null;
         if (route === "/billing") {
-          const manualShipmentId = typeof payload.shipment_id === "string" ? payload.shipment_id : null;
           const manualShipment = manualShipmentId ? await env.DB.prepare("SELECT lr_number, master_awb, tracking_number FROM shipments WHERE id = ? AND client_id = ? LIMIT 1").bind(manualShipmentId, clientId).first<{ lr_number: string | null; master_awb: string | null; tracking_number: string | null }>() : null;
           const manualInvoiceReference = manualShipment?.lr_number || manualShipment?.master_awb || manualShipment?.tracking_number;
-          const invoiceNumber = manualInvoiceReference ? shipmentInvoiceNumber(manualInvoiceReference) : "INV-PENDING-REFERENCE";
-          await env.DB.prepare("INSERT INTO billing_records (id, client_id, shipment_id, invoice_number, amount, status, due_date) VALUES (?, ?, ?, ?, ?, 'pending', ?)").bind(recordId, clientId, manualShipmentId, invoiceNumber, amount, typeof payload.due_date === "string" ? payload.due_date : null).run();
+          const supplied = typeof payload.invoice_number === "string" ? payload.invoice_number.trim().toUpperCase() : "";
+          if (!manualShipmentId && payload.invoice_number !== undefined && (!/^[A-Z0-9][A-Z0-9/-]{0,49}$/.test(supplied) || supplied === "INV-PENDING-REFERENCE")) return error("VALIDATION_ERROR","Invalid invoice number",400,id,headers);
+          const due = payload.due_date ?? null;
+          if (due !== null && (typeof due !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(due) || !Number.isFinite(Date.parse(due)) || new Date(due).toISOString().slice(0,10) !== due)) return error("VALIDATION_ERROR","Invalid invoice due date",400,id,headers);
+          invoiceNumber = manualInvoiceReference ? shipmentInvoiceNumber(manualInvoiceReference) : (!manualShipmentId && supplied) || "INV-PENDING-REFERENCE";
+          // Never let manual billing displace automatic shipment settlement.
+          const guard = manualShipmentId ? "AND NOT EXISTS (SELECT 1 FROM billing_records WHERE client_id=? AND shipment_id=?) AND NOT EXISTS (SELECT 1 FROM pricing_shipment_snapshots WHERE client_id=? AND shipment_id=?)" : "";
+          writes.push(env.DB.prepare(`INSERT INTO billing_records (id, client_id, shipment_id, invoice_number, amount, status, due_date)
+            SELECT ?, ?, ?, ?, ?, 'pending', ?
+            WHERE (? = 'INV-PENDING-REFERENCE' OR NOT EXISTS (SELECT 1 FROM billing_records WHERE client_id=? AND UPPER(TRIM(invoice_number))=?))
+            ${guard}`).bind(recordId,clientId,manualShipmentId,invoiceNumber,amount,due,invoiceNumber,clientId,invoiceNumber.toUpperCase(),
+              ...(manualShipmentId ? [clientId,manualShipmentId,clientId,manualShipmentId] : [])));
         } else {
-          const manualShipmentId = typeof payload.shipment_id === "string" ? payload.shipment_id : null;
           const walletInsert = env.DB.prepare("INSERT INTO wallet_transactions (id, client_id, type, amount, reference, status, balance_after) VALUES (?, ?, ?, ?, ?, 'pending', 0)").bind(recordId, clientId, String(payload.type).trim().toLowerCase(), amount, typeof payload.reference === "string" ? payload.reference : `ADJ-${recordId.slice(0, 8).toUpperCase()}`);
-          await env.DB.batch([walletInsert, ...(manualShipmentId ? [walletShipmentLinkStatement(env, recordId, clientId, manualShipmentId)] : [])]);
-          await recalculateWalletBalances(env, clientId);
+          writes.push(walletInsert, ...(manualShipmentId ? [walletShipmentLinkStatement(env, recordId, clientId, manualShipmentId)] : []), walletBalanceUpdate(env,clientId));
+        }
+        const serialized = JSON.stringify({ok:true,data:{id:recordId,client_id:clientId,amount,status:"pending",invoice_number:invoiceNumber},request_id:id});
+        // A losing retry rolls back the entire batch, then replays the winner.
+        const table = route === "/billing" ? "billing_records" : "wallet_transactions";
+        const replay = async () => {
+          const prior = await idempotentResponse(env,key,clientId,endpoint,requestHash);
+          return prior && new Response(prior.response_body,{status:prior.response_status,headers:{...headers,"content-type":"application/json"}});
+        };
+        try {
+          const result = await env.DB.batch([
+            env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(key,clientId,endpoint),
+            ...writes,
+            env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at)
+              SELECT ?,?,?,?,201,?,datetime('now','+24 hours') WHERE EXISTS (SELECT 1 FROM ${table} WHERE id=? AND client_id=?)`)
+              .bind(key,clientId,endpoint,requestHash,serialized,recordId,clientId),
+          ]);
+          if (!result[1].meta.changes) return (await replay()) || error("INVOICE_CONFLICT","Invoice number already in use or shipment already managed by billing",409,id,headers);
+        } catch (cause) {
+          const prior = await replay();
+          if (prior) return prior;
+          throw cause;
         }
         await audit(env, ctx, auth, id, `${route.slice(1)}.created`, route.slice(1), recordId, { client_id: clientId, amount });
-        const serialized = JSON.stringify({ ok: true, data: { id: recordId, client_id: clientId, amount, status: "pending" }, request_id: id }); await saveIdempotent(env, key, clientId, endpoint, 201, serialized, requestHash);
         return new Response(serialized, { status: 201, headers: { ...headers, "content-type": "application/json" } });
       }
       if ((route === "/warehouses" || route === "/addresses") && request.method === "POST") {
