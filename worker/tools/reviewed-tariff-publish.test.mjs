@@ -69,6 +69,13 @@ test("reviewed tariff is previewed without writes, then activated exactly once",
   const fmBase = {...base, overrides:base.overrides.map(rule=>rule.code==="fm" ? fm : rule), preview_only:true};
   assert.equal((await send(fmBase,"fm-no-warehouse")).status,400);
   assert.equal((await send({...fmBase,coloader_warehouse_ids:["other-pickup"]},"fm-wrong-tenant")).status,400);
+  const everyLocation = {...fmBase,overrides:fmBase.overrides.map(rule=>rule.code==="fm"?{...rule,condition:"all_coloader_pickups"}:rule)};
+  const allPreview = await send(everyLocation,"all-fm");
+  assert.equal(allPreview.status,200,JSON.stringify(allPreview.body));
+  for (const [i,amt] of [[0,50],[1,200],[2,200]]) assert.deepEqual(allPreview.body.data.cases[i].after.lines.filter(x=>x.code==="fm").map(x=>x.amount),[amt]);
+  assert.equal((await send({...everyLocation,preview_only:false},"no-all-review")).status,409);
+  assert.equal((await send({...everyLocation,coloader_warehouse_ids:["co-pickup"]},"all-mixed")).status,400);
+  assert.equal((await send({...everyLocation,overrides:everyLocation.overrides.map(r=>r.code==="fm"?{...r,basis:"freight"}:r)},"all-invalid")).status,400);
   const fmPreview=await send({...fmBase,coloader_warehouse_ids:["co-pickup"]},"fm-preview");
   assert.equal(fmPreview.status,200,JSON.stringify(fmPreview.body));
   assert.equal(fmPreview.body.data.cases[0].after.lines.some(line=>line.code==="fm"),false);

@@ -14,7 +14,7 @@ export type ChargeRule = {
   enabled?: boolean;
   marker?: "*";
   displayOrder?: number;
-  condition?: "oda_or_opa" | "oda_pickup_only" | "oda_destination_only" | "rto" | "cod_or_to_pay" | "cod_only" | "to_pay_only" | "delivery_delhi" | "appointment_delivery" | "csd_army_mall" | "csd_army_only" | "mall_only" | "coloader_pickup";
+  condition?: "oda_or_opa" | "oda_pickup_only" | "oda_destination_only" | "rto" | "cod_or_to_pay" | "cod_only" | "to_pay_only" | "delivery_delhi" | "appointment_delivery" | "csd_army_mall" | "csd_army_only" | "mall_only" | "coloader_pickup" | "all_coloader_pickups";
 };
 
 export type PricingInput = {
@@ -277,6 +277,7 @@ export function calculatePssRate(input: PricingInput): PricingResult {
     && (rule.condition !== "csd_army_mall" || (!hasSplitService && (input.csdArmyMall || splitService !== null)))
     && (rule.condition !== "csd_army_only" || splitService === "csd_army_only")
     && (rule.condition !== "mall_only" || splitService === "mall_only")
+    && (rule.condition !== "all_coloader_pickups" || (rule.code === "fm" && !input.rto))
     && (rule.condition !== "coloader_pickup" || (input.coloaderPickup === true && !input.rto))
     && (rule.condition !== "delivery_delhi" || ["DELHI", "NEW DELHI", "NCT OF DELHI"].includes(String(input.destinationState ?? "").trim().toUpperCase()))
     && (rule.kind !== "minimum" || chargeableWeightKg <= (input.minimumWeightKg ?? 20));
