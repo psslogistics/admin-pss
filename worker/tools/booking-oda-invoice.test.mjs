@@ -439,6 +439,13 @@ for (const warehouse_id of [undefined,"normal-pickup","foreign-pickup"]) {
   assert.equal(normal.status,200,JSON.stringify(normal.body));
   assert.equal(normal.body.data.lines.some(l=>l.code==="fm"),false);
 }
+sql.exec("UPDATE pricing_charge_rules SET condition='all_coloader_pickups' WHERE version_id='mock' AND code='manual_client_charge:04:fm'");
+for(const warehouse_id of [undefined,"normal-pickup","verified-coloader"]){
+  const all=await request("pricing/quotes",{...coloaderInput,warehouse_id,coloader_pickup:false});
+  assert.equal(all.status,200,JSON.stringify(all.body));
+  assert.deepEqual(all.body.data.lines.filter(l=>l.code==="fm").map(l=>l.amount),[50]);
+}
+sql.exec("UPDATE pricing_charge_rules SET condition='coloader_pickup' WHERE version_id='mock' AND code='manual_client_charge:04:fm'");
 const coloaderBooking = {...payload, provider_account_id:"fixture-account", risk_type:"carrier", total_weight_kg:20, dimensions:[],
   provider:"delhivery", pieces:1, description:"Synthetic coloader pickup",origin:"Mock origin",destination:"Mock destination",
   destination_address:manualDestination, order_id:"fixture-coloader", invoice_reference:"fixture-coloader", warehouse_id:"verified-coloader",

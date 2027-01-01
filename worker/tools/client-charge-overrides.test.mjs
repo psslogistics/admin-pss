@@ -106,3 +106,14 @@ test("COD-only Delivery X rule leaves legacy COD / To-pay behavior intact", () =
   assert.equal(amounts("cod_only", "prepaid").cod_fee, undefined);
   assert.equal(amounts("cod_or_to_pay", "to_pay").cod_fee, 100);
 });
+
+test("Every forward pickup gets the scoped first mile once, no RTO or foreign rate leak",()=>{
+  const account="SYNTHETIC 6";
+  const fm={code:courierChargePrefix(account)+"fm",kind:"per_kg",value:1,minimum:50,label:"FM",condition:"all_coloader_pickups",basis:"chargeable_weight",enabled:true};
+  const rules=resolveClientChargeOverrides([...base,{code:"fm",label:"old",kind:"fixed",value:0}],[fm],{...settings,account}).rules;
+  for(const rto of [false,true])for(const coloaderPickup of [false,true])for(const kg of [20,50,150]){
+    const out=calculatePssRate({...rate,account,actualWeightKg:kg,chargeRules:rules,rto,coloaderPickup});
+    assert.deepEqual(out.lines.filter(l=>l.code==="fm").map(l=>l.amount),rto?[]:[Math.max(kg,50)]);
+  }
+  assert.equal(resolveClientChargeOverrides(base,[fm],{...settings,account:"OTHER"}).rules.some(r=>r.code==="fm"),false);
+});

@@ -24,8 +24,9 @@ export function validateClientChargeOverrides(input: unknown): RuleRow[] | null 
     if (typeof row.label !== "string" || !row.label.trim() || row.label.length > 100 || !kinds.has(String(row.calculation_type)) || !bases.has(String(row.basis)) || !validAmount(row.value)) return null;
     if ((row.minimum != null && !validAmount(row.minimum)) || (row.maximum != null && !validAmount(row.maximum)) || (validAmount(row.minimum) && validAmount(row.maximum) && row.minimum > row.maximum)) return null;
     if (row.enabled !== true && row.enabled !== false) return null;
-    if (row.condition != null && !["oda_or_opa", "oda_pickup_only", "oda_destination_only", "rto", "cod_or_to_pay", "cod_only", "to_pay_only", "delivery_delhi", "appointment_delivery", "csd_army_mall", "csd_army_only", "mall_only", "coloader_pickup"].includes(String(row.condition))) return null;
+    if (row.condition != null && !["oda_or_opa", "oda_pickup_only", "oda_destination_only", "rto", "cod_or_to_pay", "cod_only", "to_pay_only", "delivery_delhi", "appointment_delivery", "csd_army_mall", "csd_army_only", "mall_only", "coloader_pickup", "all_coloader_pickups"].includes(String(row.condition))) return null;
     if (row.condition === "csd_army_only" && row.code !== "csd_army_delivery" || row.condition === "mall_only" && row.code !== "mall_delivery") return null;
+    if (row.condition === "all_coloader_pickups" && (row.code !== "fm" || row.calculation_type !== "per_kg" || row.basis !== "chargeable_weight")) return null;
     if (row.condition === "coloader_pickup" && (row.code !== "fm" || row.calculation_type !== "per_kg")) return null;
     if (row.code === "minimum_freight" && (row.calculation_type !== "minimum" || row.minimum != null || row.maximum != null || row.condition != null)) return null;
     if ((row.condition === "oda_pickup_only" || row.condition === "oda_destination_only") && row.code !== "oda") return null;
