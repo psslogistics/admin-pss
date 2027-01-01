@@ -35,7 +35,7 @@ async function fixture(t,racers=0){
    await Promise.all(jobs);return {status:result.status,body:await result.json(),cache:result.headers.get("cache-control")};
  }
 
- return {sql,post:(path,payload,key="unique")=>call("master",path,{client_id:"c1",amount:12.34,type:"credit",...(path==="billing"?{invoice_number:"TEST/01"}:{}),...payload},key)};
+ return {sql,patch:(path,status,key)=>call("master",path,{status},key,"PATCH"),post:(path,payload,key="unique")=>call("master",path,{client_id:"c1",amount:12.34,type:"credit",...(path==="billing"?{invoice_number:"TEST/01"}:{}),...payload},key)};
 }
 for(const [path,table] of [["billing","billing_records"],["wallet","wallet_transactions"]]){
  test(path+" retries create exactly one pending record",async t=>{
@@ -83,3 +83,22 @@ test("manual entry cannot duplicate a shipment or pre-empt automatic settlement"
  assert.equal((await post("billing",{shipment_id:"x"},"three")).status,409);
  assert.equal(sql.prepare("SELECT COUNT(*) n FROM billing_records").get().n,1);
 });
+
+for(const [path,table,status] of [["wallet","wallet_transactions","posted"],["billing","billing_records","approved"]]){
+ test(path+" status and request key commit together on failure and replay",async t=>{
+  const {sql,post,patch}=await fixture(t);
+  const id=(await post(path,{})).body.data.id;
+  const route=path+"/"+id;
+  sql.exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON idempotency_keys BEGIN SELECT RAISE(ABORT,'STOP'); END;");
+  assert.equal((await patch(route,status,"approval")).status,500);
+  assert.equal(sql.prepare("SELECT status FROM "+table).get().status,"pending");
+  sql.exec("DROP TRIGGER fail_receipt");
+  const first=await patch(route,status,"approval");
+  assert.equal(first.status,200);
+  assert.deepEqual((await patch(route,status,"approval")).body,first.body);
+  assert.equal((await patch(route,"void","approval")).status,409);
+  assert.equal(sql.prepare("SELECT status FROM "+table).get().status,status);
+  if(path==="wallet")assert.equal(sql.prepare("SELECT balance_after FROM wallet_transactions").get().balance_after,12.34);
+  else assert.equal((await patch(route,"paid","manual-paid")).status,409);
+ });
+}

@@ -9384,13 +9384,32 @@ const worker = {
           if (auditBefore) auditBefore.status = record.status;
           const transition = financeStatusTransition(financeEntity, record, requestedStatus);
           if (!transition.allowed) return error("FINANCE_RECONCILIATION_REQUIRED", transition.reason, 409, id, headers);
+          if (idempotencyKey.length > 128 || !idempotencyKey.trim()) return error("VALIDATION_ERROR","Invalid Idempotency-Key",400,id,headers);
+          const serialized = JSON.stringify({ ok: true, data: { id: entityUpdate[2], ...Object.fromEntries(updates.map((update) => [update.field, update.value])) }, request_id: id });
+          const writes = [
+            env.DB.prepare("DELETE FROM idempotency_keys WHERE idempotency_key=? AND client_id=? AND endpoint=? AND expires_at<=CURRENT_TIMESTAMP").bind(idempotencyKey,current.client_id,endpoint),
+          ];
           if (!transition.unchanged) {
             const statement = env.DB.prepare(`UPDATE ${table} SET status = ?${timestampClause} WHERE id = ? AND client_id = ? AND status = ?`).bind(requestedStatus, entityUpdate[2], current.client_id, record.status);
-            const result = financeEntity === "wallet"
-              ? (await env.DB.batch([statement, walletBalanceUpdate(env, current.client_id)]))[0]
-              : await statement.run();
-            if (Number(result?.meta?.changes ?? (result as { changes?: number } | undefined)?.changes ?? 0) !== 1) return error("FINANCE_RECORD_CHANGED", "Finance record changed. Refresh before retrying.", 409, id, headers);
+            writes.push(statement);
+            if (financeEntity === "wallet") writes.push(walletBalanceUpdate(env,current.client_id));
           }
+          // Only acknowledge the requested status if it still holds in this transaction.
+          writes.push(env.DB.prepare(`INSERT INTO idempotency_keys (idempotency_key,client_id,endpoint,request_hash,response_status,response_body,expires_at)
+            SELECT ?,?,?,?,200,?,datetime('now','+24 hours') WHERE EXISTS (SELECT 1 FROM ${table} WHERE id=? AND client_id=? AND status=?)`)
+            .bind(idempotencyKey,current.client_id,endpoint,requestHash,serialized,entityUpdate[2],current.client_id,requestedStatus));
+          try {
+            const results = await env.DB.batch(writes);
+            if (!results[results.length-1].meta.changes) return error("FINANCE_RECORD_CHANGED","Finance record changed. Refresh before retrying.",409,id,headers);
+            if (!transition.unchanged && results[1].meta.changes) {
+              await audit(env, ctx, auth, id, `${entityUpdate[1]}.updated`, entityUpdate[1], entityUpdate[2], { client_id: current.client_id, fields: updates.map((update) => update.field), ...activitySnapshotPair(auditBefore ?? {}, updates) });
+            }
+          } catch (cause) {
+            const prior = await idempotentResponse(env,idempotencyKey,current.client_id,endpoint,requestHash);
+            if (prior) return new Response(prior.response_body,{status:prior.response_status,headers:{...headers,"content-type":"application/json"}});
+            throw cause;
+          }
+          return new Response(serialized, { status: 200, headers: { ...headers, "content-type": "application/json" } });
         } else {
           await env.DB.prepare(`UPDATE ${table} SET ${updates.map((update) => `${update.field} = ?`).join(", ")}${timestampClause} WHERE id = ?`).bind(...updates.map((update) => update.value), entityUpdate[2]).run();
         }
