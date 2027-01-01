@@ -856,6 +856,10 @@ function billingLineItemStatements(env: Env, billingId: string, shipmentId: stri
   });
 }
 
+function financeRowChanged(result: {meta?: {changes?: number}; changes?: number} | undefined) {
+  return Number(result?.meta?.changes ?? result?.changes ?? 0) > 0;
+}
+
 function shipmentInvoiceNumber(value: unknown, fallback = "PENDING-REFERENCE") {
   const normalized = String(value ?? "").trim().replace(/[^A-Za-z0-9-]/g, "-");
   return `INV-${normalized || fallback}`;
@@ -8924,7 +8928,7 @@ const worker = {
               SELECT ?,?,?,?,201,?,datetime('now','+24 hours') WHERE EXISTS (SELECT 1 FROM ${table} WHERE id=? AND client_id=?)`)
               .bind(key,clientId,endpoint,requestHash,serialized,recordId,clientId),
           ]);
-          if (!result[1]?.meta?.changes) return (await replay()) || error("INVOICE_CONFLICT","Invoice number already in use or shipment already managed by billing",409,id,headers);
+          if (!financeRowChanged(result[1])) return (await replay()) || error("INVOICE_CONFLICT","Invoice number already in use or shipment already managed by billing",409,id,headers);
         } catch (cause) {
           const prior = await replay();
           if (prior) return prior;
@@ -9495,8 +9499,8 @@ const worker = {
             .bind(idempotencyKey,current.client_id,endpoint,requestHash,serialized,entityUpdate[2],current.client_id,requestedStatus));
           try {
             const results = await env.DB.batch(writes);
-            if (!results[results.length-1]?.meta?.changes) return error("FINANCE_RECORD_CHANGED","Finance record changed. Refresh before retrying.",409,id,headers);
-            if (!transition.unchanged && results[1]?.meta?.changes) {
+            if (!financeRowChanged(results[results.length-1])) return error("FINANCE_RECORD_CHANGED","Finance record changed. Refresh before retrying.",409,id,headers);
+            if (!transition.unchanged && financeRowChanged(results[1])) {
               await audit(env, ctx, auth, id, `${entityUpdate[1]}.updated`, entityUpdate[1], entityUpdate[2], { client_id: current.client_id, fields: updates.map((update) => update.field), ...activitySnapshotPair(auditBefore ?? {}, updates) });
             }
           } catch (cause) {
