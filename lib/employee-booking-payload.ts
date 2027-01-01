@@ -1,7 +1,20 @@
 export type Dimension = { length: string; width: string; height: string };
 export type DimensionMode = "same" | "individual";
 export type PartyAddress = { address: string; city: string; state: string; pincode: string; phone: string };
+export type EmployeePickupWarehouse = {
+  id: string; client_id: string; name: string; address: string; city: string; state: string; pincode: string;
+  contact: string; contact_name: string; provider: string; provider_account_id?: string | null;
+  provider_status: string; provider_reference: string; provider_name: string;
+};
+export function availablePickupWarehouses(rows: EmployeePickupWarehouse[], clientId: string, accountId: string, pin: string) {
+  return rows.filter(w => w.id && w.client_id === clientId && w.provider === "delhivery" &&
+    w.pincode?.trim() === pin.trim() && Boolean(accountId) && (!w.provider_account_id || w.provider_account_id === accountId) &&
+    w.provider_status?.toLowerCase() === "active" && w.provider_reference?.trim() && w.provider_name?.trim() &&
+    w.address?.trim() && w.city?.trim() && w.state?.trim() && w.contact_name?.trim() && w.contact?.trim());
+}
+
 export type EmployeeBookingInput = {
+  warehouseId?: string;
   clientName: string; providerAccountId: string; invoiceReference: string;
   consignor: string; consignorAddress: PartyAddress; consignee: string; consigneeAddress: PartyAddress;
   origin: string; destination: string; description: string; weight: string; pieces: string; value: string;
@@ -50,7 +63,7 @@ const dimensionsOf = (b: EmployeeBookingInput) => b.dimensions.map(d=>({length:N
 const commercial = (b: EmployeeBookingInput) => ({ risk_type:b.riskType, payment_mode:b.paymentMode, appointment_delivery:b.appointmentDelivery, csd_army_mall:b.csdArmyMall });
 export function buildEmployeeQuotePayload(clientId: string, b: EmployeeBookingInput) {
   const error=validateEmployeeBooking(b); if(error) throw new EmployeeBookingValidationError(error);
-  return {client_id:clientId,provider_account_id:b.providerAccountId,origin_pincode:b.consignorAddress.pincode,destination_pincode:b.consigneeAddress.pincode,origin_city:b.consignorAddress.city,destination_city:b.consigneeAddress.city,origin_state:b.consignorAddress.state,destination_state:b.consigneeAddress.state,actual_weight_kg:Number(b.weight),dimensions:dimensionsOf(b),invoice_value:Number(b.value),...commercial(b)};
+  return {client_id:clientId,...(b.warehouseId ? {warehouse_id:b.warehouseId} : {}),provider_account_id:b.providerAccountId,origin_pincode:b.consignorAddress.pincode,destination_pincode:b.consigneeAddress.pincode,origin_city:b.consignorAddress.city,destination_city:b.consigneeAddress.city,origin_state:b.consignorAddress.state,destination_state:b.consigneeAddress.state,actual_weight_kg:Number(b.weight),dimensions:dimensionsOf(b),invoice_value:Number(b.value),...commercial(b)};
 }
 async function encodeDocument(file: File) {
   const type=bookingDocumentType(file); if(!type) throw new EmployeeBookingValidationError("Unsupported document: "+file.name);
@@ -66,5 +79,5 @@ export async function buildEmployeeBookingPayload(clientId: string,b: ShipmentBo
   if(!q.quote_id || q.client_id!==clientId || q.provider_account_id!==b.providerAccountId || !Number.isFinite(q.total) || q.total<=0 || !Number.isFinite(q.chargeableWeightKg) || q.chargeableWeightKg<=0) throw new EmployeeBookingValidationError("The reviewed quote does not match this client and courier. Request a fresh quote.");
   const invoice_documents=await Promise.all(b.invoices.map(encodeDocument));
   const eway=Number(b.value)>=50000 ? {e_waybill_no:b.ewayNumber.trim(),eway_document:await encodeDocument(b.ewayDocument!)} : {};
-  return {client_id:clientId,provider:"delhivery",provider_account_id:b.providerAccountId,order_id:b.invoiceReference.trim(),invoice_reference:b.invoiceReference.trim(),description:b.description.trim(),total_weight_kg:Number(b.weight),dimensions:dimensionsOf(b),declared_value:Number(b.value),pieces:Number(b.pieces),origin:b.origin.trim(),destination:b.destination.trim(),origin_address:{line:b.consignorAddress.address,city:b.consignorAddress.city,state:b.consignorAddress.state,pincode:b.consignorAddress.pincode,name:b.consignor,phone:normalizeEmployeeBookingPhone(b.consignorAddress.phone)},destination_address:{line:b.consigneeAddress.address,city:b.consigneeAddress.city,state:b.consigneeAddress.state,pincode:b.consigneeAddress.pincode,name:b.consignee,phone:normalizeEmployeeBookingPhone(b.consigneeAddress.phone)},consignor:b.consignor,consignee:b.consignee,invoice_documents,pricing_quote_id:q.quote_id,...commercial(b),...eway};
+  return {client_id:clientId,...(b.warehouseId ? {warehouse_id:b.warehouseId} : {}),provider:"delhivery",provider_account_id:b.providerAccountId,order_id:b.invoiceReference.trim(),invoice_reference:b.invoiceReference.trim(),description:b.description.trim(),total_weight_kg:Number(b.weight),dimensions:dimensionsOf(b),declared_value:Number(b.value),pieces:Number(b.pieces),origin:b.origin.trim(),destination:b.destination.trim(),origin_address:{line:b.consignorAddress.address,city:b.consignorAddress.city,state:b.consignorAddress.state,pincode:b.consignorAddress.pincode,name:b.consignor,phone:normalizeEmployeeBookingPhone(b.consignorAddress.phone)},destination_address:{line:b.consigneeAddress.address,city:b.consigneeAddress.city,state:b.consigneeAddress.state,pincode:b.consigneeAddress.pincode,name:b.consignee,phone:normalizeEmployeeBookingPhone(b.consigneeAddress.phone)},consignor:b.consignor,consignee:b.consignee,invoice_documents,pricing_quote_id:q.quote_id,...commercial(b),...eway};
 }
