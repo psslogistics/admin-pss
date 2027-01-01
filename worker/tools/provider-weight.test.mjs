@@ -36,3 +36,15 @@ test("small unpriced weights and custom booked minimums do not inherit 20kg", ()
   assert.equal(originalBookedWeightKg(4,'{"chargeableWeightKg":20}'),4);
   assert.equal(originalBookedWeightKg(null, "{broken"),0);
 });
+
+test("explicit units override legacy size guessing and malformed values cannot authorize a debit", () => {
+  for (const actual_weight of ["500 g", { value: 500, unit: "g" }, { grams: 500 }, "0.5 kilogram"]) {
+    assert.equal(findProviderWeight({ actual_weight }).measuredKg, 0.5);
+  }
+  assert.equal(findProviderWeight({ billedWeight: "1,200 kg" }).chargeableKg, 1200);
+  assert.equal(findProviderWeight({ measuredWeightGrams: 800 }).measuredKg, 0.8);
+  for (const billedWeight of ["500 lb", true, "10-20", "12.5 kg extra", {weight: 500, unit: "lb"}]) {
+    assert.deepEqual(findProviderWeight({ billedWeight }), {measuredKg:null, chargeableKg:null});
+  }
+  assert.equal(findProviderWeight({ billedWeightKg: "900 g" }).chargeableKg, null);
+});

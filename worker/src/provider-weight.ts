@@ -25,21 +25,32 @@ export function effectiveShipmentWeightKg(declaredKg: number, providerKg: number
 
 const providerWeightKey = (key: string) => key.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-const providerWeightNumber = (value: unknown, key = "", unit?: unknown): number | null => {
+const providerWeightNumber = (value: unknown, key = ""): number | null => {
   let raw: unknown = value;
-  let explicitUnit = typeof unit === "string" ? unit.toLowerCase() : "";
+  const units: string[] = [];
+  const fieldUnit = providerWeightKey(key).match(/weight(kg|kilograms?|g|gms?|grams?)$/)?.[1];
+  if (fieldUnit) units.push(fieldUnit);
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     const object = raw as Record<string, unknown>;
-    raw = object.value ?? object.amount ?? object.weight ?? object.value_kg ?? object.kg ?? object.grams ?? object.g;
-    explicitUnit = String(object.unit ?? object.uom ?? explicitUnit).toLowerCase();
+    const field = ["value", "amount", "weight", "value_kg", "kg", "grams", "g"].find(k => object[k] != null);
+    if (!field) return null;
+    raw = object[field];
+    if (["value_kg", "kg", "grams", "g"].includes(field)) units.push(field === "value_kg" ? "kg" : field);
+    if (object.unit ?? object.uom) units.push(String(object.unit ?? object.uom));
   }
-  const number = Number(typeof raw === "string" ? raw.replace(/,/g, "").match(/-?\d+(?:\.\d+)?/)?.[0] : raw);
-  if (!Number.isFinite(number) || number <= 0) return null;
-  const normalizedKey = providerWeightKey(key);
-  const grams = /gram|grams|gramme|gm|gms/.test(explicitUnit) || /gram|grams|gramme|gm|gms/.test(normalizedKey) || (normalizedKey.endsWith("g") && !normalizedKey.endsWith("kg"));
-  const kg = /kg|kilogram/.test(explicitUnit) || /kg|kilogram/.test(normalizedKey);
-  const normalized = grams ? number / 1000 : kg ? number : number > 1000 ? number / 1000 : number;
-  return normalized > 0 && normalized < 100000 ? Number(normalized.toFixed(3)) : null;
+  if (typeof raw === "string") {
+    const match = raw.trim().match(/^((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)\s*([a-z]*)$/i);
+    if (!match) return null;
+    raw = Number(match[1].replace(/,/g, ""));
+    if (match[2]) units.push(match[2]);
+  }
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return null;
+  const factors = units.map(unit => /^(?:kgs?|kilogrammes?|kilograms?)$/i.test(unit.trim()) ? 1
+    : /^(?:g|gms?|grammes?|grams?)$/i.test(unit.trim()) ? 1000 : 0);
+  if (factors.includes(0) || new Set(factors).size > 1) return null;
+  // Preserve the legacy heuristic only for genuinely unitless carrier data.
+  const normalized = Number((raw / (factors[0] ?? (raw > 1000 ? 1000 : 1))).toFixed(3));
+  return normalized > 0 && normalized < 100000 ? normalized : null;
 };
 
 export function findProviderWeight(value: unknown, depth = 0): ProviderWeightSnapshot {
@@ -69,12 +80,13 @@ export function findProviderWeight(value: unknown, depth = 0): ProviderWeightSna
     const object = node as Record<string, unknown>;
     for (const [key, candidate] of Object.entries(object)) {
       const normalized = providerWeightKey(key);
-      if (chargeableKg === null && (chargeableKeys.has(normalized) || /(?:chargeable|billable|courierbilled|billed|charged|freight)weight(?:kg|grams?|gm|g)?$/.test(normalized))) chargeableKg = providerWeightNumber(candidate, key);
-      if (measuredKg === null && (measuredKeys.has(normalized) || /(?:actual|captured|measured|shipment|dead|total|package)weight(?:kg|grams?|gm|g)?$/.test(normalized))) measuredKg = providerWeightNumber(candidate, key);
+      if (chargeableKg === null && (chargeableKeys.has(normalized) || /(?:chargeable|billable|courierbilled|billed|charged|freight)weight(?:kg|kilograms?|grams?|gms?|g)?$/.test(normalized))) chargeableKg = providerWeightNumber(candidate, key);
+      if (measuredKg === null && (measuredKeys.has(normalized) || /(?:actual|captured|measured|shipment|dead|total|package)weight(?:kg|kilograms?|grams?|gms?|g)?$/.test(normalized))) measuredKg = providerWeightNumber(candidate, key);
       // Some Delhivery details expose only `Weight`; treat it as measured, never
       // as the courier-billed weight when an explicit billable field is absent.
       if (measuredKg === null && normalized === "weight") measuredKg = providerWeightNumber(candidate, key);
-      if (candidate && typeof candidate === "object") walk(candidate, level + 1);
+      // Do not re-read a weight object's quantity without its unit.
+      if (candidate && typeof candidate === "object" && !/weight(?:kg|kilograms?|grams?|gms?|g)?$/.test(normalized)) walk(candidate, level + 1);
     }
   };
   walk(value, depth);
